@@ -271,3 +271,111 @@ def plan_retention_actions(
         if delete_fn(cand):
             plan.applied_deletions.append(f"{cand.media_type}:{cand.item_id}:{cand.title}")
     return plan
+
+
+def plan_season_retention_actions(
+    *,
+    episodes: Optional[list[dict[str, Any]]],
+    series_tags_by_id: Optional[dict[str, list[str]]],
+    active_sessions: Optional[list[dict[str, Any]]],
+    favorite_episode_ids: Optional[set[str]],
+    settings: SyncSettings,
+    stage: int,
+    keep_latest_season: bool = True,
+    now: Optional[datetime.datetime] = None,
+) -> dict[str, Any]:
+    """Proposal-only planner identifying oldest eligible whole seasons inside a series.
+
+    Never deletes files itself. Protects any season containing a favorited episode,
+    active playback session, protected series tag, recent activity, or the latest season.
+    """
+    if stage <= 0:
+        return {"ok": True, "dry_run": True, "blocked": False, "proposals": [], "protected_seasons": 0}
+    if not isinstance(episodes, list) or not isinstance(active_sessions, list) or favorite_episode_ids is None:
+        return {"ok": False, "dry_run": True, "blocked": True, "reason": "season_retention_data_missing", "proposals": []}
+
+    cur_now = now or datetime.datetime.now(UTC)
+    tags_map = series_tags_by_id or {}
+    active_keys: set[str] = set()
+    for sess in active_sessions:
+        if isinstance(sess, dict) and isinstance(sess.get("NowPlayingItem"), dict):
+            active_keys.update(identity_keys(sess["NowPlayingItem"]))
+
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    max_season_by_series: dict[str, int] = {}
+    for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
+        sid = str(ep.get("seriesId") or ep.get("series_id") or "").strip()
+        snum = ep.get("seasonNumber") if "seasonNumber" in ep else ep.get("season_number")
+        if not sid or snum is None:
+            continue
+        try:
+            s_int = int(snum)
+        except (TypeError, ValueError):
+            continue
+        if s_int < 1:
+            continue
+        grouped.setdefault((sid, s_int), []).append(ep)
+        max_season_by_series[sid] = max(max_season_by_series.get(sid, 0), s_int)
+
+    proposals: list[dict[str, Any]] = []
+    protected_seasons = 0
+    for (sid, s_int), eps in sorted(grouped.items()):
+        if has_protected_tag(tags_map.get(sid) or [], settings.protected_tags):
+            protected_seasons += 1
+            continue
+        if keep_latest_season and s_int >= max_season_by_series.get(sid, s_int):
+            protected_seasons += 1
+            continue
+        blocked_reason = ""
+        total_size = 0
+        latest_activity: Optional[datetime.datetime] = None
+        all_watched = True
+        for ep in eps:
+            eid = str(ep.get("id") or "")
+            if eid in favorite_episode_ids or bool(ep.get("is_favorite", False)):
+                blocked_reason = "favorite_episode"
+                break
+            if identity_keys(ep) & active_keys:
+                blocked_reason = "active_playback"
+                break
+            if not bool(ep.get("watched", False)):
+                all_watched = False
+            raw_dt = str(ep.get("last_watched_at") or ep.get("added_at") or "")
+            ep_dt = parse_iso_date(raw_dt) if raw_dt else FAR_FUTURE
+            if ep_dt != FAR_FUTURE:
+                if latest_activity is None or ep_dt > latest_activity:
+                    latest_activity = ep_dt
+            total_size += max(0, int(ep.get("size_bytes") or 0))
+        if blocked_reason or total_size <= 0:
+            protected_seasons += 1
+            continue
+        if stage == 1 and latest_activity is not None:
+            if (cur_now - latest_activity).total_seconds() < settings.retention_min_days * 86400:
+                protected_seasons += 1
+                continue
+        elif stage == 2 and latest_activity is not None:
+            if (cur_now - latest_activity).total_seconds() < settings.storage_stage2_min_age_hours * 3600:
+                protected_seasons += 1
+                continue
+        proposals.append(
+            {
+                "series_id": sid,
+                "season_number": s_int,
+                "episode_count": len(eps),
+                "size_bytes": total_size,
+                "all_watched": all_watched,
+                "last_activity": latest_activity.isoformat() if latest_activity else "",
+                "reason": f"stage{stage}_season_eligible",
+            }
+        )
+
+    proposals.sort(key=lambda p: (0 if p["all_watched"] else 1, p["last_activity"], p["season_number"]))
+    return {
+        "ok": True,
+        "dry_run": True,
+        "blocked": False,
+        "protected_seasons": protected_seasons,
+        "proposals": proposals,
+    }

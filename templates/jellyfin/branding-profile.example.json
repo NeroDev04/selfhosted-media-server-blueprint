@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy locally outside git (e.g. ./runtime/config/jellyfin-branding.json). Replace placeholders and apply with scripts/jellyfin_config.py --profile ... (dry-run default).",
+  "branding": {
+    "LoginDisclaimer": "Private self-hosted media server. Authorized users only.",
+    "SplashscreenEnabled": false,
+    "custom_css_file": "custom-theme.example.css"
+  },
+  "system": {
+    "ServerName": "My Media Server",
+    "UICulture": "en-US",
+    "PreferredMetadataLanguage": "en",
+    "MetadataCountryCode": "US",
+    "QuickConnectAvailable": false,
+    "LibraryScanFanoutConcurrency": 2,
+    "ParallelImageEncodingLimit": 2
+  }
+}

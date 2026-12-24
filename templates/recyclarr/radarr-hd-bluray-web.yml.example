@@ -1,0 +1,33 @@
+# Optional neutral Radarr starter config for Recyclarr v9+ (MIT License).
+# Placeholders only — NO preconfigured API keys, indexers, or third-party YAML profiles.
+# Official guides: https://recyclarr.dev/ and https://trash-guides.info/
+radarr:
+  example_hd_bluray_web:
+    base_url: http://radarr:7878
+    api_key: !env_var RADARR_API_KEY
+    delete_old_custom_formats: false
+    replace_existing_custom_formats: false
+    quality_definition:
+      type: movie
+    quality_profiles:
+      - name: Example-HD-1080p
+        reset_unmatched_scores:
+          enabled: false
+        upgrade:
+          allowed: true
+          until_quality: Bluray-1080p
+          until_score: 1000
+        quality_sort: top
+        qualities:
+          - name: Bluray-1080p
+          - name: WEB 1080p
+            qualities:
+              - WEBDL-1080p
+              - WEBRip-1080p
+          - name: Bluray-720p
+    custom_formats: []
+    # Add your own TRaSH-Guides custom format IDs locally, e.g.:
+    # - trash_ids:
+    #     - <TRASH_CUSTOM_FORMAT_ID>
+    #   assign_scores_to:
+    #     - name: Example-HD-1080p

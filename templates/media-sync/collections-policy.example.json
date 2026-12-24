@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy locally (e.g. ./runtime/data/collections-policy.json, chmod 600). List only explicit BoxSet names/IDs; wildcards are rejected. Removing a BoxSet removes the grouping only, not media files.",
+  "allow_names": [
+    "Favorites"
+  ],
+  "deny_names": [],
+  "deny_ids": []
+}

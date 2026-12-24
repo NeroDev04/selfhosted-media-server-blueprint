@@ -53,18 +53,54 @@ def _http_req(
         return int(exc.code), exc.read().decode("utf-8", errors="replace")
 
 
-def _wait_http_200(url: str, *, attempts: int = 30, delay: float = 2.0) -> None:
+TRANSIENT_READY_CODES = frozenset({502, 503, 504})
+
+
+def _wait_endpoint_ready(
+    url: str,
+    *,
+    http_fn=None,
+    attempts: int = 30,
+    initial_delay: float = 1.0,
+    max_delay: float = 5.0,
+    max_total_sec: float = 90.0,
+    sleep_fn=None,
+    monotonic_fn=None,
+) -> tuple[int, str]:
+    """Poll an endpoint until HTTP 200 on transient errors only; fail fast on 4xx/500."""
+    req_fn = http_fn or _http_req
+    slp = sleep_fn or time.sleep
+    mono = monotonic_fn or time.monotonic
+    deadline = mono() + max(0.1, float(max_total_sec))
+    delay = max(0.05, float(initial_delay))
     last_code = 0
-    for _ in range(attempts):
+    last_err = ""
+    for attempt in range(max(1, int(attempts))):
         try:
-            code, _ = _http_req("GET", url, timeout=4.0)
-            last_code = code
-            if code == 200:
-                return
-        except Exception:
+            code, body = req_fn("GET", url, timeout=4.0)
+            last_code = int(code)
+            last_err = ""
+            if last_code == 200:
+                return last_code, body
+            if last_code not in TRANSIENT_READY_CODES:
+                raise RuntimeError(f"Endpoint returned non-transient HTTP {last_code}: {url}")
+        except RuntimeError:
+            raise
+        except Exception as exc:
             last_code = 0
-        time.sleep(delay)
-    raise RuntimeError(f"Endpoint did not reach HTTP 200: {url} (last={last_code})")
+            last_err = type(exc).__name__
+        if attempt + 1 >= attempts or mono() >= deadline:
+            break
+        remaining = max(0.0, deadline - mono())
+        slp(min(delay, remaining))
+        delay = min(max_delay, delay * 1.5)
+    raise RuntimeError(
+        f"Endpoint did not reach HTTP 200 within timeout: {url} (last={last_code}, err={last_err or 'none'})"
+    )
+
+
+def _wait_http_200(url: str, *, attempts: int = 30, delay: float = 2.0) -> None:
+    _wait_endpoint_ready(url, attempts=attempts, initial_delay=delay, max_delay=max(delay, 5.0), max_total_sec=90.0)
 
 
 def _read_xml_apikey(path: Path) -> str:
@@ -83,9 +119,31 @@ def _read_sab_apikey(path: Path) -> str:
     return m.group(1).strip()
 
 
-def _provision_jellyfin_apikey(base_url: str) -> str:
+def _provision_jellyfin_apikey(base_url: str, *, http_fn=None, sleep_fn=None, monotonic_fn=None) -> str:
     """Complete Jellyfin first-run wizard over loopback and create a disposable API key."""
-    _wait_http_200(f"{base_url}/health", attempts=30, delay=3.0)
+    req_fn = http_fn or _http_req
+    _wait_endpoint_ready(
+        f"{base_url}/health",
+        http_fn=req_fn,
+        attempts=30,
+        initial_delay=2.0,
+        max_delay=5.0,
+        max_total_sec=90.0,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    # Jellyfin 12 can return HTTP 200 from /health briefly before /Startup/Configuration
+    # finishes initializing (transient HTTP 503). Poll it explicitly with bounded backoff.
+    st, body = _wait_endpoint_ready(
+        f"{base_url}/Startup/Configuration",
+        http_fn=req_fn,
+        attempts=20,
+        initial_delay=1.0,
+        max_delay=4.0,
+        max_total_sec=60.0,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
     jf_user = "e2e_admin"
     jf_pass = secrets.token_hex(16)
     auth_hdr = {
@@ -93,10 +151,7 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
         "X-Emby-Authorization": 'MediaBrowser Client="bp-e2e", Device="ci-vm", DeviceId="ci-e2e-1", Version="1.0"',
     }
 
-    st, body = _http_req("GET", f"{base_url}/Startup/Configuration")
-    if st != 200:
-        raise RuntimeError(f"Jellyfin GET /Startup/Configuration -> HTTP {st}")
-    st, _ = _http_req(
+    st, _ = req_fn(
         "POST",
         f"{base_url}/Startup/Configuration",
         payload={"UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"},
@@ -105,12 +160,12 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
         raise RuntimeError(f"Jellyfin POST /Startup/Configuration -> HTTP {st}")
 
     # Trigger /Startup/User init if required by Jellyfin version
-    _http_req("GET", f"{base_url}/Startup/User")
-    st, _ = _http_req("POST", f"{base_url}/Startup/User", payload={"Name": jf_user, "Password": jf_pass})
+    req_fn("GET", f"{base_url}/Startup/User")
+    st, _ = req_fn("POST", f"{base_url}/Startup/User", payload={"Name": jf_user, "Password": jf_pass})
     if st not in (200, 204):
         raise RuntimeError(f"Jellyfin POST /Startup/User -> HTTP {st}")
 
-    st, _ = _http_req(
+    st, _ = req_fn(
         "POST",
         f"{base_url}/Startup/RemoteAccess",
         payload={"EnableRemoteAccess": False, "EnableAutomaticPortMapping": False},
@@ -118,11 +173,11 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
     if st not in (200, 204):
         raise RuntimeError(f"Jellyfin POST /Startup/RemoteAccess -> HTTP {st}")
 
-    st, _ = _http_req("POST", f"{base_url}/Startup/Complete")
+    st, _ = req_fn("POST", f"{base_url}/Startup/Complete")
     if st not in (200, 204):
         raise RuntimeError(f"Jellyfin POST /Startup/Complete -> HTTP {st}")
 
-    st, auth_body = _http_req(
+    st, auth_body = req_fn(
         "POST",
         f"{base_url}/Users/AuthenticateByName",
         headers=auth_hdr,
@@ -138,7 +193,7 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
         "Authorization": f'MediaBrowser Client="bp-e2e", Device="ci-vm", DeviceId="ci-e2e-1", Version="1.0", Token="{token}"',
         "X-Emby-Token": token,
     }
-    st, _ = _http_req(
+    st, _ = req_fn(
         "POST",
         f"{base_url}/Auth/Keys?app=blueprint-e2e",
         headers=token_hdr,
@@ -146,7 +201,7 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
     if st not in (200, 204):
         raise RuntimeError(f"Jellyfin POST /Auth/Keys -> HTTP {st}")
 
-    st, keys_body = _http_req(
+    st, keys_body = req_fn(
         "GET",
         f"{base_url}/Auth/Keys",
         headers=token_hdr,
@@ -533,10 +588,34 @@ def main() -> int:
         )
         assert unf["dry_run"] is True and not unf["blocked"], unf
 
+        # 6. Live Jellyfin 12 branding/CSS config apply + rollback & BoxSet dry-run preview
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import jellyfin_config as jc  # noqa: PLC0415
+        from toolkit.sync_collections import run_collection_sync_task  # noqa: PLC0415
+
+        orig_branding = jf_client.branding_configuration()
+        assert isinstance(orig_branding, dict), f"Missing Jellyfin /Branding/Configuration: {orig_branding}"
+        brand_snap = Path(td) / "jf_brand_snap.json"
+        brand_prof = {"branding": {"LoginDisclaimer": "E2E Disposable Check", "SplashscreenEnabled": False}}
+        b_prev = jc.plan_jellyfin_config(client=jf_client, profile=brand_prof, apply_actions=False)
+        assert b_prev["ok"] and b_prev["plan_sha256"], b_prev
+        b_app = jc.plan_jellyfin_config(
+            client=jf_client, profile=brand_prof, snapshot_file=brand_snap, confirm_hash=b_prev["plan_sha256"], apply_actions=True
+        )
+        assert b_app["ok"] and brand_snap.is_file(), b_app
+        assert jf_client.update_branding_configuration(orig_branding) is True
+
+        col_pol = Path(td) / "live_cols.json"
+        col_pol.write_text(json.dumps({"allow_names": [], "deny_names": [], "deny_ids": []}), encoding="utf-8")
+        c_prev = run_collection_sync_task(
+            jellyfin=jf_client, policy_file=str(col_pol), confirm_hash="", max_changes=5, apply_actions=False
+        )
+        assert c_prev["ok"] and c_prev["dry_run"], c_prev
+
         sab_misc = sab.get_misc_config()
         tun_prev = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store={}, apply_actions=False)
         assert tun_prev["dry_run"] is True and not tun_prev["blocked"], tun_prev
-        print("PARITY_LIVE_E2E_OK (Jellyfin 12 policy apply/idempotency/rollback, Radarr unfound, SAB tuning)")
+        print("PARITY_LIVE_E2E_OK (Jellyfin 12 policy+branding rollback, collections preview, Radarr unfound, SAB tuning)")
 
     print("ALL_LIVE_E2E_CHECKS_PASSED")
     return 0

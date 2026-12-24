@@ -33,6 +33,7 @@ python3 -m py_compile \
     scripts/host_maintenance.py \
     scripts/cpu_thermal_limit.py \
     scripts/healthcheck.py \
+    scripts/jellyfin_config.py \
     scripts/media_audit.py \
     scripts/media_sync.py \
     scripts/setup_wizard.py \

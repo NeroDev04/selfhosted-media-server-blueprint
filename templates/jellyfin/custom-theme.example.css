@@ -1,0 +1,27 @@
+/* Neutral, original starter stylesheet for Jellyfin Custom CSS (MIT License).
+ * Zero external URLs, zero third-party assets, zero bundled fonts or branding.
+ * Customize accent colors locally before applying via scripts/jellyfin_config.py.
+ */
+:root {
+  --bp-accent: #22c5dc;
+  --bp-surface: rgba(18, 22, 28, 0.92);
+  --bp-radius: 10px;
+}
+
+.raised,
+.dialog,
+.actionSheetScroller {
+  border-radius: var(--bp-radius);
+}
+
+.button-submit,
+.emby-button.raised.button-submit {
+  background-color: var(--bp-accent);
+  color: #0b1117;
+  border-radius: 8px;
+}
+
+.cardOverlayButton:hover,
+.emby-tab-button-active {
+  color: var(--bp-accent);
+}

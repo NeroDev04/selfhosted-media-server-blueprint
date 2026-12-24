@@ -195,6 +195,14 @@ class SyncSettings:
     sab_purge_deleted: bool = False
     enable_force_import: bool = False
     force_import_min_size_mb: float = 50.0
+    enable_orphan_import: bool = False
+    orphan_settle_sec: float = 180.0
+    enable_collection_sync: bool = False
+    collection_policy_file: str = ""
+    collection_confirm_hash: str = ""
+    collection_max_changes: int = 5
+    collection_plan_max_age_sec: float = 3600.0
+    retention_season_level: bool = False
     enable_sab_tuning_apply: bool = False
 
     @classmethod
@@ -303,6 +311,14 @@ class SyncSettings:
             sab_purge_deleted=env_bool("MEDIA_SYNC_SAB_PURGE_DELETED", False),
             enable_force_import=env_bool("MEDIA_SYNC_ENABLE_FORCE_IMPORT", False),
             force_import_min_size_mb=env_float("MEDIA_SYNC_FORCE_IMPORT_MIN_SIZE_MB", 50.0),
+            enable_orphan_import=env_bool("MEDIA_SYNC_ENABLE_ORPHAN_IMPORT", False),
+            orphan_settle_sec=env_float("MEDIA_SYNC_ORPHAN_SETTLE_SEC", 180.0),
+            enable_collection_sync=env_bool("MEDIA_SYNC_ENABLE_COLLECTION_SYNC", False),
+            collection_policy_file=env_str("MEDIA_SYNC_COLLECTION_POLICY_FILE", ""),
+            collection_confirm_hash=env_str("MEDIA_SYNC_COLLECTION_CONFIRM_HASH", ""),
+            collection_max_changes=env_int("MEDIA_SYNC_COLLECTION_MAX_CHANGES", 5, min_val=1, max_val=50),
+            collection_plan_max_age_sec=env_float("MEDIA_SYNC_COLLECTION_PLAN_MAX_AGE_SEC", 3600.0),
+            retention_season_level=env_bool("MEDIA_SYNC_RETENTION_SEASON_LEVEL", False),
             enable_sab_tuning_apply=env_bool("MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY", False),
         )
 

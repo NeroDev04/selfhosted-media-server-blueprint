@@ -26,7 +26,7 @@ from .http_client import sanitize_text
 from .media_check import FAR_FUTURE, parse_iso_date
 from .media_titles import extract_canonical_title, matches_title, normalize_title, season_episode_from_text
 from .sync_config import SyncSettings
-from .sync_media_ops import RetryCircuitBreaker, classify_queue_record, identity_keys
+from .sync_media_ops import RetryCircuitBreaker, classify_queue_record, identity_keys, match_orphan_candidate
 from .sync_queue import compute_tuning_diff
 
 MAX_RECOVERY_RECORDS = 100
@@ -806,8 +806,6 @@ def run_usenet_cleanup_task(
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True
     return result
-
-
 def run_unfound_movies_task(
     *,
     movies: Optional[list[dict[str, Any]]],
@@ -945,8 +943,6 @@ def run_sab_queue_control_task(
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True
     return result
-
-
 def run_force_import_task(
     *,
     app_name: str,
@@ -1067,6 +1063,142 @@ def run_force_import_task(
                 result["applied"].append({"service": app_name, "title": title})
             else:
                 result["errors"].append(f"manual_import_cmd_failed:{app_name}")
+                result["ok"] = False
+
+    if result["errors"] and result["applied"]:
+        result["partial_failure"] = True
+    return result
+
+
+def run_orphan_alias_import_task(
+    *,
+    app_name: str,
+    client: Any,
+    library_items: Optional[list[dict[str, Any]]],
+    active_titles: Optional[set[str]],
+    downloads_dir: str,
+    mount_ok: bool,
+    now: float,
+    settle_sec: float = 180.0,
+    min_size_mb: float = 50.0,
+    apply_actions: bool = False,
+) -> dict[str, Any]:
+    """Propose (or opt-in apply) ManualImport for settled orphaned folders matching exactly one library item.
+
+    Skips folders referenced by active queues, symlinks, cross-device paths, samples,
+    ambiguous multi-matches, or undersized files.
+    """
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "partial_failure": False,
+        "blocked": False,
+    }
+    if not mount_ok:
+        result.update({"ok": False, "blocked": True, "reason": "mount_guard failed"})
+        return result
+    if not downloads_dir:
+        result.update({"ok": False, "blocked": True, "reason": "MEDIA_SYNC_DOWNLOADS_DIR not set"})
+        return result
+    if library_items is None or active_titles is None:
+        result.update({"ok": False, "blocked": True, "reason": "library or active queue unavailable (fail-closed)"})
+        return result
+
+    base = Path(downloads_dir)
+    if not base.is_dir() or base.is_symlink():
+        result.update({"ok": False, "blocked": True, "reason": "downloads_dir missing or symlink"})
+        return result
+    base_resolved = base.resolve()
+    try:
+        base_dev = os.stat(base_resolved).st_dev
+    except OSError:
+        result.update({"ok": False, "blocked": True, "reason": "downloads_dir unreadable"})
+        return result
+
+    media_type = "movie" if app_name == "radarr" else "tv"
+    min_bytes = int(max(1.0, float(min_size_mb)) * 1024 * 1024)
+    for entry in sorted(base_resolved.iterdir()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        if not _path_within_dir(entry, base_resolved):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if st.st_dev != base_dev:
+                continue
+            if (now - st.st_mtime) < max(0.0, float(settle_sec)):
+                continue
+        except OSError:
+            continue
+        if active_titles and _matches_any_title(entry.name, active_titles):
+            continue
+
+        # Require strictly unambiguous single library match
+        matches = [
+            it for it in library_items
+            if isinstance(it, dict) and match_orphan_candidate(entry.name, [it], media_type=media_type) is not None
+        ]
+        if len(matches) != 1:
+            continue
+
+        cands = client.manual_import_candidates(str(entry))
+        if cands is None:
+            result["errors"].append(f"orphan_manual_import_query_failed:{app_name}")
+            result["ok"] = False
+            continue
+        if not isinstance(cands, list):
+            continue
+        valid_files: list[dict[str, Any]] = []
+        for cand in cands:
+            if not isinstance(cand, dict) or not cand.get("path"):
+                continue
+            cp = Path(str(cand["path"]))
+            if cp.is_symlink() or not _path_within_dir(cp, base_resolved):
+                continue
+            if cp.exists():
+                try:
+                    if not cp.is_file() or os.stat(cp.resolve()).st_dev != base_dev:
+                        continue
+                except OSError:
+                    continue
+            if "sample" in cp.name.lower() or int(cand.get("size") or 0) < min_bytes or cand.get("rejections"):
+                continue
+            valid_files.append(cand)
+        if len(valid_files) != 1:
+            continue
+        picked = valid_files[0]
+        target = matches[0]
+        payload_file: dict[str, Any] = {
+            "path": picked["path"],
+            "folderName": str(picked.get("folderName") or entry.name),
+            "quality": picked.get("quality") or {},
+            "languages": picked.get("languages") or [],
+            "importMode": "auto",
+        }
+        if app_name == "radarr":
+            tid = int(target.get("id") or 0)
+            if not tid:
+                continue
+            payload_file["movieId"] = tid
+        else:
+            sid = int(target.get("id") or 0)
+            ep_ids = [int(e["id"]) for e in (picked.get("episodes") or []) if isinstance(e, dict) and e.get("id")]
+            if not sid or not ep_ids:
+                continue
+            payload_file["seriesId"] = sid
+            payload_file["episodeIds"] = ep_ids
+
+        title = _safe_str(target.get("title") or entry.name)
+        result["proposals"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
+        if apply_actions:
+            if client.post_command({"name": "ManualImport", "files": [payload_file]}):
+                result["applied"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
+            else:
+                result["errors"].append(f"orphan_manual_import_cmd_failed:{app_name}")
                 result["ok"] = False
 
     if result["errors"] and result["applied"]:

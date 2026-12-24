@@ -149,6 +149,56 @@ class JellyfinApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def branding_configuration(self, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        data = self._get("/Branding/Configuration", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
+    def update_branding_configuration(self, branding: dict[str, Any], *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/System/Configuration/Branding",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=branding,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def system_configuration(self, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        data = self._get("/System/Configuration", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
+    def update_system_configuration(self, cfg: dict[str, Any], *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/System/Configuration",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=cfg,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def delete_item(self, item_id: str, *, timeout: float = 8.0) -> bool:
+        if not self.configured or not item_id.strip():
+            return False
+        safe_id = urllib.parse.quote(item_id, safe="")
+        status, _, err = self.http.request(
+            "DELETE",
+            f"{self.base_url}/Items/{safe_id}",
+            headers=self._headers(),
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
 
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""

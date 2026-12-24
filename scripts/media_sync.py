@@ -41,6 +41,7 @@ from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
 from toolkit.sync_access import run_access_sync_task  # noqa: E402
+from toolkit.sync_collections import run_collection_sync_task  # noqa: E402
 from toolkit.sync_cards import (  # noqa: E402
     CardTracker,
     build_event_card,
@@ -76,7 +77,7 @@ from toolkit.sync_queue import (  # noqa: E402
     plan_throttle_tier,
     read_proc_stat,
 )
-from toolkit.sync_retention import plan_retention_actions  # noqa: E402
+from toolkit.sync_retention import plan_retention_actions, plan_season_retention_actions  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
     render_pipeline_summary,
     run_auto_import_task,
@@ -85,6 +86,7 @@ from toolkit.sync_tasks import (  # noqa: E402
     run_favorite_sync_task,
     run_force_import_task,
     run_maintainerr_guard_task,
+    run_orphan_alias_import_task,
     run_queue_healing_task,
     run_request_healing_task,
     run_sab_queue_control_task,
@@ -198,6 +200,8 @@ class MediaSyncRuntime:
         )
         self._access_snapshots: list[dict[str, Any]] = []
         self._access_plan_seen: dict[str, float] = {}
+        self._collection_snapshots: list[dict[str, Any]] = []
+        self._collection_plan_seen: dict[str, float] = {}
         self._recovery_log: list[dict[str, Any]] = []
         self._deletion_plan_seen: dict[str, float] = {}
         self._unfound_alerted: set[str] = set()
@@ -221,6 +225,10 @@ class MediaSyncRuntime:
             self._access_snapshots = [x for x in raw["access_snapshots"] if isinstance(x, dict)]
         if isinstance(raw.get("access_plan_seen"), dict):
             self._access_plan_seen = {str(k): float(v) for k, v in raw["access_plan_seen"].items() if isinstance(v, (int, float))}
+        if isinstance(raw.get("collection_snapshots"), list):
+            self._collection_snapshots = [x for x in raw["collection_snapshots"] if isinstance(x, dict)]
+        if isinstance(raw.get("collection_plan_seen"), dict):
+            self._collection_plan_seen = {str(k): float(v) for k, v in raw["collection_plan_seen"].items() if isinstance(v, (int, float))}
         if isinstance(raw.get("recovery_log"), list):
             self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
         if isinstance(raw.get("deletion_plan_seen"), dict):
@@ -239,6 +247,8 @@ class MediaSyncRuntime:
             "live_cards": self.live_cards.export(),
             "access_snapshots": self._access_snapshots,
             "access_plan_seen": self._access_plan_seen,
+            "collection_snapshots": self._collection_snapshots,
+            "collection_plan_seen": self._collection_plan_seen,
             "recovery_log": self._recovery_log,
             "deletion_plan_seen": self._deletion_plan_seen,
             "unfound_alerted": sorted(self._unfound_alerted),
@@ -471,6 +481,59 @@ class MediaSyncRuntime:
                     "applied_deletions": plan.applied_deletions,
                     "dry_run": plan.dry_run,
                 }
+                if self.s.retention_season_level and self.sonarr.configured and plan.stage > 0 and not plan.blocked:
+                    try:
+                        s_raw = self.sonarr.library("/api/v3/series") or []
+                        t_map = self.sonarr.tags() or {}
+                        s_tags = {
+                            str(s["id"]): [t_map.get(int(tid), str(tid)) for tid in (s.get("tags") or []) if str(tid).isdigit()]
+                            for s in s_raw
+                            if isinstance(s, dict) and s.get("id") is not None
+                        }
+                        all_eps: list[dict[str, Any]] = []
+                        for s_item in s_raw:
+                            if isinstance(s_item, dict) and s_item.get("id") is not None:
+                                ep_list = self.sonarr.library(f"/api/v3/episode?seriesId={int(s_item['id'])}") or []
+                                for ep in ep_list:
+                                    if isinstance(ep, dict):
+                                        all_eps.append(
+                                            {
+                                                "id": ep.get("id"),
+                                                "seriesId": ep.get("seriesId") or s_item["id"],
+                                                "seasonNumber": ep.get("seasonNumber"),
+                                                "size_bytes": int((ep.get("episodeFile") or {}).get("size") or ep.get("size") or 0),
+                                                "watched": bool(ep.get("watched", False)),
+                                                "added_at": (ep.get("episodeFile") or {}).get("dateAdded") or ep.get("airDateUtc") or "",
+                                            }
+                                        )
+                        fav_ep_ids: Optional[set[str]] = set()
+                        if self.jellyfin.configured:
+                            jf_u = self.jellyfin.users()
+                            if not isinstance(jf_u, list):
+                                fav_ep_ids = None
+                            else:
+                                for u in jf_u:
+                                    if isinstance(u, dict) and u.get("Id"):
+                                        uname = str(u.get("Name") or "").strip().lower()
+                                        if uname in self.s.service_usernames:
+                                            continue
+                                        eps_fav = self.jellyfin.user_episode_favorites(str(u["Id"]))
+                                        if eps_fav is None:
+                                            fav_ep_ids = None
+                                            break
+                                        for ef in eps_fav:
+                                            if isinstance(ef, dict) and ef.get("Id"):
+                                                fav_ep_ids.add(str(ef["Id"]))
+                        summary["retention"]["season_plan"] = plan_season_retention_actions(
+                            episodes=all_eps,
+                            series_tags_by_id=s_tags,
+                            active_sessions=jf_sessions,
+                            favorite_episode_ids=fav_ep_ids,
+                            settings=self.s,
+                            stage=plan.stage,
+                        )
+                    except Exception as exc:
+                        summary["errors"].append(f"season_retention: {type(exc).__name__}")
                 if plan.pause_downloader and self.apply_mode and self.sab.configured:
                     self.sab.pause()
 
@@ -785,6 +848,65 @@ class MediaSyncRuntime:
                 )
             except Exception as exc:
                 summary["errors"].append(f"sab_tuning_apply: {type(exc).__name__}")
+
+        if self.s.enable_collection_sync:
+            try:
+                summary["tasks"]["collection_sync"] = run_collection_sync_task(
+                    jellyfin=self.jellyfin,
+                    policy_file=self.s.collection_policy_file,
+                    confirm_hash=self.s.collection_confirm_hash,
+                    max_changes=self.s.collection_max_changes,
+                    apply_actions=self.apply_mode,
+                    snapshots=self._collection_snapshots,
+                    persist_snapshot_fn=lambda _snaps: self._save_state(force=True),
+                    plan_seen=self._collection_plan_seen,
+                    plan_max_age_sec=self.s.collection_plan_max_age_sec,
+                    now=now,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"collection_sync: {type(exc).__name__}")
+
+        if self.s.enable_orphan_import:
+            orphan_active: Optional[set[str]] = set()
+            q_ok = True
+            if self.sab.configured:
+                if sab_queue is None:
+                    q_ok = False
+                else:
+                    for slot in sab_queue.get("slots") or []:
+                        if isinstance(slot, dict) and slot.get("filename"):
+                            orphan_active.add(str(slot["filename"]))
+            for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                if not client.configured:
+                    continue
+                recs = arr_queues.get(app_name)
+                if recs is None:
+                    q_ok = False
+                else:
+                    for rec in recs:
+                        if isinstance(rec, dict) and rec.get("title"):
+                            orphan_active.add(str(rec["title"]))
+            for app_name, client, ep in (
+                ("radarr", self.radarr, "/api/v3/movie"),
+                ("sonarr", self.sonarr, "/api/v3/series"),
+            ):
+                if not client.configured:
+                    continue
+                try:
+                    summary["tasks"][f"orphan_import_{app_name}"] = run_orphan_alias_import_task(
+                        app_name=app_name,
+                        client=client,
+                        library_items=client.library(ep),
+                        active_titles=orphan_active if q_ok else None,
+                        downloads_dir=self.s.downloads_dir,
+                        mount_ok=m_ok,
+                        now=now,
+                        settle_sec=self.s.orphan_settle_sec,
+                        min_size_mb=self.s.force_import_min_size_mb,
+                        apply_actions=self.apply_mode,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"orphan_import_{app_name}: {type(exc).__name__}")
 
         self._write_heartbeat()
         self._save_state()

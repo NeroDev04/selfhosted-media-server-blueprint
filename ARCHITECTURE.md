@@ -21,6 +21,7 @@ compose/
 scripts/
   setup_wizard.py                 Guided English setup wizard (dry-run, auto-sizing, device detection)
   bootstrap_stack.py              Optional local API wiring helper (dry-run default, no indexers)
+  jellyfin_config.py              Optional Jellyfin branding/CSS/dashboard configurator (plan hash + snapshot)
   media_sync.py                   Modular media management daemon (dry-run default)
   require_mount_entrypoint.sh     Fail-closed mount & canary guard
   backup_configs.sh               Online SQLite backup + optional mirror/rclone
@@ -47,9 +48,10 @@ scripts/
     sync_cards.py                 Neutral event/progress cards, Markdown, dedup tracker
     sync_live_cards.py            Opt-in live-edited Discord progress cards (429/404 safe, https-only)
     sync_access.py                Opt-in explicit Jellyfin user policy sync (hash-gated + snapshots)
+    sync_collections.py           Opt-in explicit Jellyfin BoxSet guardian (plan hash + snapshots)
     sync_media_ops.py             Claims, retry breaker, queue classifier, consistency, debounce
-    sync_retention.py             Fail-closed 3-stage hysteresis retention planner
-    sync_tasks.py                 12 opt-in task loops (all default false + triple opt-in) + Markdown summary
+    sync_retention.py             Fail-closed 3-stage item & optional season-level retention planner
+    sync_tasks.py                 13 opt-in task loops (all default false + triple opt-in) + Markdown summary
     sync_queue.py                 Throttle hysteresis, /proc/stat load, tuning diff, access audit
 host/                             Commented OS templates (never auto-installed)
 templates/                        Optional Caddy, Recyclarr starter, access-map example, init wrapper
@@ -85,13 +87,13 @@ tests/                            Isolated tests with synthetic fixtures only
 | Branded panorama/banner image rendering | **Excluded** | Omitted intentionally (static branded artwork / asset-heavy); neutral text/embed cards replace it. |
 | Explicit user access synchronization | **Implemented (opt-in)** | `sync_access.py` (`MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`): explicit JSON map, rejects wildcards/duplicates/unknown folders/admin edits/global grants, requires `plan_sha256` bound to `server_id` + `user_id` + previous & desired policy (with expiry & pre-write re-check), persists `previous_policy` snapshot atomically before write, reports `partial_failure`. |
 | Read-only least-privilege access audit | **Implemented** | `sync_queue.audit_user_access()` flags `EnableAllFolders` / `IsAdministrator` for non-service accounts. |
-| Client-specific homescreen YAML sync / custom boxset purge | **Excluded** | Client-specific config format & custom collection deletion omitted for safety; users manage homescreens/collections inside Jellyfin. |
+| Client-specific homescreen YAML sync / custom boxset purge | **Implemented (generic BoxSet)** / Excluded (client YAML) | `sync_collections.py` (`MEDIA_SYNC_ENABLE_COLLECTION_SYNC=false`, `templates/media-sync/collections-policy.example.json`) handles explicit `BoxSet` groupings with `plan_sha256` & pre-write snapshots (never deletes media files); proprietary client homescreen YAML stays excluded. |
 | Cross-service deletion & Seerr request sync | **Implemented (opt-in)** | `run_deletion_sync_task` (`MEDIA_SYNC_ENABLE_DELETION_SYNC=false`, `MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS=false`): triple opt-in + `plan_sha256` bound to exact service/URL/ID/provider-ID/path/action/requests + expiry + cap + favorite/stream/download/duplicate-title/symlink guards + pre-delete re-check + atomic `recovery_log` written before removal (**metadata & request recovery only, NOT media-file backup**). |
 | Favorite-to-tag protection sync | **Implemented (opt-in)** | `run_favorite_sync_task` propagates Jellyfin favorites to protected Radarr/Sonarr tags. |
 | Maintainerr exclusion guard (tags, import age, episode favorites) | **Implemented (opt-in)** | `run_maintainerr_guard_task` protects tagged items, recently imported items (`MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS=60`), and series with favorited episodes. |
 | Auto-import scan for completed queue items | **Implemented (opt-in)** | `run_auto_import_task` triggers `DownloadedMoviesScan`/`DownloadedEpisodesScan` when settled and `mount_ok=true`. |
 | Blocked-queue `ManualImport` fallback | **Implemented (opt-in)** | `run_force_import_task` (`MEDIA_SYNC_ENABLE_FORCE_IMPORT=false`): path-containment, symlink, sample, size, and unique-candidate checks before `ManualImport`. |
-| Orphaned download alias-match `ManualImport` | **Partial** | Blocked-queue `ManualImport` fallback is implemented; blind folder-scan alias matching without a queue record is intentionally omitted to avoid false-positive imports. |
+| Orphaned download alias-match `ManualImport` | **Implemented (opt-in)** | `run_orphan_alias_import_task` (`MEDIA_SYNC_ENABLE_ORPHAN_IMPORT=false`): settled, non-symlink, same-device, active-queue-excluded, strictly single library match (`match_orphan_candidate`) + containment check. |
 | Queue auto-healing & retry circuit breaker | **Implemented (opt-in)** | `run_queue_healing_task` + `RetryCircuitBreaker` (grace period, cooldown, lockout). |
 | Backlog search (missing monitored items) | **Implemented (opt-in)** | `run_backlog_search_task` with retry budget & per-cycle cap. |
 | Unfound-movie one-time alert monitor | **Implemented (opt-in, read-only)** | `run_unfound_movies_task` (`MEDIA_SYNC_ENABLE_UNFOUND_MOVIES=false`, grace `7200s`), deduplicated in `state.json`, clears when resolved. |
@@ -101,11 +103,11 @@ tests/                            Isolated tests with synthetic fixtures only
 | Startup downloader misc config tuning | **Implemented (opt-in)** | Read-only `compute_tuning_diff` by default; `run_sab_tuning_apply_task` (`MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY=false`) writes `sab_tuning_backup` before mutating. |
 | Staging cleanup (`complete/` & `incomplete/`) | **Implemented (opt-in)** | `run_usenet_cleanup_task` age-gated, non-symlink, containment-checked, fail-closed on missing queue/mount. Orphaned SABnzbd slot guessing without explicit deletion records is omitted. |
 | 3-stage storage retention safeguards (`80/90/95%`) | **Implemented** | `sync_retention.py` hysteresis planner, favorite/tag/stream/API/mount fail-closed guards, triple opt-in + JIT write probe. |
-| Season-level retention pruning inside one series | **Partial** | Item-level (movie/series) retention is implemented; partial per-season deletion inside active series is omitted to keep recovery simple and predictable. |
+| Season-level retention pruning inside one series | **Implemented (opt-in, proposal-only)** | `plan_season_retention_actions` (`MEDIA_SYNC_RETENTION_SEASON_LEVEL=false`): protects latest season, tags, active streams, and favorited episodes; never deletes files directly. |
 | Backup, SQLite integrity, mirror, optional `rclone`, restore | **Implemented** | `backup_configs.sh`, `restore_from_backup.sh` (tar-slip/symlink/sidecar safe, `.env` excluded by default). |
 | Monitoring, update collector, host maintenance, thermal limiter | **Implemented (opt-in)** | `monitoring`, `updates`, `container_update_report.py`, `host_maintenance.py`, `cpu_thermal_limit.py`. |
-| Custom Jellyfin UI themes, binary patches & private XML presets | **Excluded** | Unlicensed assets / fragile version-coupled patches excluded; install optional themes/plugins only from official Jellyfin docs (`https://jellyfin.org/docs/`). |
-| Language-specific quality-profile YAMLs & indexer/provider presets | **Excluded** | Generic starter skeleton only (`templates/recyclarr/`); configure authorized sources and profiles locally via official docs. |
+| Custom Jellyfin UI themes, binary patches & private XML presets | **Generic alternative implemented** / Private assets excluded | `scripts/jellyfin_config.py` + neutral `templates/jellyfin/branding-profile.example.json` & `custom-theme.example.css` (MIT, zero external URLs) handle API-driven branding/CSS/dashboard settings safely; unlicensed themes and binary patches (`seerr-patches`) stay excluded. |
+| Language-specific quality-profile YAMLs & indexer/provider presets | **Generic starter skeletons implemented** / Vendor presets excluded | Neutral English skeletons `templates/recyclarr/radarr-hd-bluray-web.yml.example` & `sonarr-hd-bluray-web.yml.example` (no keys or bundled TRaSH IDs); add authorized sources locally via official docs. |
 
 ### Rollback & Recovery Artifacts (`media_sync_state.json`, mode `0600`)
 

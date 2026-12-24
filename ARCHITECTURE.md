@@ -85,6 +85,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Docker Compose `v2.40.3` | Base + all 13 profiles + all 4 overlays validated |
 | All 20 pinned image tags/digests | Verified read-only via Docker Hub / GHCR APIs (no pulls) |
 | Clean-host single-tier E2E (`ubuntu-latest`) | `jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` healthy; loopback-only; read-only `/data/media`; live SQLite backup/restore |
+| Clean-host two-tier E2E (`ubuntu-latest`) | Loopback ext4 disk auto-detected; `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`; `jellyfin` + `media-sync` healthy; `healthcheck.py` OK |
 | `arm64` / `aarch64` | **Not runtime-tested** (upstream manifests exist for multi-arch tags checked) |
 | macOS / Windows / Podman | **Not tested** (GNU `tar` options & Linux `stat`/sysfs differ) |
 | GPU transcoding overlays | **Syntax checked only** |

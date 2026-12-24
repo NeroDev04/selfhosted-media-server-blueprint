@@ -84,8 +84,15 @@ jobs:
           GUARD_LOGS="$(docker logs jellyfin 2>&1 || true)"
           echo "$GUARD_LOGS"
           echo "$GUARD_LOGS" | grep -q '\[mount-guard\] ERROR:'
-          RUNNING="$(docker inspect -f '{{.State.Running}}' jellyfin)"
-          test "$RUNNING" = "false"
+          # Because restart: unless-stopped is set, Docker cycles restarting/exited with ExitCode=1
+          STATUS="$(docker inspect -f '{{.State.Status}}' jellyfin)"
+          RESTARTS="$(docker inspect -f '{{.RestartCount}}' jellyfin)"
+          echo "Guard check container status=${STATUS} restarts=${RESTARTS}"
+          test "$RESTARTS" -ge 1 -o "$STATUS" = "restarting" -o "$STATUS" = "exited"
+          if curl -fsS --max-time 2 http://127.0.0.1:8096/health >/dev/null 2>&1; then
+            echo "ERROR: Jellyfin /health responded despite missing mount canary!" >&2
+            exit 1
+          fi
           docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" down -v --remove-orphans
 
       - name: Start isolated single-tier multi-container stack (synthetic media)

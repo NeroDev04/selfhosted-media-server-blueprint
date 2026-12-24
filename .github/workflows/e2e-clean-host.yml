@@ -165,8 +165,9 @@ jobs:
           d = json.load(open(sys.argv[1]))
           assert d["dry_run"] is True, d
           assert d["mount_ok"] is True, d
-          assert d["retention"]["applied_deletions"] == [], d
-          print("MEDIA_SYNC_E2E_OK", {"mount_ok": d["mount_ok"], "dry_run": d["dry_run"], "errors": d["errors"]})
+          assert d["retention"] is None or d["retention"]["applied_deletions"] == [], d
+          assert d["errors"] == [], d
+          print("MEDIA_SYNC_E2E_OK", {"mount_ok": d["mount_ok"], "dry_run": d["dry_run"], "retention": d["retention"], "errors": d["errors"]})
           ' "$E2E_ROOT/ms_once.json"
 
           # Read-only healthcheck against all live loopback endpoints

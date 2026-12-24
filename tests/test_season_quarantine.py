@@ -146,6 +146,14 @@ class TestSeasonQuarantineDefaultsAndClients(unittest.TestCase):
         self.assertTrue(sab.resume())
         self.assertIn("mode=resume", http_sab.calls[0][1])
 
+        # SABnzbd 5.x set_config returns {"config": {"misc": {<keyword>: ...}}} without "status".
+        sab_cfg_ok = DownloaderClient("http://sab.invalid:8080", "k", http=_FakeHttp(200, {"config": {"misc": {"cache_limit": "128M"}}}))
+        self.assertTrue(sab_cfg_ok.set_misc_config("cache_limit", "128M"))
+        sab_cfg_err = DownloaderClient("http://sab.invalid:8080", "k", http=_FakeHttp(200, {"status": False, "error": "bad"}))
+        self.assertFalse(sab_cfg_err.set_misc_config("cache_limit", "128M"))
+        sab_cfg_empty = DownloaderClient("http://sab.invalid:8080", "k", http=_FakeHttp(200, {}))
+        self.assertFalse(sab_cfg_empty.set_misc_config("cache_limit", "128M"))
+
         http_m = _FakeHttp(200, [{"id": 1}])
         m = MaintainerrClient("http://maintainerr.invalid:6246", http=http_m)
         self.assertEqual(m.collections(), [{"id": 1}])

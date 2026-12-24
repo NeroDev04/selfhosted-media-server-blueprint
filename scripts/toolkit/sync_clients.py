@@ -410,7 +410,13 @@ class DownloaderClient(_BaseClient):
             {"mode": "set_config", "section": "misc", "keyword": keyword, "value": value},
             timeout=timeout,
         )
-        return isinstance(data, dict) and bool(data.get("status", False))
+        if not isinstance(data, dict) or data.get("status") is False or data.get("error"):
+            return False
+        if data.get("status") is True:
+            return True
+        # SABnzbd 5.x returns {"config": {"misc": {<keyword>: <value>}}} instead of {"status": true}.
+        cfg = data.get("config")
+        return isinstance(cfg, dict) and isinstance(cfg.get("misc"), dict) and keyword in cfg["misc"]
 
     def queue_priority(self, nzo_id: str, priority: int, *, timeout: float = 6.0) -> bool:
         if not nzo_id.strip():

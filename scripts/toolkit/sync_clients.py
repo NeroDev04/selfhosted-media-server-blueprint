@@ -199,6 +199,19 @@ class JellyfinApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def trigger_refresh(self, *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/Library/Refresh",
+            headers=self._headers(),
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
 
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""
@@ -333,6 +346,23 @@ class ArrApiClient(_BaseClient):
         data = self._get(f"/api/v3/manualimport?{qs}", headers=self._headers(), timeout=timeout)
         return data if isinstance(data, list) else None
 
+    def episodes(self, series_id: int, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode({"seriesId": str(int(series_id))})
+        data = self._get(f"/api/v3/episode?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def episode_files(self, series_id: int, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode({"seriesId": str(int(series_id))})
+        data = self._get(f"/api/v3/episodefile?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def quality_profiles(self, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        data = self._get("/api/v3/qualityprofile", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def delete_episode_file(self, episode_file_id: int, *, timeout: float = 8.0) -> bool:
+        return self.delete_item(f"/api/v3/episodefile/{int(episode_file_id)}", timeout=timeout)
+
 
 class DownloaderClient(_BaseClient):
     """SABnzbd-compatible API client for authorized Usenet queue monitoring."""
@@ -367,6 +397,10 @@ class DownloaderClient(_BaseClient):
 
     def pause(self, *, timeout: float = 6.0) -> bool:
         data = self._api({"mode": "pause"}, timeout=timeout)
+        return isinstance(data, dict) and bool(data.get("status", False))
+
+    def resume(self, *, timeout: float = 6.0) -> bool:
+        data = self._api({"mode": "resume"}, timeout=timeout)
         return isinstance(data, dict) and bool(data.get("status", False))
 
     def set_misc_config(self, keyword: str, value: str, *, timeout: float = 6.0) -> bool:
@@ -471,6 +505,16 @@ class MaintainerrClient:
             return None
         status, payload, err = self.http.request(
             "GET", f"{self.base_url}/api/exclusions", timeout=timeout, service="maintainerr", max_retries=1
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, list) else None
+
+    def collections(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        if not self.configured:
+            return None
+        status, payload, err = self.http.request(
+            "GET", f"{self.base_url}/api/collections", timeout=timeout, service="maintainerr", max_retries=1
         )
         if err is not None or status is None or status >= 400:
             return None

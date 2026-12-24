@@ -36,6 +36,7 @@ python3 -m py_compile \
     scripts/jellyfin_config.py \
     scripts/media_audit.py \
     scripts/media_sync.py \
+    scripts/season_quarantine.py \
     scripts/setup_wizard.py \
     scripts/toolkit/*.py \
     tests/*.py

@@ -8,8 +8,11 @@ on:
       - docker-compose.yml
       - compose/**
       - scripts/bootstrap_stack.py
+      - scripts/jellyfin_config.py
       - scripts/media_sync.py
+      - scripts/season_quarantine.py
       - scripts/toolkit/**
+      - templates/recyclarr/**
       - tests/live_e2e_harness.py
       - .github/workflows/e2e-live-api.yml
   pull_request:
@@ -17,8 +20,11 @@ on:
       - docker-compose.yml
       - compose/**
       - scripts/bootstrap_stack.py
+      - scripts/jellyfin_config.py
       - scripts/media_sync.py
+      - scripts/season_quarantine.py
       - scripts/toolkit/**
+      - templates/recyclarr/**
       - tests/live_e2e_harness.py
       - .github/workflows/e2e-live-api.yml
 
@@ -90,8 +96,40 @@ jobs:
             sleep 5
           done
 
+      - name: Generate tiny legal synthetic MP4 fixture inside Jellyfin ffmpeg (zero real media)
+        run: |
+          mkdir -p "$E2E_ROOT/media/movies/Synthetic Demo (2025)"
+          docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffmpeg -y -v error \
+            -f lavfi -i color=c=black:s=64x64:d=1 \
+            -f lavfi -i anullsrc=r=44100:cl=mono \
+            -t 1 -c:v libx264 -pix_fmt yuv420p -c:a aac \
+            /tmp/synthetic-demo.mp4
+          docker cp jellyfin:/tmp/synthetic-demo.mp4 "$E2E_ROOT/media/movies/Synthetic Demo (2025)/Synthetic Demo (2025).mp4"
+          chmod 644 "$E2E_ROOT/media/movies/Synthetic Demo (2025)/Synthetic Demo (2025).mp4"
+          docker exec jellyfin rm -f /tmp/synthetic-demo.mp4
+          ls -lh "$E2E_ROOT/media/movies/Synthetic Demo (2025)/Synthetic Demo (2025).mp4"
+
       - name: Run live bootstrap_stack.py and media-sync harness (no secret echo)
         run: python3 tests/live_e2e_harness.py
+
+      - name: Probe Recyclarr v9.1.0 neutral starter profile sync against disposable Radarr
+        run: |
+          RADARR_KEY="$(python3 -c 'import xml.etree.ElementTree as ET, sys; print(ET.parse(sys.argv[1]).getroot().find("ApiKey").text.strip())' "$E2E_ROOT/config/radarr/config.xml")"
+          echo "::add-mask::${RADARR_KEY}"
+          mkdir -p "$E2E_ROOT/config/recyclarr"
+          cp templates/recyclarr/radarr-hd-bluray-web.yml.example "$E2E_ROOT/config/recyclarr/recyclarr.yml"
+          set +e
+          OUT="$(docker run --rm --user "$(id -u):$(id -g)" \
+            --network "$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' radarr)" \
+            -v "$E2E_ROOT/config/recyclarr:/config" \
+            -e "RADARR_API_KEY=${RADARR_KEY}" \
+            ghcr.io/recyclarr/recyclarr:9.1.0 \
+            recyclarr sync --preview 2>&1)"
+          RC=$?
+          set -e
+          SAFE_OUT="${OUT//${RADARR_KEY}/***}"
+          echo "RECYCLARR_SYNC_PREVIEW_EXIT=${RC}"
+          echo "$SAFE_OUT" | tail -n 30
 
       - name: Teardown isolated live API stack
         if: always()

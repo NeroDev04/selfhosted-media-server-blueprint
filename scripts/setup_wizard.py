@@ -411,12 +411,13 @@ def run_wizard(args: argparse.Namespace) -> int:
         print("       - Live Discord progress cards (MEDIA_SYNC_LIVE_CARDS_ENABLED=false)")
         print("       - Explicit access sync (copy templates/media-sync/access-map.example.json)")
         print("       - Collection/BoxSet policy (copy templates/media-sync/collections-policy.example.json)")
-        print("       - Deletion/Seerr sync, unfound alerts, SAB queue control, force/orphan import, season retention, tuning apply")
+        print("       - Deletion/Seerr sync, unfound alerts, SAB queue control, force/orphan import, season quarantine/restore (scripts/season_quarantine.py), tuning apply")
     print("  10. Optional Jellyfin branding/CSS & dashboard settings (dry-run default):")
     print("      Copy templates/jellyfin/branding-profile.example.json, then run:")
     print("      python3 scripts/jellyfin_config.py --profile <LOCAL_PROFILE.json>")
     if "quality-profiles" in selected_profiles:
         print("  11. Optional Recyclarr neutral starter skeletons: templates/recyclarr/radarr-hd-bluray-web.yml.example & sonarr-hd-bluray-web.yml.example")
+    print("  12. Optional bare-metal Linux thermal unit template: host/systemd/cpu-thermal-limit.service.example")
     return 0
 
 

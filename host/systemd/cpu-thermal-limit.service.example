@@ -1,0 +1,23 @@
+# Optional bare-metal systemd template for scripts/cpu_thermal_limit.py (MIT License).
+# Review paths and keep dry-run default before enabling.
+# Install manually only:
+#   sudo cp host/systemd/cpu-thermal-limit.service.example /etc/systemd/system/cpu-thermal-limit.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cpu-thermal-limit.service
+[Unit]
+Description=Optional CPU Thermal Limiter (Dry-Run by Default)
+After=multi-user.target
+
+[Service]
+Type=simple
+Environment=THERMAL_APPLY=false
+Environment=CPU_TEMP_HIGH_MC=68000
+Environment=CPU_TEMP_SOFT_MC=66000
+Environment=CPU_TEMP_COOL_MC=64000
+Environment=CPU_MIN_KHZ=800000
+Environment=CPU_MAX_KHZ=2000000
+ExecStart=/usr/bin/python3 <PROJECT_DIR>/scripts/cpu_thermal_limit.py
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

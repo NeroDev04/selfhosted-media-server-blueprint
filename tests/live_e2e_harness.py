@@ -615,7 +615,167 @@ def main() -> int:
         sab_misc = sab.get_misc_config()
         tun_prev = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store={}, apply_actions=False)
         assert tun_prev["dry_run"] is True and not tun_prev["blocked"], tun_prev
-        print("PARITY_LIVE_E2E_OK (Jellyfin 12 policy+branding rollback, collections preview, Radarr unfound, SAB tuning)")
+
+        # Live SABnzbd tuning apply + rollback from backup_store
+        sab_backup: dict[str, object] = {}
+        tun_app = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store=sab_backup, apply_actions=True)
+        assert not tun_app["blocked"] and not tun_app["errors"], tun_app
+        if tun_app["applied"]:
+            for orig_k, orig_v in sab_backup.items():
+                assert sab.set_misc_config(orig_k, str(orig_v)) is True, f"Failed restoring SABnzbd {orig_k}"
+            print(f"SABNZBD_LIVE_TUNING_APPLY_AND_RESTORE_OK ({len(tun_app['applied'])} keys)")
+        else:
+            # Verify live misc_config write + exact restore using harmless boolean key
+            orig_flag = str((sab_misc or {}).get("pause_on_pwrar", "0"))
+            alt_flag = "1" if orig_flag in ("0", "", "False", "false") else "0"
+            assert sab.set_misc_config("pause_on_pwrar", alt_flag) is True
+            chk_misc = sab.get_misc_config() or {}
+            assert str(chk_misc.get("pause_on_pwrar")) == alt_flag, chk_misc
+            assert sab.set_misc_config("pause_on_pwrar", orig_flag) is True
+            print("SABNZBD_LIVE_MISC_TOGGLE_AND_RESTORE_OK")
+
+        # Live SABnzbd pause/resume cycle + restore
+        assert sab.pause() is True
+        assert bool((sab.queue() or {}).get("paused")) is True
+        assert sab.resume() is True
+        assert bool((sab.queue() or {}).get("paused")) is False
+        from toolkit.sync_tasks import run_sab_queue_control_task  # noqa: PLC0415
+        qc_dry = run_sab_queue_control_task(sab=sab, sab_queue=sab.queue(), apply_actions=False)
+        assert qc_dry["ok"] and qc_dry["dry_run"], qc_dry
+        print("SABNZBD_LIVE_PAUSE_RESUME_OK")
+
+        # 7. Live Jellyfin 12 BoxSet removal proving underlying synthetic Movie & file remain intact
+        synth_movie_file = media_dir / "movies" / "Synthetic Demo (2025)" / "Synthetic Demo (2025).mp4"
+        if synth_movie_file.is_file():
+            orig_movie_bytes = synth_movie_file.read_bytes()
+            qs_vf = urllib.parse.urlencode(
+                {"name": "Movies", "collectionType": "movies", "paths": "/data/media/movies", "refreshLibrary": "true"}
+            )
+            st_vf, _ = _http_req("POST", f"http://127.0.0.1:8096/Library/VirtualFolders?{qs_vf}", headers=jf_auth_hdr)
+            assert st_vf in (200, 204), f"Failed creating Jellyfin Movies library: HTTP {st_vf}"
+            movies_found = []
+            for _ in range(30):
+                st_m, body_m = _http_req(
+                    "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr
+                )
+                if st_m == 200:
+                    movies_found = json.loads(body_m).get("Items") or []
+                    if movies_found:
+                        break
+                time.sleep(2.0)
+            assert movies_found, "Jellyfin 12 did not index synthetic movie fixture"
+            movie_id = str(movies_found[0]["Id"])
+
+            qs_col = urllib.parse.urlencode({"Name": "Disposable BoxSet", "Ids": movie_id})
+            st_c, body_c = _http_req("POST", f"http://127.0.0.1:8096/Collections?{qs_col}", headers=jf_auth_hdr)
+            assert st_c in (200, 201, 204), f"Failed creating synthetic BoxSet: HTTP {st_c}"
+            live_bs = jf_client.items(item_types="BoxSet")
+            assert isinstance(live_bs, list) and any(b.get("Name") == "Disposable BoxSet" for b in live_bs), live_bs
+
+            col_deny = Path(td) / "live_cols_deny.json"
+            col_deny.write_text(json.dumps({"allow_names": [], "deny_names": ["Disposable BoxSet"], "deny_ids": []}), encoding="utf-8")
+            c_deny_prev = run_collection_sync_task(
+                jellyfin=jf_client, policy_file=str(col_deny), confirm_hash="", max_changes=5, apply_actions=False
+            )
+            assert c_deny_prev["ok"] and len(c_deny_prev["proposals"]) == 1 and c_deny_prev["plan_sha256"], c_deny_prev
+            c_deny_bad = run_collection_sync_task(
+                jellyfin=jf_client, policy_file=str(col_deny), confirm_hash="bad", max_changes=5, apply_actions=True
+            )
+            assert c_deny_bad["blocked"] and c_deny_bad["reason"] == "confirm_hash_mismatch", c_deny_bad
+            c_snaps: list[dict] = []
+            c_deny_app = run_collection_sync_task(
+                jellyfin=jf_client, policy_file=str(col_deny), confirm_hash=c_deny_prev["plan_sha256"],
+                max_changes=5, apply_actions=True, snapshots=c_snaps,
+            )
+            assert c_deny_app["ok"] and len(c_deny_app["applied"]) == 1, c_deny_app
+            after_bs = jf_client.items(item_types="BoxSet") or []
+            assert not any(b.get("Name") == "Disposable BoxSet" for b in after_bs), after_bs
+            st_chk, body_chk = _http_req(
+                "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr
+            )
+            assert st_chk == 200 and any(str(m.get("Id")) == movie_id for m in (json.loads(body_chk).get("Items") or []))
+            assert synth_movie_file.read_bytes() == orig_movie_bytes
+            print("JELLYFIN_LIVE_BOXSET_REMOVAL_PRESERVES_MOVIE_OK")
+        else:
+            print("JELLYFIN_LIVE_BOXSET_SKIPPED (no synthetic mp4 fixture present)")
+
+        # 8. Live Radarr quality profiles + manual_import_candidates API check (no providers/indexers)
+        r_profs = radarr_client.quality_profiles()
+        assert isinstance(r_profs, list) and len(r_profs) >= 1, r_profs
+        orphan_dir = Path(td) / "synthetic_orphan"
+        orphan_dir.mkdir()
+        r_mi = radarr_client.manual_import_candidates("/data/media/movies")
+        assert isinstance(r_mi, list), f"Radarr /api/v3/manualimport unexpected response: {type(r_mi).__name__}"
+        print(f"RADARR_LIVE_PROFILES_AND_MANUALIMPORT_OK (profiles={len(r_profs)}, candidates={len(r_mi)})")
+
+        # 9. HYBRID E2E: real same-device filesystem quarantine/restore + live Jellyfin users/sessions/refresh
+        import datetime as _dt  # noqa: PLC0415
+        from toolkit.sync_config import SyncSettings as _SS  # noqa: PLC0415
+        from toolkit.sync_season_quarantine import restore_quarantined_season, run_season_quarantine_task  # noqa: PLC0415
+
+        class _HybridGuard:
+            def verify_integrity(self):
+                return True, []
+
+        class _HybridSonarr:
+            configured = True
+            base_url = "http://sonarr.hybrid.local:8989"
+
+            def __init__(self, f1_p: Path, f2_p: Path) -> None:
+                self._f1 = f1_p
+                self._f2 = f2_p
+
+            def library(self, ep: str):
+                return [{"id": 99, "title": "Synthetic Hybrid Show", "tags": []}] if ep == "/api/v3/series" else []
+
+            def tags(self):
+                return {}
+
+            def episodes(self, _sid: int):
+                return [
+                    {"id": 1, "seriesId": 99, "seasonNumber": 1, "hasFile": True, "episodeFileId": 11},
+                    {"id": 2, "seriesId": 99, "seasonNumber": 2, "hasFile": True, "episodeFileId": 12},
+                ]
+
+            def episode_files(self, _sid: int):
+                return [
+                    {"id": 11, "path": str(self._f1), "dateAdded": "2023-01-01T00:00:00Z"},
+                    {"id": 12, "path": str(self._f2), "dateAdded": "2023-01-01T00:00:00Z"},
+                ]
+
+            def post_command(self, _payload: dict) -> bool:
+                return True
+
+        hq_root = Path(td) / "hq"
+        hm = hq_root / "media"
+        hq = hq_root / "quarantine"
+        (hm / "tv" / "S1").mkdir(parents=True)
+        (hm / "tv" / "S2").mkdir(parents=True)
+        hq.mkdir(parents=True)
+        hf1 = hm / "tv" / "S1" / "Hybrid.S01E01.mkv"
+        hf2 = hm / "tv" / "S2" / "Hybrid.S02E01.mkv"
+        hf1.write_bytes(b"H1" * 64)
+        hf2.write_bytes(b"H2" * 64)
+        h_settings = _SS(media_dir=str(hm), retention_min_days=30)
+        h_sonarr = _HybridSonarr(hf1, hf2)
+        h_now = _dt.datetime(2025, 6, 1, tzinfo=_dt.timezone.utc)
+        h_prev = run_season_quarantine_task(
+            sonarr=h_sonarr, jellyfin=jf_client, guard=_HybridGuard(), settings=h_settings,
+            quarantine_dir=str(hq), total_bytes=100, used_bytes=85, current_stage=0,
+            active_terms=set(), apply_actions=False, now_dt=h_now, now_epoch=time.time(),
+        )
+        assert h_prev["ok"] and len(h_prev["proposals"]) == 1, h_prev
+        h_app = run_season_quarantine_task(
+            sonarr=h_sonarr, jellyfin=jf_client, guard=_HybridGuard(), settings=h_settings,
+            quarantine_dir=str(hq), total_bytes=100, used_bytes=85, current_stage=0,
+            active_terms=set(), confirm_hash=h_prev["plan_sha256"], apply_actions=True,
+            now_dt=h_now, now_epoch=time.time(),
+        )
+        assert h_app["ok"] and not hf1.exists() and hf2.is_file(), h_app
+        h_res = restore_quarantined_season(Path(h_app["manifest_path"]), apply_actions=True)
+        assert h_res["ok"] and hf1.read_bytes() == b"H1" * 64, h_res
+        print("HYBRID_SEASON_QUARANTINE_RESTORE_OK (real fs + live Jellyfin users/sessions/refresh + synthetic Sonarr eps)")
+        print("PARITY_LIVE_E2E_OK (Jellyfin 12 policy+branding+BoxSet, SAB tuning+pause/resume, Radarr profiles+manualimport, hybrid quarantine)")
 
     print("ALL_LIVE_E2E_CHECKS_PASSED")
     return 0

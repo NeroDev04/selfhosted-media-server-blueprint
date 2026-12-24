@@ -78,6 +78,7 @@ from toolkit.sync_queue import (  # noqa: E402
     read_proc_stat,
 )
 from toolkit.sync_retention import plan_retention_actions, plan_season_retention_actions  # noqa: E402
+from toolkit.sync_season_quarantine import run_season_quarantine_task  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
     render_pipeline_summary,
     run_auto_import_task,
@@ -202,6 +203,9 @@ class MediaSyncRuntime:
         self._access_plan_seen: dict[str, float] = {}
         self._collection_snapshots: list[dict[str, Any]] = []
         self._collection_plan_seen: dict[str, float] = {}
+        self._season_quarantine_journal: list[dict[str, Any]] = []
+        self._season_quarantine_plan_seen: dict[str, float] = {}
+        self._paused_by_daemon: bool = False
         self._recovery_log: list[dict[str, Any]] = []
         self._deletion_plan_seen: dict[str, float] = {}
         self._unfound_alerted: set[str] = set()
@@ -229,6 +233,13 @@ class MediaSyncRuntime:
             self._collection_snapshots = [x for x in raw["collection_snapshots"] if isinstance(x, dict)]
         if isinstance(raw.get("collection_plan_seen"), dict):
             self._collection_plan_seen = {str(k): float(v) for k, v in raw["collection_plan_seen"].items() if isinstance(v, (int, float))}
+        if isinstance(raw.get("season_quarantine_journal"), list):
+            self._season_quarantine_journal = [x for x in raw["season_quarantine_journal"] if isinstance(x, dict)]
+        if isinstance(raw.get("season_quarantine_plan_seen"), dict):
+            self._season_quarantine_plan_seen = {
+                str(k): float(v) for k, v in raw["season_quarantine_plan_seen"].items() if isinstance(v, (int, float))
+            }
+        self._paused_by_daemon = bool(raw.get("paused_by_daemon", False))
         if isinstance(raw.get("recovery_log"), list):
             self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
         if isinstance(raw.get("deletion_plan_seen"), dict):
@@ -249,6 +260,9 @@ class MediaSyncRuntime:
             "access_plan_seen": self._access_plan_seen,
             "collection_snapshots": self._collection_snapshots,
             "collection_plan_seen": self._collection_plan_seen,
+            "season_quarantine_journal": self._season_quarantine_journal,
+            "season_quarantine_plan_seen": self._season_quarantine_plan_seen,
+            "paused_by_daemon": self._paused_by_daemon,
             "recovery_log": self._recovery_log,
             "deletion_plan_seen": self._deletion_plan_seen,
             "unfound_alerted": sorted(self._unfound_alerted),
@@ -535,7 +549,60 @@ class MediaSyncRuntime:
                     except Exception as exc:
                         summary["errors"].append(f"season_retention: {type(exc).__name__}")
                 if plan.pause_downloader and self.apply_mode and self.sab.configured:
-                    self.sab.pause()
+                    if self.sab.pause():
+                        self._paused_by_daemon = True
+                elif (
+                    not plan.pause_downloader
+                    and self._paused_by_daemon
+                    and self.s.season_quarantine_auto_resume_sab
+                    and self.apply_mode
+                    and self.sab.configured
+                ):
+                    if self.sab.resume():
+                        self._paused_by_daemon = False
+
+                if self.s.enable_season_quarantine:
+                    try:
+                        q_active_terms: Optional[set[str]] = set()
+                        q_terms_ok = True
+                        if self.sab.configured:
+                            if sab_queue is None:
+                                q_terms_ok = False
+                            else:
+                                for slot in sab_queue.get("slots") or []:
+                                    if isinstance(slot, dict) and slot.get("filename"):
+                                        q_active_terms.add(str(slot["filename"]))
+                        for app_n, cli in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                            if not cli.configured:
+                                continue
+                            q_recs = arr_queues.get(app_n)
+                            if q_recs is None:
+                                q_terms_ok = False
+                            else:
+                                for rec in q_recs:
+                                    if isinstance(rec, dict) and rec.get("title"):
+                                        q_active_terms.add(str(rec["title"]))
+                        summary["tasks"]["season_quarantine"] = run_season_quarantine_task(
+                            sonarr=self.sonarr,
+                            jellyfin=self.jellyfin,
+                            guard=self.guard,
+                            settings=self.s,
+                            quarantine_dir=self.s.season_quarantine_dir,
+                            total_bytes=total_b,
+                            used_bytes=used_b,
+                            current_stage=self._storage_stage,
+                            active_terms=q_active_terms if q_terms_ok else None,
+                            confirm_hash=self.s.season_quarantine_confirm_hash,
+                            apply_actions=self.apply_mode,
+                            max_seasons=self.s.season_quarantine_max_seasons,
+                            journal=self._season_quarantine_journal,
+                            persist_journal_fn=lambda _j: self._save_state(force=True),
+                            plan_seen=self._season_quarantine_plan_seen,
+                            plan_max_age_sec=self.s.season_quarantine_plan_max_age_sec,
+                            now_epoch=now,
+                        )
+                    except Exception as exc:
+                        summary["errors"].append(f"season_quarantine: {type(exc).__name__}")
 
         # 7. Optional opt-in task loops (all disabled by default; triple opt-in for mutations!)
         if self.s.enable_auto_import:
@@ -912,6 +979,23 @@ class MediaSyncRuntime:
         self._save_state()
         return summary
 
+    def shutdown(self) -> dict[str, bool]:
+        """Restore daemon-owned temporary SABnzbd throttle/pause state on graceful stop."""
+        actions = {"throttle_restored": False, "downloader_resumed": False}
+        if not self.apply_mode or not self.sab.configured:
+            return actions
+        if self.s.sab_throttle_enabled and self._throttle_tier > TIER_UNLIMITED:
+            if self.sab.set_speedlimit("0"):
+                self._throttle_tier = TIER_UNLIMITED
+                actions["throttle_restored"] = True
+        if self._paused_by_daemon and self.s.season_quarantine_auto_resume_sab:
+            if self.sab.resume():
+                self._paused_by_daemon = False
+                actions["downloader_resumed"] = True
+        if actions["throttle_restored"] or actions["downloader_resumed"]:
+            self._save_state(force=True)
+        return actions
+
 
 def build_mock_demo() -> dict[str, Any]:
     """Return synthetic event and progress cards with zero network or filesystem changes."""
@@ -990,10 +1074,13 @@ def main(argv: list[str] | None = None) -> int:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop_ev.set())
 
-        while not stop_ev.is_set():
-            res = runtime.run_cycle()
-            wait_sec = settings.poll_interval_active if res["active_work"] else settings.poll_interval_idle
-            stop_ev.wait(wait_sec)
+        try:
+            while not stop_ev.is_set():
+                res = runtime.run_cycle()
+                wait_sec = settings.poll_interval_active if res["active_work"] else settings.poll_interval_idle
+                stop_ev.wait(wait_sec)
+        finally:
+            runtime.shutdown()
         return 0
 
 

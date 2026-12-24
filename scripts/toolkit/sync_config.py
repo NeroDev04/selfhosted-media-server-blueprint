@@ -203,6 +203,13 @@ class SyncSettings:
     collection_max_changes: int = 5
     collection_plan_max_age_sec: float = 3600.0
     retention_season_level: bool = False
+    enable_season_quarantine: bool = False
+    season_quarantine_dir: str = ""
+    season_quarantine_confirm_hash: str = ""
+    season_quarantine_plan_max_age_sec: float = 3600.0
+    season_quarantine_max_seasons: int = 1
+    season_quarantine_purge_enabled: bool = False
+    season_quarantine_auto_resume_sab: bool = False
     enable_sab_tuning_apply: bool = False
 
     @classmethod
@@ -319,6 +326,13 @@ class SyncSettings:
             collection_max_changes=env_int("MEDIA_SYNC_COLLECTION_MAX_CHANGES", 5, min_val=1, max_val=50),
             collection_plan_max_age_sec=env_float("MEDIA_SYNC_COLLECTION_PLAN_MAX_AGE_SEC", 3600.0),
             retention_season_level=env_bool("MEDIA_SYNC_RETENTION_SEASON_LEVEL", False),
+            enable_season_quarantine=env_bool("MEDIA_SYNC_ENABLE_SEASON_QUARANTINE", False),
+            season_quarantine_dir=env_str("MEDIA_SYNC_SEASON_QUARANTINE_DIR", ""),
+            season_quarantine_confirm_hash=env_str("MEDIA_SYNC_SEASON_QUARANTINE_CONFIRM_HASH", ""),
+            season_quarantine_plan_max_age_sec=env_float("MEDIA_SYNC_SEASON_QUARANTINE_PLAN_MAX_AGE_SEC", 3600.0),
+            season_quarantine_max_seasons=env_int("MEDIA_SYNC_SEASON_QUARANTINE_MAX_SEASONS", 1, min_val=1, max_val=20),
+            season_quarantine_purge_enabled=env_bool("MEDIA_SYNC_SEASON_QUARANTINE_PURGE_ENABLED", False),
+            season_quarantine_auto_resume_sab=env_bool("MEDIA_SYNC_SEASON_QUARANTINE_AUTO_RESUME_SAB", False),
             enable_sab_tuning_apply=env_bool("MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY", False),
         )
 

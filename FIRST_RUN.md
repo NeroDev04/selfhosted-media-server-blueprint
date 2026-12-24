@@ -1,7 +1,7 @@
 # First-Run Wiring, Storage Layout & Operations Guide (`FIRST_RUN.md`)
 
 > [!WARNING]
-> **Public Beta (`v0.2.0-beta.4`):** All services bind to `127.0.0.1` by default. Follow these steps in an isolated test environment with synthetic media first, keep `MEDIA_SYNC_DRY_RUN=true`, and enter all secrets strictly locally (never committed to Git).
+> **Public Beta (`v0.2.0-beta.5`):** All services bind to `127.0.0.1` by default. Follow these steps in an isolated test environment with synthetic media first, keep `MEDIA_SYNC_DRY_RUN=true`, and enter all secrets strictly locally (never committed to Git).
 
 This guide explains how to connect the modular opt-in profiles after `docker compose up -d`, how storage paths behave, how to access Jellyfin from your LAN safely, and how to test backups or roll back upgrades.
 

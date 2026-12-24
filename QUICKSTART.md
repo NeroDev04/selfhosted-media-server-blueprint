@@ -1,7 +1,7 @@
 # Quick Start Guide (Wizard & Manual)
 
 > [!WARNING]
-> **Public Beta (`v0.2.0-beta.4`):** 50 automated tests, Compose validation (13 profiles / 20 services), ShellCheck, isolated `media-sync` container build/smoke tests, and clean-host **Single-Tier + Two-Tier** E2E smoke tests pass in CI. **`arm64`, GPU passthrough, remaining optional profiles, and live API mutations remain untested at runtime.** Test first in an isolated environment using synthetic media, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and keep all real secrets strictly local (never committed to Git).
+> **Public Beta (`v0.2.0-beta.5`):** 53 automated tests (including in-process HTTP contract tests for the 8 opt-in `media-sync` tasks), Compose validation (13 profiles / 20 services), ShellCheck, hardened `media-sync` container builds, Single-Tier + Two-Tier E2E, optional profiles E2E (`recyclarr` CLI smoke only, no profile sync), and live local API E2E (`bootstrap_stack.py` dry-run/apply/idempotency + SABnzbd runtime `set_speedlimit`) pass in CI. **External tunnels/hub keys (`remote-*`, `beszel-agent`), `arm64`, GPU passthrough, live `*arr`/Seerr/Maintainerr task mutations, and real providers/downloads remain untested or excluded (see [ARCHITECTURE.md](ARCHITECTURE.md)).** Test first in an isolated environment using synthetic media, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and keep all real secrets strictly local (never committed to Git).
 
 No AI assistant is required. Use either the guided setup wizard or the manual steps below.
 

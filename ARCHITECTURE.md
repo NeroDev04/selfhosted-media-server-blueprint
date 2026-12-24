@@ -136,7 +136,7 @@ tests/                            Isolated tests with synthetic fixtures only
 
 | Area | Layer | Status |
 | :--- | :--- | :--- |
-| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 93/93 tests, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
+| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 94/94 tests, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
 | `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |

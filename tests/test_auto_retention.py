@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import os
 from pathlib import Path
@@ -530,6 +531,121 @@ class TestAutoRetentionTimeProgressionAndSafety(unittest.TestCase):
             )
             self.assertEqual(son_d.deleted_files, [])
             self.assertTrue(any("policy_drifted_before_delete" in e for e in r_dr["errors"]))
+
+    def test_security_review_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td) / "media"
+            sdir = media / "tv" / "SpecialShow"
+            sdir.mkdir(parents=True)
+            f0 = sdir / "s0e1.mkv"
+            f1 = sdir / "s1e1.mkv"
+            f2 = sdir / "s2e1.mkv"
+            for f in (f0, f1, f2):
+                f.write_bytes(b"V" * 16)
+            series = [{"id": 20, "title": "SpecialShow", "tvdbId": 888, "path": str(sdir), "tags": [], "seasons": [{"seasonNumber": 1, "monitored": True}, {"seasonNumber": 2, "monitored": True}]}]
+            eps = {20: [{"id": 200, "seasonNumber": 0, "episodeFileId": 2000}, {"id": 201, "seasonNumber": 1, "episodeFileId": 2001}, {"id": 202, "seasonNumber": 2, "episodeFileId": 2002}]}
+            efiles = {20: [
+                {"id": 2000, "seasonNumber": 0, "path": str(f0), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+                {"id": 2001, "seasonNumber": 1, "path": str(f1), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+                {"id": 2002, "seasonNumber": 2, "path": str(f2), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+            ]}
+            now_dt = datetime.datetime(2026, 4, 1, tzinfo=UTC)
+            s = self._opt_in_settings(media)
+
+            # 1. Specials (seasonNumber=0) MUST stay separate from season 1!
+            r_sp = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=_FakeJellyfin(), maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s, seerr_requests=[],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertEqual(r_sp["proposals"][0]["season_number"], 0)
+
+            # 2. Missing episode file path MUST NOT fall back to series folder
+            ef_nopath = {20: [{**ef, "path": ""} if ef["id"] == 2000 else ef for ef in efiles[20]]}
+            r_np = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, ef_nopath),
+                jellyfin=_FakeJellyfin(), maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s, seerr_requests=[],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertGreaterEqual(r_np["stats"]["unsafe_path"], 1)
+
+            # 3. Unresolved favorite parent fails closed
+            jf_unres = _FakeJellyfin(watch_items={"u1": [{"Type": "Episode", "SeriesId": "missing-id", "UserData": {"IsFavorite": True}}]})
+            r_ur = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=jf_unres, maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s, seerr_requests=[],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(r_ur["blocked"] and r_ur["reason"] == "favorite_parent_unresolved")
+
+            # 4. Dry-run MUST NOT mutate guardian_state emergency_stage
+            gs_dry = {"emergency_stage": 0, "emergency_active": False}
+            run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=_FakeJellyfin(), maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s, seerr_requests=[],
+                total_bytes=100, used_bytes=96, active_terms=set(),
+                guardian_state=gs_dry, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertEqual(gs_dry["emergency_stage"], 0)
+
+            # 5. Live playback SeriesId match protects even without SeriesName
+            jf_sid = _FakeJellyfin(
+                series_items=[{"Id": "jf-20", "ProviderIds": {"Tvdb": "888"}}],
+                sessions=[{"NowPlayingItem": {"Name": "Ep", "SeriesId": "jf-20"}}],
+            )
+            r_sid = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=jf_sid, maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s, seerr_requests=[],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertEqual(r_sid["proposals"], [])
+            self.assertEqual(r_sid["stats"]["active_stream"], 1)
+
+            # 6. Historical In-Progress is protected in Stage 2, lifted for non-favorites in Stage 3 (distinct from live playback!)
+            s_all = dataclasses.replace(s, auto_retention_max_per_cycle=5)
+            jf_hist_ip = _FakeJellyfin(
+                series_items=[{"Id": "jf-20", "ProviderIds": {"Tvdb": "888"}}],
+                watch_items={"u1": [{"Type": "Episode", "SeriesId": "jf-20", "ParentIndexNumber": 0, "UserData": {"PlaybackPositionTicks": 5000}}]},
+            )
+            r_ip2 = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=jf_hist_ip, maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s_all, seerr_requests=[],
+                total_bytes=100, used_bytes=91, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertFalse(any(p["season_number"] == 0 for p in r_ip2["proposals"]))
+
+            r_ip3 = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=_FakeSonarr(series, eps, efiles),
+                jellyfin=jf_hist_ip, maintainerr=_FakeMaint(), seerr=_FakeSeerr(),
+                sab=_FakeSab(), guard=_FakeGuard(), settings=s_all, seerr_requests=[],
+                total_bytes=100, used_bytes=96, active_terms=set(),
+                guardian_state={}, apply_actions=False, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(any(p["season_number"] == 0 and p["tier"] == 8 for p in r_ip3["proposals"]))
+
+            # 7. Partial episode delete sets res["partial_failure"] = True
+            ef_two = {20: [efiles[20][0], {"id": 2003, "seasonNumber": 0, "path": str(f0), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"}, efiles[20][1], efiles[20][2]]}
+            son_p = _FakeSonarr(series, eps, ef_two)
+            son_p.fail_file_ids.add(2003)
+            r_pf = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son_p, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=_FakeGuard(),
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertFalse(r_pf["ok"])
+            self.assertTrue(r_pf["partial_failure"])
 
     def test_unfound_bidirectional_fav_sync_and_startup_throttle_reconcile(self) -> None:
         # Unfound skips announced / unavailable / queued movies

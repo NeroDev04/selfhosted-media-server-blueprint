@@ -282,6 +282,8 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
                 sname = str(it.get("SeriesName") or "")
                 snum_raw = it.get("IndexNumber") if itype == "Season" else it.get("ParentIndexNumber")
                 if is_fav:
+                    if not pkeys and not sname:
+                        return None, "favorite_parent_unresolved"
                     fav_keys.update(ik)
                     fav_keys.update(pkeys)
                     if sname:
@@ -300,6 +302,7 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
         "fav_series_names": fav_series_names,
         "watch_by_key": watch_by_key,
         "season_watch": season_watch,
+        "series_keys_by_id": series_keys_by_id,
     }, ""
 
 
@@ -346,12 +349,16 @@ def _collect_candidates(
     if excl_keys is None:
         return None, stats, m_err
 
+    series_keys_by_id: dict[str, set[str]] = watch_data.get("series_keys_by_id") or {}
     active_keys: set[str] = set()
     active_names: set[str] = set()
     for sess in sessions:
         npi = sess.get("NowPlayingItem") if isinstance(sess, dict) else None
         if isinstance(npi, dict):
             active_keys.update(identity_keys(npi))
+            npi_sid = str(npi.get("SeriesId") or "")
+            if npi_sid and npi_sid in series_keys_by_id:
+                active_keys.update(series_keys_by_id[npi_sid])
             for nf in ("SeriesName", "Name"):
                 if npi.get(nf):
                     active_names.add(normalize_title(str(npi[nf])))
@@ -371,7 +378,13 @@ def _collect_candidates(
         if not isinstance(req, dict) or req.get("status") == 3 or req.get("type") != "tv":
             continue
         media = req.get("media") if isinstance(req.get("media"), dict) else {}
-        snums = {int(sn["seasonNumber"]) for sn in (req.get("seasons") or []) if isinstance(sn, dict) and sn.get("seasonNumber") is not None}
+        snums: set[int] = set()
+        for sn in req.get("seasons") or []:
+            if isinstance(sn, dict) and sn.get("seasonNumber") is not None:
+                try:
+                    snums.add(int(sn["seasonNumber"]))
+                except (TypeError, ValueError):
+                    return None, stats, "seerr_request_season_malformed"
         if media.get("tvdbId"):
             active_tv_seasons.setdefault(("tvdb", str(media["tvdbId"]).strip().lower()), set()).update(snums)
         if media.get("tmdbId"):
@@ -493,9 +506,22 @@ def _collect_candidates(
                 continue
 
             by_season: dict[int, list[dict[str, Any]]] = {}
+            season_malformed = False
             for ef in efiles:
-                if isinstance(ef, dict) and ef.get("id") is not None:
-                    by_season.setdefault(int(ef.get("seasonNumber") or 1), []).append(ef)
+                if not isinstance(ef, dict) or ef.get("id") is None:
+                    continue
+                if ef.get("seasonNumber") is None:
+                    season_malformed = True
+                    break
+                try:
+                    snum_val = int(ef["seasonNumber"])
+                except (TypeError, ValueError):
+                    season_malformed = True
+                    break
+                by_season.setdefault(snum_val, []).append(ef)
+            if season_malformed:
+                stats["missing_import_date"] += 1
+                continue
 
             def _sw(snum: int) -> dict[str, Any]:
                 out = {"played_count": 0, "in_progress": False, "is_favorite": False, "last_played": None}
@@ -516,7 +542,9 @@ def _collect_candidates(
             all_snums = sorted(set(by_season) | monitored_seasons)
 
             for snum, sfiles in sorted(by_season.items()):
-                if not all(_path_allowed(str(ef.get("path") or spath), allowed_roots) for ef in sfiles):
+                if not _path_allowed(spath, allowed_roots) or not all(
+                    bool(ef.get("path")) and _path_allowed(str(ef["path"]), allowed_roots) for ef in sfiles
+                ):
                     stats["unsafe_path"] += 1
                     continue
                 sw = _sw(snum)
@@ -619,6 +647,7 @@ def run_auto_retention_task(
         "ok": True,
         "dry_run": not confirmed,
         "blocked": False,
+        "partial_failure": False,
         "mode": "automatic_permanent_arr_delete",
         "reclaims_disk_immediately": True,
         "stage": int(guardian_state.get("emergency_stage") or 0),
@@ -656,8 +685,9 @@ def run_auto_retention_task(
     used_pct = min(100.0, (used_bytes / float(total_bytes)) * 100.0)
     prev_stage = max(0, min(3, int(guardian_state.get("emergency_stage") or 0)))
     stage, target_pct = compute_storage_stage(used_pct, prev_stage, settings)
-    guardian_state["emergency_stage"] = stage
-    guardian_state["emergency_active"] = stage > 0
+    if confirmed:
+        guardian_state["emergency_stage"] = stage
+        guardian_state["emergency_active"] = stage > 0
     res.update({"stage": stage, "used_pct": round(used_pct, 2), "target_pct": target_pct})
 
     if stage < 3 and guardian_state.get("sab_paused_by_guardian"):
@@ -740,7 +770,15 @@ def run_auto_retention_task(
             res.update({"ok": False, "blocked": True, "reason": f"jit_recheck_failed:{re_err}"})
             break
         live_match = next(
-            (x for x in re_cands if x["cand_key"] == cand["cand_key"] and x["identity_keys"] == cand["identity_keys"] and x["kind"] == cand["kind"]),
+            (
+                x for x in re_cands
+                if x["cand_key"] == cand["cand_key"]
+                and x["identity_keys"] == cand["identity_keys"]
+                and x["kind"] == cand["kind"]
+                and x["episode_file_ids"] == cand["episode_file_ids"]
+                and x["import_dt"] == cand["import_dt"]
+                and x["tier"] == cand["tier"]
+            ),
             None,
         )
         if live_match is None:
@@ -767,11 +805,19 @@ def run_auto_retention_task(
         if live_match["kind"] == "movie":
             deleted_ok = bool(radarr.delete_movie(live_match["id"], delete_files=True))
         elif live_match["kind"] == "season":
-            sonarr.unmonitor_season(live_match["id"], int(live_match["season_number"]))
+            if not sonarr.unmonitor_season(live_match["id"], int(live_match["season_number"])):
+                res["errors"].append(f"unmonitor_season_failed:{live_match['cand_key']}")
+                j_entry["status"] = "failed"
+                cooldowns[live_match["cand_key"]] = ts + settings.auto_retention_failed_cooldown_sec
+                res["ok"] = False
+                if persist_state_fn is not None:
+                    persist_state_fn()
+                continue
             del_cnt = sum(1 for fid in live_match["episode_file_ids"] if sonarr.delete_episode_file(fid))
             deleted_ok = del_cnt == len(live_match["episode_file_ids"])
             if 0 < del_cnt < len(live_match["episode_file_ids"]):
                 j_entry["status"] = "partial_failure"
+                res["partial_failure"] = True
                 res["errors"].append(f"partial_episode_delete:{live_match['cand_key']}:{del_cnt}/{len(live_match['episode_file_ids'])}")
         else:
             deleted_ok = bool(sonarr.delete_series(live_match["id"], delete_files=True))

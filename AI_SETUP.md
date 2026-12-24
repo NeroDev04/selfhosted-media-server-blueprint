@@ -1,62 +1,62 @@
-# Optionale KI-gestützte Einrichtung (`AI_SETUP.md`)
+# Optional AI-Assisted Setup (`AI_SETUP.md`)
 
-Die Nutzung einer KI ist **vollständig optional**. Du kannst das gesamte Blueprint auch rein manuell nach [QUICKSTART.md](QUICKSTART.md) einrichten.
+Using an AI assistant is **completely optional**. You can set up the entire blueprint manually using [QUICKSTART.md](QUICKSTART.md).
 
-Wenn du dieses öffentliche Vorlagen-Repository einer KI als Kontext gibst, soll sie dir helfen, die lokale Konfiguration an deine Hardware, dein Betriebssystem und deine gewünschten optionalen Dienste anzupassen — **ohne dass du sensible Daten teilst**.
+If you provide this public template repository to an AI assistant as context, it can help tailor local configuration values to your hardware, OS, and desired optional services — **without you sharing sensitive data**.
 
-## Verbindliche Datenschutz- & Sicherheitsregeln
+## Mandatory Privacy & Safety Rules
 
 > [!CAUTION]
-> **NIEMALS an eine KI hochladen oder in einen Prompt kopieren:**
-> - echte `.env`-Dateien, Passwörter, API-Keys, Tokens, SSH-Keys oder Webhook-URLs
-> - reale öffentliche/private IPs, Tailnet-URLs, Domains, E-Mail-Adressen oder Benutzernamen
-> - private Logs, Backups, SQLite-Datenbanken oder vollständige `docker inspect`-/`ps`-Dumps
-> - persönliche Fotos, Dokumente, Verzeichnislisten mit privaten Dateinamen oder echte Medientitel
-> - reale UUIDs/Seriennummern/Geräte-IDs, falls sie dir nicht bewusst als harmlos bekannt sind (besser anonymisieren!)
+> **NEVER upload to an AI or paste into a prompt:**
+> - real `.env` files, passwords, API keys, tokens, SSH keys, or webhook URLs
+> - real public or private IPs, tailnet URLs, domains, email addresses, or usernames
+> - private logs, backups, SQLite databases, or full `docker inspect` / `ps` dumps
+> - personal photos, documents, directory listings containing private filenames, or real media titles
+> - real UUIDs, serial numbers, or device IDs unless you intentionally confirm they are harmless (anonymizing them is safer)
 
-**Grundsätze:**
-1. Gib echte Passwörter, Tokens und API-Keys **ausschließlich lokal** auf deinem Rechner in `.env` ein (`chmod 600 .env`).
-2. Führe **keine** potenziell destruktiven Aktionen (`--apply`, Formatieren, Mounten in `/etc/fstab`, Firewall-Änderungen, `sysctl`/`udev`/`modprobe`, System-Updates, Reboots, Öffnen externer Ports) aus, ohne den vorgeschlagenen Befehl selbst geprüft und freigegeben zu haben.
-3. Nutze zuerst immer `--dry-run`, `docker compose config` und `./scripts/run_tests.sh`.
+**Principles:**
+1. Enter real passwords, tokens, and API keys **locally only** in `.env` (`chmod 600 .env`).
+2. Do **not** run potentially destructive or privileged actions (`--apply`, formatting, `/etc/fstab` edits, firewall changes, `sysctl`/`udev`/`modprobe`, system updates, reboots, or exposing external ports) until you have reviewed and explicitly approved the proposed command.
+3. Always run `--dry-run`, `docker compose config`, and `./scripts/run_tests.sh` first.
 
-## Direkt nutzbarer KI-Prompt (Copy & Paste)
+## Ready-to-Use AI Prompt (Copy & Paste)
 
-Gib der KI zuerst die Dateien dieses öffentlichen Blueprint-Repos (oder dessen URL/Archiv — **nicht** deine lokale `.env`!) und füge dann diesen Prompt ein:
+Provide the AI with the files from this public blueprint repository (or its URL/archive — **not** your local `.env`!), then paste this prompt:
 
 ````text
-Ich möchte das öffentliche Template "Self-Hosted Media Server Blueprint" lokal auf meinem eigenen Server ausschließlich für eigene/rechtmäßig vorhandene Medien einrichten.
+I want to set up the public template "Self-Hosted Media Server Blueprint" locally on my own server exclusively for my own or lawfully obtained media.
 
-Bitte halte dich strikt an diese Regeln:
-1. Frage mich NICHT nach echten Credentials, Passwörtern, API-Keys, Tokens, Webhooks, IPs, Domains, E-Mail-Adressen, privaten Logs, Fotos, Datenbanken, .env-Inhalten oder echten Medientiteln. Verwende ausschließlich Platzhalter wie <MEDIA_DIR>, <BACKUP_DIR>, <TIMEZONE>, <API_KEY> oder example.invalid.
-2. Schlage KEINE externen Ports, öffentlichen Admin-Oberflächen, automatischen Medienlöschungen, automatischen Host-/Container-Updates oder Reboots vor. Halte den sicheren Standard ein (127.0.0.1-Bindung, Dry-Run, Fail-Closed, Mount-Canary).
-3. Verlange für jede potentiell riskante oder privilegierte Aktion (sudo, /etc/fstab, sysctl/udev/modprobe, systemd, cron, Firewall, --apply, docker compose up mit Host-Geräten) meine ausdrückliche vorherige Freigabe und erkläre das Risiko sowie den Rückweg.
-4. Behaupte keine ungetestete Plattform-/Hardware-Kompatibilität (ARM/x86/GPU/OS) als garantiert; kennzeichne unbestätigte Punkte klar als zu prüfen.
+Strictly follow these rules:
+1. Do NOT ask me for real credentials, passwords, API keys, tokens, webhooks, IPs, domains, email addresses, private logs, photos, databases, .env contents, or real media titles. Use placeholders only, such as <MEDIA_DIR>, <BACKUP_DIR>, <TIMEZONE>, <API_KEY>, or example.invalid.
+2. Do NOT propose external ports, public admin interfaces, automatic media deletions, automatic host/container updates, or automatic reboots. Preserve the secure defaults (127.0.0.1 binding, dry-run, fail-closed, mount canary).
+3. Require my explicit approval before any risky or privileged action (sudo, /etc/fstab, sysctl/udev/modprobe, systemd, cron, firewall, --apply, or docker compose up with host devices), and explain both the risk and how to roll back.
+4. Do not claim untested platform or hardware compatibility (ARM/x86/GPU/OS) as guaranteed; clearly mark unverified items for local checking.
 
-Gehe schrittweise vor:
-Schritt A - Lokale Bestandsaufnahme (ich führe Befehle selbst aus und gebe dir nur anonymisierte Ergebnisse zurück):
-- Gib mir rein lesende Befehle, um OS/Architektur, CPU/RAM, freien Speicher, Docker/Compose-Version, verfügbare Mountpoints, GPU-Geräte (/dev/dri o. ä.), UID/GID, docker-Socket-GID und video/render-GIDs zu prüfen.
-- Erinnere mich daran, private Pfade/Namen/IPs vor dem Zurücksenden zu anonymisieren.
+Proceed step by step:
+Step A - Local inventory (I will run commands myself and share only anonymized results):
+- Give me read-only commands to inspect OS/architecture, CPU/RAM, free disk space, Docker/Compose versions, available mount points, GPU devices (such as /dev/dri), UID/GID, Docker socket GID, and video/render GIDs.
+- Remind me to anonymize private paths, names, and IPs before replying.
 
-Schritt B - Konfiguration planen:
-- Empfiehl mir anhand der anonymisierten Angaben passende Werte/Platzhalter für `.env` (PUID, PGID, DOCKER_GID, TIMEZONE, Speicherpfade, CPU-/RAM-Limits, MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE).
-- Frage mich, welche optionalen Overlays (z. B. GPU-Transcoding) und Compose-Profile (monitoring, updates, autoheal, remote-cloudflare, remote-tailscale, tools) ich wirklich brauche — lasse alles Unnötige aus.
+Step B - Plan the configuration:
+- Based on my anonymized details, recommend suitable values/placeholders for `.env` (PUID, PGID, DOCKER_GID, TIMEZONE, storage paths, CPU/RAM limits, MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE).
+- Ask which optional overlays (e.g. GPU transcoding) and Compose profiles (monitoring, updates, autoheal, remote-cloudflare, remote-tailscale, tools) I actually need — leave everything unnecessary disabled.
 
-Schritt C - Schrittweise Umsetzung mit Dry-Run:
-- Gib mir konkrete Befehle für: `.env.example` -> `.env` (chmod 600), `./scripts/setup_host.sh --dry-run`, `./scripts/run_tests.sh`, `docker compose config`, Start des Basis-Stacks, `scripts/healthcheck.py` und `scripts/backup_configs.sh --dry-run`.
-- Weise mich darauf hin, wo ich echte Secrets ausschließlich lokal eintrage (niemals im Chat!).
+Step C - Step-by-step setup with dry-run:
+- Provide exact commands for: `.env.example` -> `.env` (chmod 600), `./scripts/setup_host.sh --dry-run`, `./scripts/run_tests.sh`, `docker compose config`, starting the core stack, `scripts/healthcheck.py`, and `scripts/backup_configs.sh --dry-run`.
+- Tell me where to enter real secrets locally (never in chat!).
 
-Schritt D - Abschluss-Checkliste:
-- Prüfliste für Loopback-Bindung, Mount-Guard-Test (ohne Canary kein Start), Backup/Restore-Dry-Run und optionale Off-Site-Verschlüsselung.
+Step D - Final checklist:
+- Checklist covering loopback binding, mount-guard verification (refuses to start without canary), backup/restore dry-run, and optional encrypted off-site backups.
 ````
 
-## Beispiel: Welche anonymisierten Angaben du sicher zurückgeben darfst
+## Example of Safe Anonymized Details You Can Share
 
 ```text
-OS: Linux, Architektur: x86_64
-CPU/RAM: <KERNE> Kerne, <RAM_GIB> GiB RAM
+OS: Linux, architecture: x86_64
+CPU/RAM: <CORES> cores, <RAM_GIB> GiB RAM
 Docker / Compose: Docker <VERSION>, Compose v2.x
-Speicher: System-SSD (<FREI_GIB> GiB frei), separates Datenlaufwerk geplant (<FREI_TIB> TiB frei)
-GPU: /dev/dri vorhanden (optional)
-IDs: PUID=1000, PGID=1000, DOCKER_GID=<LOKAL_EINTRAGEN>, VIDEO_GID=<LOKAL_EINTRAGEN>, RENDER_GID=<LOKAL_EINTRAGEN>
-Optionale Profile gewünscht: nur Jellyfin + monitoring (kein Remote-Zugriff, kein autoheal)
+Storage: system SSD (<FREE_GIB> GiB free), separate data drive planned (<FREE_TIB> TiB free)
+GPU: /dev/dri available (optional)
+IDs: PUID=1000, PGID=1000, DOCKER_GID=<SET_LOCALLY>, VIDEO_GID=<SET_LOCALLY>, RENDER_GID=<SET_LOCALLY>
+Optional profiles wanted: Jellyfin + monitoring only (no remote access, no autoheal)
 ```

@@ -1,38 +1,38 @@
-# Sicherheitshinweise (`SECURITY.md`)
+# Security Notes (`SECURITY.md`)
 
-## Kern-Sicherheitsgarantien der Vorlage
+## Core Security Guarantees
 
-1. **Keine öffentlichen Ports im Standard:**
-   Alle veröffentlichten Ports in `docker-compose.yml` binden an `${BIND_ADDRESS:-127.0.0.1}`. Ein Zugriff aus dem LAN oder Internet ist nur nach bewusster Änderung oder über einen abgesicherten Reverse Proxy / VPN möglich.
-2. **Kein öffentliches Admin-Interface:**
-   `beszel`, `dozzle`, `socket-proxy` und `code-server` liegen in deaktivierten Profilen und binden auf Loopback.
-3. **Keine Standardpasswörter oder eingebauten Tokens:**
-   `.env.example` enthält ausschließlich leere Felder bzw. `*.example.invalid`-Platzhalter. `code-server` verweigert den Start per Entrypoint-Prüfung ohne `CODE_SERVER_PASSWORD`, `socket-proxy` fällt ohne `DOCKER_GID` auf `65534:65534` zurück (kein Zugriff auf `/var/run/docker.sock`), und `cloudflared`/`beszel-agent` erhalten keine Dummy-Tokens.
-4. **Read-Only Medien-Mount:**
-   Jellyfin erhält `${MEDIA_DIR}` standardmäßig mit `:ro,rslave`.
-5. **Keine automatischen Löschungen, Updates oder Reboots:**
-   - Medien-Audit (`scripts/media_audit.py`) ist strikt lesend.
-   - `scripts/container_update_report.py` besitzt keinen Auto-Update-Pfad.
-   - `scripts/docker_maintenance.sh` erfordert `--apply` plus einzelne `DOCKER_PRUNE_*=true`-Flags.
-   - `scripts/host_maintenance.py` erfordert `--apply` plus `host_updates_enabled: true`; ein Reboot erfordert zusätzlich `reboot.enabled: true` **und** `--allow-reboot` sowie erfolgreiche Kernel-/Wochenlimit-Prüfungen.
-6. **Secret-Hygiene im Code & Logging:**
-   - `scripts/toolkit/http_client.py` maskiert Query-Secrets (`api_key`, `apikey`, `token`, `password`, `secret`, `key`, `access_token`), `Bearer`-Tokens und Discord-Webhook-Tokens.
-   - `scripts/backup_configs.sh` schließt `.env` standardmäßig aus (`BACKUP_INCLUDE_ENV=false`).
+1. **No public ports by default:**
+   Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}`. Access from a LAN or the internet requires deliberate reconfiguration or a properly secured reverse proxy / VPN.
+2. **No public admin interfaces:**
+   `beszel`, `dozzle`, `socket-proxy`, and `code-server` live in disabled profiles and bind to loopback only.
+3. **No default passwords or embedded tokens:**
+   `.env.example` contains only empty fields or `*.example.invalid` placeholders. `code-server` refuses to start via its entrypoint check without `CODE_SERVER_PASSWORD`, `socket-proxy` falls back to `65534:65534` without `DOCKER_GID` (no socket access), and `cloudflared`/`beszel-agent` receive no dummy tokens.
+4. **Read-only media mount:**
+   Jellyfin receives `${MEDIA_DIR}` with `:ro,rslave` by default.
+5. **No automatic deletions, updates, or reboots:**
+   - Media audit (`scripts/media_audit.py`) is strictly read-only.
+   - `scripts/container_update_report.py` has no auto-update code path.
+   - `scripts/docker_maintenance.sh` requires `--apply` plus explicit `DOCKER_PRUNE_*=true` flags per category.
+   - `scripts/host_maintenance.py` requires `--apply` plus `host_updates_enabled: true`; rebooting additionally requires both `reboot.enabled: true` **and** `--allow-reboot`, plus kernel-count and weekly-cap checks.
+6. **Secret hygiene in code and logs:**
+   - `scripts/toolkit/http_client.py` masks query/log secrets (`api_key`, `apikey`, `token`, `password`, `secret`, `key`, `access_token`), `Bearer` tokens, and Discord webhook tokens.
+   - `scripts/backup_configs.sh` excludes `.env` by default (`BACKUP_INCLUDE_ENV=false`).
 
-## Risiken optionaler Profile (vor Aktivierung lesen)
+## Risks of Optional Profiles (Read Before Enabling)
 
-| Profil / Dienst | Risiko | Empfehlung |
+| Profile / Service | Risk | Recommendation |
 | :--- | :--- | :--- |
-| `monitoring` / `updates` (`socket-proxy`) | Ermöglicht lesenden Zugriff auf Docker-Container-/Image-Metadaten (inkl. Env-Metadaten!). | Nur auf isoliertem `socket-proxy-net` nutzen; `DOCKER_GID` korrekt setzen; niemals Port `2375` extern freigeben. |
-| `autoheal` | Mountet `/var/run/docker.sock` **read-write** (äquivalent zu weitreichenden Host-Rechten bei Kompromittierung). | Nur aktivieren, wenn zwingend gewünscht; Image per SHA-256-Digest pinnen; Label-Opt-in (`autoheal=true`) beibehalten. |
-| `tools` (`code-server`) | Vollwertige Browser-IDE im Container. | Nur lokal (`127.0.0.1`), starkes Passwort, Workspace ist standardmäßig `:ro`. Nach Nutzung stoppen. |
-| `remote-cloudflare` / `remote-tailscale` | Ermöglicht Fernzugriff auf lokale Dienste. | MFA/Zero-Trust-Policies, minimale Expositionsfläche, kein direktes Freigeben von `socket-proxy`/`dozzle`/`beszel` ohne starke Auth. |
-| `host_maintenance.py` als `root` | Führt Paket-Updates auf dem Host aus. | Nur als root-eigene Kopie (`root:root 0750`) mit root-eigener Policy (`0644`) installieren; niemals direkt aus einem benutzerbeschreibbaren Repo-Ordner als root ausführen! |
+| `monitoring` / `updates` (`socket-proxy`) | Exposes read-only Docker container/image metadata (which can include env metadata). | Keep on isolated `socket-proxy-net`; set `DOCKER_GID` accurately; never expose port `2375` externally. |
+| `autoheal` | Mounts `/var/run/docker.sock` **read-write** (equivalent to broad host privileges if compromised). | Enable only if strictly needed; keep SHA-256 digest pin and label opt-in (`autoheal=true`). |
+| `tools` (`code-server`) | Full browser-based IDE inside a container. | Keep loopback-only (`127.0.0.1`), use a strong password, workspace defaults to `:ro`, and stop when finished. |
+| `remote-cloudflare` / `remote-tailscale` | Enables remote access to local services. | Enforce MFA / zero-trust policies, minimize exposed services, and never expose `socket-proxy`/`dozzle`/`beszel` without strong authentication. |
+| `host_maintenance.py` as `root` | Runs OS package upgrades on the host. | Install only as a root-owned copy (`root:root 0750`) with a root-owned policy (`0644`); never run directly from a user-writable repo as root. |
 
-## Umgang mit Backup-Archiven
+## Handling Backup Archives
 
-Wenn `BACKUP_INCLUDE_ENV=true` gesetzt wird, enthält das erzeugte `.tar.gz` Klartext-Secrets. Archiviere Backups in diesem Fall mit restriktiven Rechten (`0700`/`0600`) und verschlüssele Off-Site-Kopien (z. B. mit `rclone crypt`, `age` oder `restic`).
+If you set `BACKUP_INCLUDE_ENV=true`, the resulting `.tar.gz` archive contains plaintext secrets. Keep backup directories/archives restricted (`0700`/`0600`) and encrypt off-site copies (for example with `rclone crypt`, `age`, or `restic`).
 
-## Melden von Sicherheitsproblemen
+## Reporting Security Issues
 
-Sicherheitslücken bitte vertraulich über die GitHub-Funktion **Private vulnerability reporting** (`Security` → `Advisories`) melden — es wird bewusst keine private E-Mail-Adresse veröffentlicht.
+Please report vulnerabilities confidentially using GitHub **Private vulnerability reporting** (`Security` → `Advisories`) — no private email address is published intentionally.

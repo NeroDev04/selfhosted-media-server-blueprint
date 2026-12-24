@@ -1,19 +1,19 @@
 # Third-Party Notices
 
-Dieses Repository **enthält keine gebündelten Drittanbieter-Binärdateien, Themes, Patches oder Container-Images**.
+This repository **does not bundle third-party binaries, themes, patches, or container images**.
 
-Folgende externe Komponenten werden in `docker-compose.yml`, `compose/*.yml` oder Dokumentationen ausschließlich per Name/Image-Referenz angesprochen. Beim Herunterladen und Verwenden gelten jeweils die Lizenzbedingungen der entsprechenden Upstream-Projekte:
+The following external components are referenced solely by name/image tag in `docker-compose.yml`, `compose/*.yml`, or documentation. When pulled and used, each component remains subject to its respective upstream license:
 
-- **Jellyfin (`linuxserver/jellyfin` / Jellyfin Project)** — Medienserver-Container (nicht enthalten)
-- **Beszel (`henrygd/beszel`, `henrygd/beszel-agent`)** — optionales Monitoring (nicht enthalten)
-- **Dozzle (`amir20/dozzle`)** — optionaler Log-Viewer (nicht enthalten)
-- **Socket Proxy (`wollomatic/socket-proxy`)** — optionaler Read-Only Docker-Socket-Proxy (nicht enthalten)
-- **Diun (`crazymax/diun`)** — optionaler Update-Benachrichtigungsdienst (nicht enthalten)
-- **Autoheal (`willfarrell/autoheal`)** — optionaler Container-Restart-Helfer (nicht enthalten)
-- **Cloudflared (`cloudflare/cloudflared`)** — optionaler Tunnel-Client (nicht enthalten)
-- **Tailscale (`tailscale/tailscale`)** — optionaler VPN-Client (nicht enthalten)
-- **code-server (`linuxserver/code-server`)** — optionaler Browser-Editor (nicht enthalten)
-- **Python Alpine (`python:3.12-alpine`)** — optionales Runtime-Image für den Thermal-Limiter (nicht enthalten)
-- **Externe CLI-Werkzeuge (optional lokal installiert):** Docker / Docker Compose, `ffmpeg`/`ffprobe`, `rclone`
+- **Jellyfin (`linuxserver/jellyfin` / Jellyfin Project)** — media server container (not bundled)
+- **Beszel (`henrygd/beszel`, `henrygd/beszel-agent`)** — optional monitoring (not bundled)
+- **Dozzle (`amir20/dozzle`)** — optional log viewer (not bundled)
+- **Socket Proxy (`wollomatic/socket-proxy`)** — optional read-only Docker socket proxy (not bundled)
+- **Diun (`crazymax/diun`)** — optional update notification service (not bundled)
+- **Autoheal (`willfarrell/autoheal`)** — optional container restart helper (not bundled)
+- **Cloudflared (`cloudflare/cloudflared`)** — optional tunnel client (not bundled)
+- **Tailscale (`tailscale/tailscale`)** — optional VPN client (not bundled)
+- **code-server (`linuxserver/code-server`)** — optional browser IDE (not bundled)
+- **Python Alpine (`python:3.12-alpine`)** — optional runtime image for the thermal limiter (not bundled)
+- **Optional locally installed CLI tools:** Docker / Docker Compose, `ffmpeg`/`ffprobe`, `rclone`
 
-Die exakten Lizenztexte dieser Upstream-Projekte werden hier nicht eingebettet und ausdrücklich **nicht unterstellt**. Bitte prüfe die Lizenzbedingungen direkt in den jeweiligen Upstream-Repositories, falls du Images weiterverteilst oder kommerziell einsetzt.
+Exact upstream license texts are not embedded here and are explicitly **not assumed**. Verify the license terms directly in each upstream repository if you redistribute images or deploy commercially.

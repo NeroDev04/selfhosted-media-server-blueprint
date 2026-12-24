@@ -1,53 +1,53 @@
-# Backup & Wiederherstellung (`BACKUP_RESTORE.md`)
+# Backup & Restore (`BACKUP_RESTORE.md`)
 
 ## Backup (`scripts/backup_configs.sh`)
 
-Das Backup-Skript erstellt konsistente Konfigurations- und SQLite-Snapshots ohne Live-Datenbanken im laufenden Betrieb inkonsistent zu kopieren:
+The backup script creates consistent configuration and SQLite snapshots without copying live databases unsafely:
 
-1. Online-Snapshot aller gefundenen SQLite-Datenbanken (`.db`, `.sqlite`, `.sqlite3`) unter `CONFIG_DIR` via Python `sqlite3.Connection.backup()`.
-2. Integritätsprüfung jedes Snapshots mit `PRAGMA quick_check` (Fail-Closed bei Fehler).
-3. Archivierung von `docker-compose.yml`, `compose/`, `scripts/`, `host/`, `README.md`, `CONFIG_DIR` (ohne Caches/Logs/Live-DBs/Medien/Tailscale-State) sowie optional `DATA_DIR/*.json`.
-4. Atomares `gzip -t` und Inhaltsprüfung des fertigen Archivs (`0600` in einem `0700`-Verzeichnis).
-5. **Optionale Erweiterungen (standardmäßig deaktiviert):**
-   - `BACKUP_INCLUDE_ENV=false`: `.env` wird standardmäßig **nicht** ins Archiv gepackt.
-   - `MIRROR_DIR`: wenn gesetzt, wird das Archiv mit Fail-Closed-Mount-Guard (separate Device-ID + Canary) auf einen zweiten Datenträger gespiegelt.
-   - `BACKUP_PRUNE_ENABLED=false`: keine automatische Löschung alter Backups ohne Opt-in.
-   - `OFFSITE_RCLONE_REMOTE`: optionaler generischer `rclone`-Sync (z. B. zu einem verschlüsselten `crypt`-Remote); `OFFSITE_PRUNE_ENABLED=false` standardmäßig.
+1. Online snapshot of all discovered SQLite databases (`.db`, `.sqlite`, `.sqlite3`) under `CONFIG_DIR` via Python `sqlite3.Connection.backup()`.
+2. Integrity check of every snapshot using `PRAGMA quick_check` (fail-closed on error).
+3. Archives `docker-compose.yml`, `compose/`, `scripts/`, `host/`, `README.md`, `CONFIG_DIR` (excluding caches/logs/live DBs/media/Tailscale state), and optional `DATA_DIR/*.json`.
+4. Atomic `gzip -t` and archive content validation (`0600` file inside a `0700` directory).
+5. **Optional extensions (all disabled by default):**
+   - `BACKUP_INCLUDE_ENV=false`: `.env` is **not** included in archives by default.
+   - `MIRROR_DIR`: when set, mirrors the archive to a second drive with a fail-closed mount guard (distinct device ID + canary).
+   - `BACKUP_PRUNE_ENABLED=false`: no automatic deletion of older backups without opt-in.
+   - `OFFSITE_RCLONE_REMOTE`: optional generic `rclone` sync (for example to an encrypted `crypt` remote); `OFFSITE_PRUNE_ENABLED=false` by default.
 
 ```bash
-# 1. Vorschau ohne Änderungen
+# 1. Preview without making changes
 ./scripts/backup_configs.sh --dry-run
 
-# 2. Lokales Backup erstellen
+# 2. Create a local backup
 ./scripts/backup_configs.sh
 
-# 3. Beispiel mit Spiegelung auf zweites gemountetes Laufwerk
+# 3. Example mirroring to a second mounted drive
 MIRROR_DIR=/srv/media/backups MEDIA_DIR=/srv/media ./scripts/backup_configs.sh
 ```
 
 > [!TIP]
-> Für Off-Site-Backups empfiehlt sich ein verschlüsseltes `rclone crypt`-Remote, besonders wenn `BACKUP_INCLUDE_ENV=true` genutzt wird.
+> For off-site backups, use an encrypted `rclone crypt` remote — especially if you enable `BACKUP_INCLUDE_ENV=true`.
 
-## Wiederherstellung (`scripts/restore_from_backup.sh`)
+## Restore (`scripts/restore_from_backup.sh`)
 
-Vor jeder Änderung prüft das Skript:
-- `gzip -t` Integrität
-- **Archivsicherheit (Fail-Closed):** lehnt absolute Pfade, `..`-Traversal, Symlinks, Hardlinks, FIFOs und Gerätedateien strikt ab
-- Vorhandensein von `docker-compose.yml` und optional `MIN_SQLITE_DBS`
-- `PRAGMA quick_check` auf jedem entpackten SQLite-Snapshot
+Before modifying anything, the script validates:
+- `gzip -t` archive integrity
+- **Archive safety (fail-closed):** strictly rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes
+- Presence of `docker-compose.yml` and optional `MIN_SQLITE_DBS`
+- `PRAGMA quick_check` on every extracted SQLite snapshot
 
-Im nicht-interaktiven Betrieb ohne `--yes` bricht das Skript sicher ab. Mount-Canaries werden nur mit explizitem `--create-canary` angelegt, `.env` nur mit `--restore-env` zurückgespielt.
+In non-interactive mode without `--yes`, the script aborts safely. Mount canaries are created only with explicit `--create-canary`, and `.env` is restored only with `--restore-env`.
 
 ```bash
-# Vorschau & vollständige Validierung ohne Systemeingriff
-./scripts/restore_from_backup.sh --dry-run /pfad/zu/mediaserver_configs_YYYYMMDD_HHMMSS.tar.gz
+# Preview & full validation without modifying files
+./scripts/restore_from_backup.sh --dry-run /path/to/mediaserver_configs_YYYYMMDD_HHMMSS.tar.gz
 
-# Interaktives Zurückspielen (fragt vor Überschreiben nach)
-./scripts/restore_from_backup.sh /pfad/zu/mediaserver_configs_YYYYMMDD_HHMMSS.tar.gz
+# Interactive restore (prompts before overwriting)
+./scripts/restore_from_backup.sh /path/to/mediaserver_configs_YYYYMMDD_HHMMSS.tar.gz
 ```
 
-Nach dem Restore:
-1. Container stoppen (falls sie noch liefen), bevor wiederhergestellte SQLite-Dateien genutzt werden.
-2. `.env` prüfen (`chmod 600 .env`) und Mount-Guards verifizieren.
-3. `docker compose config >/dev/null && docker compose up -d`.
-4. `python3 scripts/healthcheck.py ...` ausführen.
+After restoring:
+1. Stop containers (if still running) before using restored SQLite files.
+2. Verify `.env` (`chmod 600 .env`) and mount guards.
+3. Run `docker compose config >/dev/null && docker compose up -d`.
+4. Run `python3 scripts/healthcheck.py ...`.

@@ -1,94 +1,94 @@
 # Self-Hosted Media Server Blueprint
 
-Hardwareunabhängige, sicher voreingestellte Docker-Compose- und Betriebsvorlage zum Betreiben eines eigenen Medienservers **ausschließlich für eigene beziehungsweise rechtmäßig vorhandene Medien**.
+Hardware-independent, secure-by-default Docker Compose and operations template for running your own media server **exclusively for your own or lawfully obtained media**.
 
 > [!IMPORTANT]
-> Dieses Repository ist ein **bereinigtes Blueprint ohne produktive Zugangsdaten, ohne reale Medientitel, ohne Indexer-/Beschaffungs-Konfigurationen und ohne private Host-Topologie**. Alle Beispiele und Test-Fixtures sind synthetisch.
+> This repository is a **sanitized blueprint with no production credentials, no real media titles, no indexer/acquisition configurations, and no private host topology**. All examples and test fixtures are synthetic.
 
-## Wofür ist diese Vorlage gedacht?
+## What Is This Template For?
 
-- Selbstgehostetes Streaming eigener Videos, Aufnahmen, Serien oder Heimfilme über **Jellyfin**.
-- Fail-closed Schutzmechanismen (Mount-Canary, separate Geräteprüfung, `--dry-run`-Standards, keine automatischen Löschungen oder Updates).
-- Generische, wiederverwendbare Betriebs- und Wartungsskripte (SQLite-konsistentes Backup/Restore, Healthchecks, Read-only-Medienprüfung, Read-only-Update-Bericht, opt-in Host-Helfer).
-- Optionale, strikt deaktivierte Compose-Profile für Monitoring, Update-Benachrichtigungen, Autoheal, Remote-Zugriff und Web-Editor.
+- Self-hosted streaming of your own videos, recordings, series, or home movies via **Jellyfin**.
+- Fail-closed safeguards (mount canary, separate-device checks, `--dry-run` defaults, no automatic deletions or updates).
+- Generic, reusable operations and maintenance scripts (SQLite-consistent backup/restore, health checks, read-only media audit, read-only update report, opt-in host helper).
+- Optional, strictly disabled Compose profiles for monitoring, update notifications, autoheal, remote access, and a web editor.
 
-## Sichere Standardwerte (Out-of-the-Box)
+## Secure Defaults (Out of the Box)
 
-- **Nur Loopback:** Alle Web-Oberflächen (inkl. Jellyfin) binden standardmäßig ausschließlich an `127.0.0.1` (`BIND_ADDRESS=127.0.0.1`). Keine externen Ports ohne ausdrückliche Anpassung.
-- **Keine Standardpasswörter:** Alle Secret-Variablen in [`.env.example`](.env.example) sind leer. Optionale Dienste mit Passwort-/Token-Bedarf (`code-server`, `cloudflared`, `beszel-agent`) verweigern den Start ohne lokale Konfiguration.
-- **Keine automatischen Medienlöschungen:** Es ist keine Lösch-Automatik enthalten; `scripts/media_audit.py` arbeitet strikt lesend.
-- **Keine automatischen Container-Updates, Host-Updates oder Reboots:** Wartungs-, Setup- und Docker-Skripte starten standardmäßig im **Dry-Run** und erfordern explizites lokales Opt-in (`--apply`, Policy-Flags).
-- **Keine GPU-/Hardware-Zwänge:** Hardware-Transcoding, CPU/RAM-Limits, Pfade, UID/GID, Zeitzone und optionale Linux-Tuning-Vorlagen sind vollständig konfigurierbar.
-- **Keine versteckte KI-Pflicht:** Die Einrichtung funktioniert vollständig manuell ([QUICKSTART.md](QUICKSTART.md)); optional steht ein datensparsamer KI-Prompt bereit ([AI_SETUP.md](AI_SETUP.md)).
+- **Loopback only:** All web UIs (including Jellyfin) bind exclusively to `127.0.0.1` by default (`BIND_ADDRESS=127.0.0.1`). No external ports are exposed without explicit configuration.
+- **No default passwords:** Every secret variable in [`.env.example`](.env.example) is empty. Optional services that require passwords or tokens (`code-server`, `cloudflared`, `beszel-agent`) refuse to work without local configuration.
+- **No automatic media deletion:** No automated deletion logic is included; `scripts/media_audit.py` is strictly read-only.
+- **No automatic container updates, host updates, or reboots:** Maintenance, setup, and Docker scripts default to **dry-run** and require explicit local opt-in (`--apply` and policy flags).
+- **No GPU or hardware lock-in:** Hardware transcoding, CPU/RAM limits, paths, UID/GID, timezone, and optional Linux tuning templates are all configurable.
+- **No AI requirement:** Setup works completely manually ([QUICKSTART.md](QUICKSTART.md)); an optional privacy-conscious AI prompt is also provided ([AI_SETUP.md](AI_SETUP.md)).
 
-## Architektur auf einen Blick
+## Architecture at a Glance
 
-| Komponente | Standard | Zweck |
+| Component | Default | Purpose |
 | :--- | :--- | :--- |
-| `jellyfin` | aktiv (nur `127.0.0.1:8096`) | Medienserver für eigene/rechtmäßig vorhandene Medien |
-| `compose/gpu-*.yml` | optional (Overlay) | Intel VA-API/QSV, generisches VA-API oder NVIDIA (ungetestete Vorlage) |
-| `compose/thermal-linux-example.yml` | optional (Overlay) | Linux `cpufreq`/`hwmon` Temperaturbegrenzung (Dry-Run-Standard) |
-| Profil `monitoring` | deaktiviert | `socket-proxy` (GET-only), `beszel`, `beszel-agent`, `dozzle` |
-| Profil `updates` | deaktiviert | `socket-proxy` + `diun` (nur Benachrichtigungssammler, kein Auto-Update) |
-| Profil `autoheal` | deaktiviert | Label-basiertes Opt-in-Restart (`autoheal=true`, mountet Docker-Socket RW!) |
-| Profil `remote-cloudflare` | deaktiviert | Ausgehender Cloudflare Tunnel (erfordert Token) |
-| Profil `remote-tailscale` | deaktiviert | Tailscale im Userspace-Modus (keine vorgegebenen Tailnet-Werte) |
-| Profil `tools` | deaktiviert | `code-server` (nur Loopback, Pflichtpasswort) |
+| `jellyfin` | enabled (`127.0.0.1:8096` only) | Media server for own/lawfully obtained media |
+| `compose/gpu-*.yml` | optional (overlay) | Intel VA-API/QSV, generic VA-API, or NVIDIA (untested template) |
+| `compose/thermal-linux-example.yml` | optional (overlay) | Linux `cpufreq`/`hwmon` thermal limiter (dry-run default) |
+| Profile `monitoring` | disabled | `socket-proxy` (GET-only), `beszel`, `beszel-agent`, `dozzle` |
+| Profile `updates` | disabled | `socket-proxy` + `diun` (notification collector only, no auto-updates) |
+| Profile `autoheal` | disabled | Label-based opt-in restart (`autoheal=true`; mounts Docker socket RW!) |
+| Profile `remote-cloudflare` | disabled | Outbound Cloudflare Tunnel (requires token) |
+| Profile `remote-tailscale` | disabled | Tailscale in userspace mode (no preconfigured tailnet values) |
+| Profile `tools` | disabled | `code-server` (loopback only, mandatory password) |
 
-## Schnellstart (manuell)
+## Quick Start (Manual)
 
 ```bash
 cp .env.example .env && chmod 600 .env
 ./scripts/setup_host.sh --dry-run
-# Danach .env lokal anpassen (Pfade, PUID/PGID, TIMEZONE, ggf. Limits)
+# Then customize .env locally (paths, PUID/PGID, TIMEZONE, optional limits)
 ./scripts/run_tests.sh
 docker compose config >/dev/null
 docker compose up -d
 ```
 
-Vollständige Schritt-für-Schritt-Anleitung (inkl. externer Festplatte & Mount-Canary): [QUICKSTART.md](QUICKSTART.md).
+Full step-by-step instructions (including external storage and mount canary): [QUICKSTART.md](QUICKSTART.md).
 
-## Dokumentation
+## Documentation
 
-| Datei | Inhalt |
+| File | Contents |
 | :--- | :--- |
-| [QUICKSTART.md](QUICKSTART.md) | Manuelle Installation ohne KI, Mount-Guard, optionale Overlays & Profile |
-| [AI_SETUP.md](AI_SETUP.md) | Optionaler Copy-Paste-Prompt für KI-gestützte Ersteinrichtung mit klaren Datenschutzregeln |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Modulare Compose-Architektur, Verzeichnislayo­ut, Kompatibilitätsstatus |
-| [SECURITY.md](SECURITY.md) | Sicherheitsmodell, Loopback-Standard, Docker-Socket-Risiken, Secret-Hygiene |
-| [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Konsistentes SQLite-Backup/Restore, Tar-Slip-Schutz, optionales verschlüsseltes Off-Site-Backup |
-| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Hinweise zu referenzierten (nicht gebündelten) Drittanbieter-Images |
-| [LICENSE](LICENSE) | MIT-Lizenz (`Copyright (c) 2026 NeroDev04`) |
+| [QUICKSTART.md](QUICKSTART.md) | Manual installation without AI, mount guard, optional overlays and profiles |
+| [AI_SETUP.md](AI_SETUP.md) | Optional copy-paste prompt for AI-assisted setup with strict privacy rules |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Modular Compose architecture, directory layout, compatibility status |
+| [SECURITY.md](SECURITY.md) | Security model, loopback default, Docker socket risks, secret hygiene |
+| [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Consistent SQLite backup/restore, tar-slip protection, optional encrypted off-site backup |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Notes on referenced (not bundled) third-party container images and tools |
+| [LICENSE](LICENSE) | MIT License (`Copyright (c) 2026 NeroDev04`) |
 
-## Wichtige Betriebsbefehle
+## Common Operations Commands
 
 ```bash
-# Isolierte Tests, Syntaxchecks & Compose-Validierung
+# Isolated tests, syntax checks, and Compose validation
 ./scripts/run_tests.sh
 
-# Read-only Healthcheck (Mount-Canary, RAM/Disk, optional Jellyfin)
+# Read-only health check (mount canary, RAM/disk, optional Jellyfin)
 python3 scripts/healthcheck.py --data-dir ./runtime/data --media-dir ./runtime/media --jellyfin-url http://127.0.0.1:8096
 
-# Read-only Medienprüfung (löscht oder verschiebt niemals Dateien)
-python3 scripts/media_audit.py /pfad/zu/eigenen-medien --type movie --probe
+# Read-only media audit (never deletes or moves files)
+python3 scripts/media_audit.py /path/to/your-media --type movie --probe
 
-# Backup (zuerst Dry-Run!)
+# Backup (dry-run first!)
 ./scripts/backup_configs.sh --dry-run
 ./scripts/backup_configs.sh
 
-# Restore-Vorschau (prüft Archivsicherheit + SQLite quick_check)
-./scripts/restore_from_backup.sh --dry-run /pfad/zum/backup.tar.gz
+# Restore preview (validates archive safety + SQLite quick_check)
+./scripts/restore_from_backup.sh --dry-run /path/to/backup.tar.gz
 
-# Docker-Wartung (Standard ist Dry-Run; Prune erfordert --apply + Opt-in-Flags)
+# Docker maintenance (defaults to dry-run; pruning requires --apply + opt-in flags)
 ./scripts/docker_maintenance.sh --dry-run
 
-# Read-only Update-Bericht (verändert keine Container)
+# Read-only update report (never modifies containers)
 python3 scripts/container_update_report.py --dry-run
 ```
 
-## Bekannte Einschränkungen & geprüfte Plattformen
+## Known Limitations & Verified Platforms
 
-- **Geprüfte Testumgebung:** Linux `x86_64`, Python `3.12.3`, GNU Bash `5.2.21`, Docker Compose `v2.40.3`.
-- **Nicht verifiziert:** `arm64`/`aarch64`-Laufzeittests, macOS/Windows-Hosts, Podman, Hardware-Transcoding (`gpu-intel.yml`, `gpu-vaapi-generic.yml`, `gpu-nvidia.yml`), `cpu_thermal_limit.py` an echter Hardware, Live-Pulls der Container-Images sowie `host_maintenance.py --apply` mit echtem `apt`.
-- `scripts/backup_configs.sh` nutzt GNU-`tar`-Optionen (`--transform`, `--warning=no-file-changed`).
-- `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` verändert eine Binärdatei im `linuxserver/jellyfin`-Container und muss nach jedem Image-Update neu geprüft werden.
+- **Verified test environment:** Linux `x86_64`, Python `3.12.3`, GNU Bash `5.2.21`, Docker Compose `v2.40.3`.
+- **Not verified at runtime:** `arm64`/`aarch64` container execution, macOS/Windows hosts, Podman, hardware transcoding (`gpu-intel.yml`, `gpu-vaapi-generic.yml`, `gpu-nvidia.yml`), `cpu_thermal_limit.py` on real hardware, live image pulls, and `host_maintenance.py --apply` against live `apt`.
+- `scripts/backup_configs.sh` uses GNU `tar` options (`--transform`, `--warning=no-file-changed`).
+- `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` modifies a binary inside the `linuxserver/jellyfin` container and must be re-tested after every image update.

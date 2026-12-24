@@ -689,17 +689,23 @@ def main() -> int:
             )
             assert c_deny_app["ok"] and len(c_deny_app["applied"]) == 1, c_deny_app
             # Jellyfin 12 updates BoxSet and Movie library indices asynchronously after DELETE 204.
+            boxset_id = str(c_deny_app["applied"][0]["id"])
+            t_del = time.monotonic()
             after_bs: list[dict] = []
-            for _ in range(20):
+            for _ in range(60):
                 after_bs = jf_client.items(item_types="BoxSet") or []
                 if not any(b.get("Name") == "Disposable BoxSet" for b in after_bs):
                     break
                 time.sleep(0.5)
-            assert not any(b.get("Name") == "Disposable BoxSet" for b in after_bs), after_bs
+            st_bs_single, _ = _http_req("GET", f"http://127.0.0.1:8096/Items/{boxset_id}", headers=jf_auth_hdr)
+            assert not any(b.get("Name") == "Disposable BoxSet" for b in after_bs), (
+                f"BoxSet {boxset_id} still listed after {time.monotonic() - t_del:.1f}s "
+                f"(single_item_status={st_bs_single}): {after_bs}"
+            )
             st_chk = 0
             movies_chk: list[dict] = []
             movie_present = False
-            for _ in range(20):
+            for _ in range(60):
                 st_chk, body_chk = _http_req(
                     "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr
                 )

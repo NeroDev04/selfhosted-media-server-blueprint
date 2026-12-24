@@ -58,7 +58,7 @@ Containers on `media-net` reach each other by **service name**. Your browser rea
 ## 3. Recommended First-Run Wiring Order
 
 1. **Jellyfin (`default`):** Open `http://127.0.0.1:8096`, complete the wizard, add libraries pointing to `/data/media/movies` and `/data/media/tv` (read-only mount). Create an API key if you enable `seerr`, `healthcheck.py --jellyfin-url`, `bootstrap_stack.py`, or `media-sync`.
-2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, and define categories (e.g. `movies`, `tv`).
+2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, define categories (e.g. `movies`, `tv`), and add `sabnzbd` to **Config → Special → `host_whitelist`** (otherwise Radarr, Sonarr, and `media-sync` receive `HTTP 403 Forbidden` when connecting to `http://sabnzbd:8080`).
 3. **Prowlarr (`usenet`, optional):** Open `http://127.0.0.1:9696`, add only authorized indexers locally, then connect Apps:
    - Radarr URL: `http://radarr:7878` (Prowlarr Server: `http://prowlarr:9696`)
    - Sonarr URL: `http://sonarr:8989` (Prowlarr Server: `http://prowlarr:9696`)

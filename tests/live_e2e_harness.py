@@ -413,25 +413,116 @@ def main() -> int:
         assert restored_val == orig_limit or restored_val in ("0", "", "0.0", "100"), f"Unexpected restored speedlimit: {restored_val!r}"
         print("SABNZBD_LIVE_MUTATION_AND_RESTORE_OK")
 
-        # 5. Live non-destructive parity checks against real Jellyfin 12 / Radarr / SABnzbd 5.2
+        # 5. Live Jellyfin 12 synthetic user policy update + atomic snapshot + rollback
+        #    plus read-only Radarr unfound_movies and SABnzbd tuning preview.
+        from toolkit.sync_access import build_access_rollback_plan  # noqa: PLC0415
+
         jf_client = JellyfinApiClient("http://127.0.0.1:8096", jf_key)
+        sys_info = jf_client.system_info()
+        assert isinstance(sys_info, dict) and sys_info.get("Id"), f"Missing Jellyfin /System/Info Id: {sys_info}"
         folders = jf_client.media_folders()
         assert isinstance(folders, list), f"Expected Jellyfin media_folders list, got {type(folders).__name__}"
-        access_map_path = Path(td) / "live_access_map.json"
-        access_map_path.write_text(
-            json.dumps({"users": [{"jellyfin_user": "e2e_admin", "allow_folders": [], "allow_downloads": False}]}),
-            encoding="utf-8",
+
+        # Create a disposable non-admin synthetic user for live policy mutation + rollback test
+        jf_auth_hdr = {"Authorization": f'MediaBrowser Token="{jf_key}"', "X-Emby-Token": jf_key}
+        st_u, body_u = _http_req(
+            "POST",
+            "http://127.0.0.1:8096/Users/New",
+            headers=jf_auth_hdr,
+            payload={"Name": "e2e_viewer", "Password": secrets.token_hex(12)},
         )
-        acc_prev = run_access_sync_task(
-            jellyfin=jf_client,
-            access_map_file=str(access_map_path),
-            confirm_hash="",
-            excluded_usernames=frozenset(),
-            max_changes=5,
-            apply_actions=False,
-        )
-        _assert_no_secrets(json.dumps(acc_prev), all_secrets, "access_sync live preview")
-        assert acc_prev["dry_run"] is True and acc_prev["map_sha256"] and not acc_prev["blocked"], acc_prev
+        assert st_u == 200, f"Failed creating disposable Jellyfin user e2e_viewer: HTTP {st_u}"
+        viewer_obj = json.loads(body_u)
+        viewer_id = str(viewer_obj["Id"])
+        orig_policy = dict(viewer_obj.get("Policy") or {})
+        try:
+            access_map_path = Path(td) / "live_access_map.json"
+            snap_file = Path(td) / "live_access_snaps.json"
+            access_map_path.write_text(
+                json.dumps(
+                    {
+                        "users": [
+                            {
+                                "jellyfin_user": "e2e_viewer",
+                                "allow_folders": [],
+                                "enable_all_folders": False,
+                                "is_administrator": False,
+                                "allow_downloads": not bool(orig_policy.get("EnableContentDownloading", False)),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snaps: list[dict] = []
+            acc_prev = run_access_sync_task(
+                jellyfin=jf_client,
+                access_map_file=str(access_map_path),
+                confirm_hash="",
+                excluded_usernames=frozenset({"e2e_admin"}),
+                max_changes=5,
+                apply_actions=False,
+                snapshots=snaps,
+            )
+            _assert_no_secrets(json.dumps(acc_prev), all_secrets, "access_sync live preview")
+            assert acc_prev["ok"] and acc_prev["dry_run"] and acc_prev["plan_sha256"] and acc_prev["server_id"], acc_prev
+
+            # Static map_sha256 MUST be rejected on live Jellyfin too
+            acc_bad = run_access_sync_task(
+                jellyfin=jf_client,
+                access_map_file=str(access_map_path),
+                confirm_hash=acc_prev["map_sha256"],
+                excluded_usernames=frozenset({"e2e_admin"}),
+                max_changes=5,
+                apply_actions=True,
+                snapshots=snaps,
+            )
+            assert acc_bad["blocked"] and acc_bad["reason"] == "confirm_hash_mismatch", acc_bad
+
+            # Apply with confirmed concrete plan_sha256 + atomic snapshot persist
+            def _persist_snaps(data: list[dict]) -> bool:
+                snap_file.write_text(json.dumps(data), encoding="utf-8")
+                return snap_file.is_file()
+
+            acc_app = run_access_sync_task(
+                jellyfin=jf_client,
+                access_map_file=str(access_map_path),
+                confirm_hash=acc_prev["plan_sha256"],
+                excluded_usernames=frozenset({"e2e_admin"}),
+                max_changes=5,
+                apply_actions=True,
+                snapshots=snaps,
+                persist_snapshot_fn=_persist_snaps,
+                now=time.time(),
+            )
+            assert acc_app["ok"] and len(acc_app["applied"]) == 1 and snap_file.is_file(), acc_app
+
+            # Confirm live change persisted & 2nd run is idempotent
+            updated_user = jf_client.user(viewer_id)
+            assert isinstance(updated_user, dict)
+            target_dl = not bool(orig_policy.get("EnableContentDownloading", False))
+            assert bool((updated_user.get("Policy") or {}).get("EnableContentDownloading")) is target_dl
+            acc_idem = run_access_sync_task(
+                jellyfin=jf_client,
+                access_map_file=str(access_map_path),
+                confirm_hash=acc_prev["plan_sha256"],
+                excluded_usernames=frozenset({"e2e_admin"}),
+                max_changes=5,
+                apply_actions=True,
+            )
+            assert acc_idem["proposals"] == [] and "e2e_viewer" in acc_idem["unchanged"], acc_idem
+
+            # Roll back from saved snapshot & verify restored policy on live Jellyfin 12
+            rb = build_access_rollback_plan(snaps[0])
+            assert rb["ok"] and rb["dry_run"]
+            assert jf_client.update_user_policy(viewer_id, rb["previous_policy"]) is True
+            restored_user = jf_client.user(viewer_id)
+            assert isinstance(restored_user, dict)
+            assert bool((restored_user.get("Policy") or {}).get("EnableContentDownloading")) is bool(
+                orig_policy.get("EnableContentDownloading", False)
+            )
+        finally:
+            _http_req("DELETE", f"http://127.0.0.1:8096/Users/{viewer_id}", headers=jf_auth_hdr)
 
         radarr_client = ArrApiClient("http://127.0.0.1:7878", radarr_key, service="radarr")
         unf = run_unfound_movies_task(
@@ -445,7 +536,7 @@ def main() -> int:
         sab_misc = sab.get_misc_config()
         tun_prev = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store={}, apply_actions=False)
         assert tun_prev["dry_run"] is True and not tun_prev["blocked"], tun_prev
-        print("PARITY_LIVE_PREVIEW_OK (Jellyfin 12 media_folders + access_sync, Radarr unfound, SAB tuning)")
+        print("PARITY_LIVE_E2E_OK (Jellyfin 12 policy apply/idempotency/rollback, Radarr unfound, SAB tuning)")
 
     print("ALL_LIVE_E2E_CHECKS_PASSED")
     return 0

@@ -123,6 +123,17 @@ class JellyfinApiClient(_BaseClient):
             return data["Items"]
         return None
 
+    def system_info(self, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        data = self._get("/System/Info", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
+    def user(self, user_id: str, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        if not self.configured or not user_id.strip():
+            return None
+        safe_uid = urllib.parse.quote(user_id, safe="")
+        data = self._get(f"/Users/{safe_uid}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
     def update_user_policy(self, user_id: str, policy: dict[str, Any], *, timeout: float = 8.0) -> bool:
         if not self.configured or not user_id.strip():
             return False

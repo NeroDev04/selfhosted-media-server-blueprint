@@ -191,11 +191,15 @@ class MediaSyncRuntime:
             DiscordLiveTransport(settings.notify_webhook_url, source="media-sync"),
             min_edit_sec=settings.live_cards_min_edit_sec,
             max_active=settings.live_cards_max_active,
+            max_creates_per_cycle=settings.live_cards_max_creates_per_cycle,
             delete_on_complete=settings.live_cards_delete_on_complete,
+            allowed_poster_hosts=settings.live_cards_poster_hosts,
             source="media-sync",
         )
         self._access_snapshots: list[dict[str, Any]] = []
+        self._access_plan_seen: dict[str, float] = {}
         self._recovery_log: list[dict[str, Any]] = []
+        self._deletion_plan_seen: dict[str, float] = {}
         self._unfound_alerted: set[str] = set()
         self._sab_tuning_backup: dict[str, Any] = {}
         self._first_seen_queue: dict[str, float] = {}
@@ -215,8 +219,12 @@ class MediaSyncRuntime:
         self.live_cards.load(raw.get("live_cards"))
         if isinstance(raw.get("access_snapshots"), list):
             self._access_snapshots = [x for x in raw["access_snapshots"] if isinstance(x, dict)]
+        if isinstance(raw.get("access_plan_seen"), dict):
+            self._access_plan_seen = {str(k): float(v) for k, v in raw["access_plan_seen"].items() if isinstance(v, (int, float))}
         if isinstance(raw.get("recovery_log"), list):
             self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
+        if isinstance(raw.get("deletion_plan_seen"), dict):
+            self._deletion_plan_seen = {str(k): float(v) for k, v in raw["deletion_plan_seen"].items() if isinstance(v, (int, float))}
         if isinstance(raw.get("unfound_alerted"), list):
             self._unfound_alerted = {str(x) for x in raw["unfound_alerted"]}
         if isinstance(raw.get("sab_tuning_backup"), dict):
@@ -224,19 +232,21 @@ class MediaSyncRuntime:
         self._storage_stage = int(raw.get("storage_stage", 0) or 0)
         self._throttle_tier = int(raw.get("throttle_tier", TIER_UNLIMITED) or TIER_UNLIMITED)
 
-    def _save_state(self) -> None:
+    def _save_state(self, *, force: bool = False) -> bool:
         data = {
             "cards_seen": self.cards.export(),
             "retry_state": self.breaker.export(),
             "live_cards": self.live_cards.export(),
             "access_snapshots": self._access_snapshots,
+            "access_plan_seen": self._access_plan_seen,
             "recovery_log": self._recovery_log,
+            "deletion_plan_seen": self._deletion_plan_seen,
             "unfound_alerted": sorted(self._unfound_alerted),
             "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
             "throttle_tier": self._throttle_tier,
         }
-        self.store.save(self.s.state_file, data)
+        return self.store.save(self.s.state_file, data, force=force)
 
     def _write_heartbeat(self) -> None:
         if not self.s.heartbeat_file:
@@ -547,11 +557,43 @@ class MediaSyncRuntime:
 
         if self.s.enable_deletion_sync:
             try:
-                del_active_terms: set[str] = set()
-                if sab_queue:
-                    for slot in sab_queue.get("slots") or []:
-                        if isinstance(slot, dict) and slot.get("filename"):
-                            del_active_terms.add(str(slot["filename"]))
+                del_active_terms: Optional[set[str]] = None
+                terms_ok = True
+                collected_terms: set[str] = set()
+                if self.sab.configured:
+                    if sab_queue is None:
+                        terms_ok = False
+                    else:
+                        for slot in sab_queue.get("slots") or []:
+                            if isinstance(slot, dict) and slot.get("filename"):
+                                collected_terms.add(str(slot["filename"]))
+                for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                    if not client.configured:
+                        continue
+                    q_recs = arr_queues.get(app_name)
+                    if q_recs is None:
+                        terms_ok = False
+                    else:
+                        for rec in q_recs:
+                            if isinstance(rec, dict) and rec.get("title"):
+                                collected_terms.add(str(rec["title"]))
+                if terms_ok:
+                    del_active_terms = collected_terms
+
+                fav_keys: set[str] = set()
+                if self.jellyfin.configured:
+                    jf_users = self.jellyfin.users()
+                    if isinstance(jf_users, list):
+                        for u in jf_users:
+                            if isinstance(u, dict) and u.get("Id"):
+                                uname = str(u.get("Name") or "").strip().lower()
+                                if uname in self.s.service_usernames:
+                                    continue
+                                for fav in self.jellyfin.user_favorites(str(u["Id"])) or []:
+                                    if isinstance(fav, dict):
+                                        from toolkit.sync_media_ops import identity_keys as _id_keys
+                                        fav_keys.update(_id_keys(fav))
+
                 summary["tasks"]["deletion_sync"] = run_deletion_sync_task(
                     radarr=self.radarr,
                     sonarr=self.sonarr,
@@ -563,11 +605,19 @@ class MediaSyncRuntime:
                     seerr_requests=seerr_reqs,
                     sync_seerr_requests=self.s.deletion_sync_seerr_requests,
                     jellyfin_sessions=jf_sessions,
+                    require_sessions=self.jellyfin.configured,
+                    favorite_keys=fav_keys,
                     active_terms=del_active_terms,
+                    require_active_terms=(self.sab.configured or self.radarr.configured or self.sonarr.configured),
+                    media_dir=self.s.media_dir,
+                    guard=self.guard,
                     max_deletions=self.s.deletion_max_per_cycle,
                     confirm_hash=self.s.deletion_confirm_hash,
                     require_confirm_hash=True,
+                    plan_seen=self._deletion_plan_seen,
+                    plan_max_age_sec=self.s.deletion_plan_max_age_sec,
                     recovery_log=self._recovery_log,
+                    persist_recovery_fn=lambda _log: self._save_state(force=True),
                     now=now,
                 )
             except Exception as exc:
@@ -621,7 +671,11 @@ class MediaSyncRuntime:
 
         if self.s.live_cards_enabled:
             try:
-                items = slots_to_card_items(sab_queue, max_active=self.s.live_cards_max_active)
+                items = slots_to_card_items(
+                    sab_queue,
+                    max_active=self.s.live_cards_max_active,
+                    minimize_data=self.s.live_cards_minimize_data,
+                )
                 summary["tasks"]["live_cards"] = self.live_cards.sync(
                     items,
                     now=now,
@@ -640,6 +694,9 @@ class MediaSyncRuntime:
                     max_changes=self.s.access_max_changes,
                     apply_actions=self.apply_mode,
                     snapshots=self._access_snapshots,
+                    persist_snapshot_fn=lambda _snaps: self._save_state(force=True),
+                    plan_seen=self._access_plan_seen,
+                    plan_max_age_sec=self.s.access_plan_max_age_sec,
                     now=now,
                 )
             except Exception as exc:
@@ -678,14 +735,22 @@ class MediaSyncRuntime:
                     if rec.get("title")
                 }
                 libs_ok = False
+                live_lib_titles: Optional[set[str]] = None
                 if self.s.sab_purge_deleted:
-                    r_ok = (not self.radarr.configured) or (self.radarr.library("/api/v3/movie") is not None)
-                    s_ok = (not self.sonarr.configured) or (self.sonarr.library("/api/v3/series") is not None)
-                    libs_ok = r_ok and s_ok
+                    r_items = self.radarr.library("/api/v3/movie") if self.radarr.configured else []
+                    s_items = self.sonarr.library("/api/v3/series") if self.sonarr.configured else []
+                    libs_ok = (r_items is not None) and (s_items is not None)
+                    if libs_ok:
+                        live_lib_titles = {
+                            str(it.get("title"))
+                            for it in ([*(r_items or []), *(s_items or [])])
+                            if isinstance(it, dict) and it.get("title")
+                        }
                 summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
                     sab=self.sab,
                     sab_queue=sab_queue,
                     purge_titles=purge_titles,
+                    live_library_titles=live_lib_titles,
                     enable_purge=self.s.sab_purge_deleted,
                     libraries_ok=libs_ok,
                     apply_actions=self.apply_mode,

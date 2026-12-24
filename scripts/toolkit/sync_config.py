@@ -175,14 +175,19 @@ class SyncSettings:
     live_cards_enabled: bool = False
     live_cards_min_edit_sec: float = 30.0
     live_cards_max_active: int = 5
+    live_cards_max_creates_per_cycle: int = 2
     live_cards_delete_on_complete: bool = False
+    live_cards_minimize_data: bool = True
+    live_cards_poster_hosts: frozenset[str] = frozenset({"image.tmdb.org", "images.tmdb.org", "artworks.thetvdb.com"})
     enable_access_sync: bool = False
     access_map_file: str = ""
     access_confirm_hash: str = ""
     access_max_changes: int = 5
+    access_plan_max_age_sec: float = 3600.0
     deletion_sync_seerr_requests: bool = False
     deletion_max_per_cycle: int = 3
     deletion_confirm_hash: str = ""
+    deletion_plan_max_age_sec: float = 3600.0
     maintainerr_min_age_days: int = 60
     enable_unfound_movies: bool = False
     unfound_grace_sec: float = 7200.0
@@ -275,14 +280,22 @@ class SyncSettings:
             live_cards_enabled=env_bool("MEDIA_SYNC_LIVE_CARDS_ENABLED", False),
             live_cards_min_edit_sec=env_float("MEDIA_SYNC_LIVE_CARDS_MIN_EDIT_SEC", 30.0),
             live_cards_max_active=env_int("MEDIA_SYNC_LIVE_CARDS_MAX_ACTIVE", 5, min_val=1, max_val=20),
+            live_cards_max_creates_per_cycle=env_int("MEDIA_SYNC_LIVE_CARDS_MAX_CREATES_PER_CYCLE", 2, min_val=1, max_val=10),
             live_cards_delete_on_complete=env_bool("MEDIA_SYNC_LIVE_CARDS_DELETE_ON_COMPLETE", False),
+            live_cards_minimize_data=env_bool("MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA", True),
+            live_cards_poster_hosts=env_csv_frozenset(
+                "MEDIA_SYNC_LIVE_CARDS_POSTER_HOSTS",
+                frozenset({"image.tmdb.org", "images.tmdb.org", "artworks.thetvdb.com"}),
+            ),
             enable_access_sync=env_bool("MEDIA_SYNC_ENABLE_ACCESS_SYNC", False),
             access_map_file=env_str("MEDIA_SYNC_ACCESS_MAP_FILE", ""),
             access_confirm_hash=env_str("MEDIA_SYNC_ACCESS_CONFIRM_HASH", ""),
             access_max_changes=env_int("MEDIA_SYNC_ACCESS_MAX_CHANGES", 5, min_val=1, max_val=50),
+            access_plan_max_age_sec=env_float("MEDIA_SYNC_ACCESS_PLAN_MAX_AGE_SEC", 3600.0),
             deletion_sync_seerr_requests=env_bool("MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS", False),
             deletion_max_per_cycle=env_int("MEDIA_SYNC_DELETION_MAX_PER_CYCLE", 3, min_val=1, max_val=50),
             deletion_confirm_hash=env_str("MEDIA_SYNC_DELETION_CONFIRM_HASH", ""),
+            deletion_plan_max_age_sec=env_float("MEDIA_SYNC_DELETION_PLAN_MAX_AGE_SEC", 3600.0),
             maintainerr_min_age_days=env_int("MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS", 60, min_val=0, max_val=3650),
             enable_unfound_movies=env_bool("MEDIA_SYNC_ENABLE_UNFOUND_MOVIES", False),
             unfound_grace_sec=env_float("MEDIA_SYNC_UNFOUND_GRACE_SEC", 7200.0),

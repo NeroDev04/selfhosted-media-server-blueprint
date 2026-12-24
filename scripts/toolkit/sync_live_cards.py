@@ -2,11 +2,18 @@
 
 Design & safety guarantees:
   - Disabled by default (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`).
+  - Data minimization enabled by default (`minimize_data=True`): strips technical
+    release/path suffixes and omits internal IDs or raw file paths from embeds.
   - Zero network calls unless enabled=True, apply_mode=True, and a valid webhook URL is set.
   - Neutral embeds only (no branded banners, no third-party assets, no user mentions).
-  - Secret-safe: webhook tokens, API keys, and URL credentials are never echoed.
-  - Optional poster thumbnails allow `https://` public URLs only (no private/loopback IPs).
-  - Handles HTTP 429 `Retry-After` cooldowns and HTTP 404 deleted-message recovery.
+  - Secret-safe: webhook tokens, exact webhook URLs, API keys, and URL credentials are
+    never echoed in logs, payloads, or error strings.
+  - Redirect-safe: HTTP 301/302/303/307/308 redirects are refused (no SSRF following).
+  - Webhook host allowlist defaults to official Discord hosts unless explicitly opted in.
+  - Poster thumbnails require `https://`, exact allowlisted host, AND DNS resolution
+    returning public IP addresses only (blocks private/loopback/link-local & rebinding).
+  - Handles HTTP 429 `Retry-After` cooldowns, exponential 5xx/network backoff, 404 recovery,
+    and per-cycle create burst capping (`max_creates_per_cycle`) after state loss.
 """
 
 from __future__ import annotations
@@ -14,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import socket
 import time
 from typing import Any, Callable, Optional
 import urllib.error
@@ -21,10 +29,28 @@ import urllib.parse
 import urllib.request
 
 from .http_client import sanitize_text
-from .media_titles import normalize_title
+from .media_titles import extract_canonical_title, normalize_title
 from .sync_cards import extract_quality_label, format_size_mb, render_progress_bar
 
 RATE_LIMIT_MAX_COOLDOWN_SEC = 60.0
+ERROR_BACKOFF_BASE_SEC = 5.0
+
+DEFAULT_ALLOWED_WEBHOOK_HOSTS: frozenset[str] = frozenset(
+    {
+        "discord.com",
+        "discordapp.com",
+        "canary.discord.com",
+        "ptb.discord.com",
+    }
+)
+
+DEFAULT_ALLOWED_POSTER_HOSTS: frozenset[str] = frozenset(
+    {
+        "image.tmdb.org",
+        "images.tmdb.org",
+        "artworks.thetvdb.com",
+    }
+)
 
 _STAGE_COLORS: dict[str, int] = {
     "downloading": 0x22C5DC,
@@ -34,6 +60,13 @@ _STAGE_COLORS: dict[str, int] = {
     "completed": 0x25C58C,
     "failed": 0xF05264,
 }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects so webhooks cannot be redirected to internal targets."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
 
 
 def _is_non_public_ip(host: str) -> bool:
@@ -52,8 +85,19 @@ def _is_non_public_ip(host: str) -> bool:
     )
 
 
-def validate_webhook_url(url: str, *, allow_loopback_http: bool = False) -> tuple[bool, str]:
-    """Validate webhook URL scheme and reject embedded credentials."""
+def _default_resolver(host: str) -> list[str]:
+    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos if info and info[4]]
+
+
+def validate_webhook_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = False,
+    allow_custom_webhook_host: bool = False,
+    allowed_hosts: frozenset[str] = DEFAULT_ALLOWED_WEBHOOK_HOSTS,
+) -> tuple[bool, str]:
+    """Validate webhook URL scheme, host allowlist, path shape, and forbid credentials."""
     raw = (url or "").strip()
     if not raw:
         return False, "empty"
@@ -63,26 +107,63 @@ def validate_webhook_url(url: str, *, allow_loopback_http: bool = False) -> tupl
     host = (parsed.hostname or "").lower()
     if not host:
         return False, "missing_host"
-    if parsed.scheme == "https":
-        return True, "ok"
     if allow_loopback_http and parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
         return True, "ok"
-    return False, "https_required"
+    if parsed.scheme != "https":
+        return False, "https_required"
+    if _is_non_public_ip(host) or host == "localhost" or host.endswith(".local") or host.endswith(".invalid"):
+        return False, "non_public_host_rejected"
+    if not allow_custom_webhook_host:
+        if host not in {h.lower() for h in allowed_hosts}:
+            return False, "webhook_host_not_allowed"
+        if not parsed.path.startswith("/api/webhooks/"):
+            return False, "webhook_path_not_allowed"
+    return True, "ok"
 
 
-def validate_poster_url(url: str) -> str:
-    """Allow safe https:// public thumbnail URLs only; return empty string otherwise."""
+def validate_poster_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+    resolve_dns: bool = True,
+    resolver_fn: Callable[[str], list[str]] = _default_resolver,
+) -> str:
+    """Allow safe https:// thumbnails on exact allowlisted hosts resolving to public IPs only."""
     raw = (url or "").strip()
     if not raw:
         return ""
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme != "https" or parsed.username or parsed.password:
         return ""
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host or host == "localhost" or host.endswith(".local") or host.endswith(".invalid"):
         return ""
     if _is_non_public_ip(host):
         return ""
+    allowed_l = {h.strip().lower().rstrip(".") for h in allowed_hosts if h.strip()}
+    if not allowed_l or host not in allowed_l:
+        return ""
+    if resolve_dns:
+        try:
+            addrs = resolver_fn(host)
+        except OSError:
+            return ""
+        if not addrs:
+            return ""
+        for ip_str in addrs:
+            try:
+                addr = ipaddress.ip_address(ip_str.strip("[]"))
+            except ValueError:
+                return ""
+            if (
+                addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or addr.is_multicast
+                or addr.is_reserved
+                or addr.is_unspecified
+            ):
+                return ""
     return raw
 
 
@@ -104,6 +185,9 @@ def build_live_embed_payload(
     quality: str = "",
     detail: str = "",
     poster_url: str = "",
+    allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+    resolve_poster_dns: bool = True,
+    poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
     source: str = "media-sync",
 ) -> dict[str, Any]:
     """Render a neutral, data-minimal Discord webhook payload for a live progress card."""
@@ -129,7 +213,12 @@ def build_live_embed_payload(
         "color": _STAGE_COLORS.get(stage_key, 0x8292A8),
         "footer": {"text": sanitize_text(source)[:100]},
     }
-    safe_poster = validate_poster_url(poster_url)
+    safe_poster = validate_poster_url(
+        poster_url,
+        allowed_hosts=allowed_poster_hosts,
+        resolve_dns=resolve_poster_dns,
+        resolver_fn=poster_resolver_fn,
+    )
     if safe_poster:
         embed["thumbnail"] = {"url": safe_poster}
 
@@ -145,7 +234,7 @@ def _payload_fingerprint(payload: dict[str, Any]) -> str:
 
 
 class DiscordLiveTransport:
-    """Rate-limit-safe Discord webhook client supporting create (?wait=true), edit, and delete."""
+    """Rate-limit-safe, redirect-free Discord webhook client supporting create, edit, delete."""
 
     def __init__(
         self,
@@ -154,20 +243,42 @@ class DiscordLiveTransport:
         timeout: float = 10.0,
         source: str = "media-sync",
         allow_loopback_http: bool = False,
+        allow_custom_webhook_host: bool = False,
+        allowed_webhook_hosts: frozenset[str] = DEFAULT_ALLOWED_WEBHOOK_HOSTS,
         time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.webhook_url = (webhook_url or "").strip().rstrip("/")
         self.timeout = timeout
         self.source = source
         self.allow_loopback_http = allow_loopback_http
+        self.allow_custom_webhook_host = allow_custom_webhook_host
+        self.allowed_webhook_hosts = allowed_webhook_hosts
         self._time = time_fn
         self._cooldown_until = 0.0
+        self._consecutive_errors = 0
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def is_valid(self) -> tuple[bool, str]:
-        return validate_webhook_url(self.webhook_url, allow_loopback_http=self.allow_loopback_http)
+        return validate_webhook_url(
+            self.webhook_url,
+            allow_loopback_http=self.allow_loopback_http,
+            allow_custom_webhook_host=self.allow_custom_webhook_host,
+            allowed_hosts=self.allowed_webhook_hosts,
+        )
+
+    def _safe_err(self, text: str) -> str:
+        clean = sanitize_text(text)
+        if self.webhook_url:
+            clean = clean.replace(self.webhook_url, "***")
+        return clean
 
     def _in_cooldown(self) -> bool:
         return self._time() < self._cooldown_until
+
+    def _apply_error_backoff(self) -> None:
+        self._consecutive_errors += 1
+        delay = min(RATE_LIMIT_MAX_COOLDOWN_SEC, ERROR_BACKOFF_BASE_SEC * (2 ** min(4, self._consecutive_errors - 1)))
+        self._cooldown_until = max(self._cooldown_until, self._time() + delay)
 
     def _url_with_query(self, suffix: str = "", query: str = "") -> str:
         parsed = urllib.parse.urlparse(self.webhook_url)
@@ -185,8 +296,9 @@ class DiscordLiveTransport:
             data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 status = int(resp.status)
+                self._consecutive_errors = 0
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not raw.strip():
                     return status, None, "ok"
@@ -196,6 +308,9 @@ class DiscordLiveTransport:
                     return status, None, "invalid_json"
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
+            if 300 <= status < 400:
+                self._apply_error_backoff()
+                return status, None, "redirect_rejected"
             if status == 429:
                 retry_after = 5.0
                 raw_ra = exc.headers.get("Retry-After") if exc.headers else None
@@ -206,9 +321,12 @@ class DiscordLiveTransport:
                         pass
                 self._cooldown_until = self._time() + retry_after
                 return 429, None, "http_429"
+            if status >= 500:
+                self._apply_error_backoff()
             return status, None, f"http_{status}"
         except Exception as exc:
-            return None, None, sanitize_text(type(exc).__name__)
+            self._apply_error_backoff()
+            return None, None, self._safe_err(type(exc).__name__)
 
     def create_message(self, payload: dict[str, Any]) -> tuple[Optional[str], str]:
         valid, reason = self.is_valid()
@@ -245,8 +363,13 @@ class DiscordLiveTransport:
         return False, err
 
 
-def slots_to_card_items(sab_queue: Optional[dict[str, Any]], *, max_active: int = 5) -> list[dict[str, Any]]:
-    """Convert SABnzbd queue slots into neutral live-card descriptor dicts."""
+def slots_to_card_items(
+    sab_queue: Optional[dict[str, Any]],
+    *,
+    max_active: int = 5,
+    minimize_data: bool = True,
+) -> list[dict[str, Any]]:
+    """Convert SABnzbd queue slots into neutral, optionally minimized live-card dicts."""
     if not isinstance(sab_queue, dict):
         return []
     slots = sab_queue.get("slots") or []
@@ -254,9 +377,10 @@ def slots_to_card_items(sab_queue: Optional[dict[str, Any]], *, max_active: int 
     for slot in slots[: max(1, int(max_active))]:
         if not isinstance(slot, dict):
             continue
-        name = sanitize_text(slot.get("filename") or "Download")
+        raw_name = sanitize_text(slot.get("filename") or "Download")
+        display_name = sanitize_text(extract_canonical_title(raw_name) or raw_name) if minimize_data else raw_name
         nzo_id = str(slot.get("nzo_id") or "").strip()
-        key = f"sab:{nzo_id}" if nzo_id else f"title:{normalize_title(name)}"
+        key = f"sab:{nzo_id}" if nzo_id else f"title:{normalize_title(raw_name)}"
         try:
             pct = float(slot.get("percentage") or 0.0)
         except (TypeError, ValueError):
@@ -269,13 +393,13 @@ def slots_to_card_items(sab_queue: Optional[dict[str, Any]], *, max_active: int 
         out.append(
             {
                 "key": key,
-                "title": name,
+                "title": display_name,
                 "stage": raw_status,
                 "progress_pct": pct,
                 "size_mb": size_mb,
                 "eta": format_eta(slot.get("timeleft")),
-                "quality": extract_quality_label(name),
-                "poster_url": str(slot.get("poster_url") or ""),
+                "quality": extract_quality_label(raw_name),
+                "poster_url": "" if minimize_data else str(slot.get("poster_url") or ""),
             }
         )
     return out
@@ -290,13 +414,21 @@ class LiveCardManager:
         *,
         min_edit_sec: float = 30.0,
         max_active: int = 5,
+        max_creates_per_cycle: int = 2,
         delete_on_complete: bool = False,
+        allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+        resolve_poster_dns: bool = True,
+        poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
         source: str = "media-sync",
     ) -> None:
         self.transport = transport
         self.min_edit_sec = max(1.0, float(min_edit_sec))
         self.max_active = max(1, int(max_active))
+        self.max_creates_per_cycle = max(1, int(max_creates_per_cycle))
         self.delete_on_complete = bool(delete_on_complete)
+        self.allowed_poster_hosts = allowed_poster_hosts
+        self.resolve_poster_dns = resolve_poster_dns
+        self.poster_resolver_fn = poster_resolver_fn
         self.source = source
         self._cards: dict[str, dict[str, Any]] = {}
 
@@ -321,6 +453,7 @@ class LiveCardManager:
         """Reconcile active items against tracked live cards (zero HTTP unless apply_actions=True)."""
         summary: dict[str, Any] = {
             "enabled": True,
+            "ok": True,
             "dry_run": not apply_actions,
             "active_count": len(active_items[: self.max_active]),
             "tracked_count": len(self._cards),
@@ -331,10 +464,10 @@ class LiveCardManager:
         if apply_actions:
             valid, reason = self.transport.is_valid()
             if not valid:
-                summary["blocked"] = True
-                summary["reason"] = f"invalid_webhook:{reason}"
+                summary.update({"ok": False, "blocked": True, "reason": f"invalid_webhook:{reason}"})
                 return summary
 
+        creates_this_cycle = 0
         active_keys: set[str] = set()
         for item in active_items[: self.max_active]:
             if not isinstance(item, dict) or not item.get("key"):
@@ -351,12 +484,19 @@ class LiveCardManager:
                 quality=str(item.get("quality") or ""),
                 detail=str(item.get("detail") or ""),
                 poster_url=str(item.get("poster_url") or ""),
+                allowed_poster_hosts=self.allowed_poster_hosts,
+                resolve_poster_dns=self.resolve_poster_dns,
+                poster_resolver_fn=self.poster_resolver_fn,
                 source=self.source,
             )
             fp = _payload_fingerprint(payload)
             entry = self._cards.get(key)
 
             if entry is None or not entry.get("message_id"):
+                if creates_this_cycle >= self.max_creates_per_cycle:
+                    summary["actions"].append({"key": key, "op": "deferred_burst_cap", "stage": stage})
+                    continue
+                creates_this_cycle += 1
                 summary["actions"].append({"key": key, "op": "create", "stage": stage})
                 if apply_actions:
                     msg_id, status = self.transport.create_message(payload)
@@ -370,6 +510,7 @@ class LiveCardManager:
                         }
                     else:
                         summary["errors"].append(f"create:{key}:{status}")
+                        summary["ok"] = False
                 continue
 
             if entry.get("fingerprint") == fp:
@@ -390,8 +531,10 @@ class LiveCardManager:
                 elif status == "http_404":
                     entry.pop("message_id", None)
                     summary["errors"].append(f"edit:{key}:http_404_cleared")
+                    summary["ok"] = False
                 else:
                     summary["errors"].append(f"edit:{key}:{status}")
+                    summary["ok"] = False
 
         # Finalize cards that left the active queue
         for key in list(self._cards):
@@ -407,6 +550,7 @@ class LiveCardManager:
                         self._cards.pop(key, None)
                     else:
                         summary["errors"].append(f"delete:{key}:{status}")
+                        summary["ok"] = False
                 elif apply_actions:
                     self._cards.pop(key, None)
                 continue
@@ -435,6 +579,7 @@ class LiveCardManager:
                     self._cards.pop(key, None)
                 else:
                     summary["errors"].append(f"complete:{key}:{status}")
+                    summary["ok"] = False
             elif apply_actions:
                 self._cards.pop(key, None)
 

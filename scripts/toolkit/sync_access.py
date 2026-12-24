@@ -3,17 +3,24 @@
 Design & safety guarantees:
   - Disabled by default (`MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`).
   - Requires an explicit local JSON mapping file (`MEDIA_SYNC_ACCESS_MAP_FILE`).
-  - Never grants global access (`EnableAllFolders=true` or `IsAdministrator=true`)
-    unless the specific user entry explicitly sets `"allow_global_grant": true`.
-  - Rejects wildcard/empty/duplicate usernames and unknown library folder names.
+  - Rejects wildcard/empty/duplicate usernames, duplicate server users/folders,
+    unknown library folder names, malformed policies, and unapproved global grants
+    (`EnableAllFolders=true` or `IsAdministrator=true`).
+  - Refuses to modify existing administrator accounts unless the map entry explicitly
+    sets `"allow_global_grant": true`.
   - Never touches unmapped users or usernames listed in `MEDIA_SYNC_SERVICE_USERS`.
-  - Enforces a bounded change cap (`max_changes_per_cycle`, default 5).
+  - Binds `plan_sha256` to the concrete live change plan: `server_id`, `map_sha256`,
+    target `user_id`/`username`, previous policy digest, resolved folder IDs, and
+    exact diff / desired policy digest. Any drift invalidates confirmation.
+  - Supports plan expiry (`plan_max_age_sec`, default 3600s) when `plan_seen` is tracked.
+  - Persists `previous_policy` rollback snapshot atomically BEFORE each write via
+    `persist_snapshot_fn`; aborts fail-closed if persistence fails.
+  - Re-fetches the user policy immediately before each write to block concurrent drift.
   - Mutating apply requires ALL FOUR gates:
       1. `MEDIA_SYNC_ENABLE_ACCESS_SYNC=true`
       2. `MEDIA_SYNC_DRY_RUN=false`
       3. `--apply`
-      4. `MEDIA_SYNC_ACCESS_CONFIRM_HASH` matching the canonical mapping SHA-256.
-  - Captures `previous_policy` rollback snapshots before any mutation.
+      4. `MEDIA_SYNC_ACCESS_CONFIRM_HASH` matching the concrete `plan_sha256`.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .http_client import sanitize_text
 
@@ -29,10 +36,32 @@ MAX_ACCESS_SNAPSHOTS = 20
 _FORBIDDEN_NAMES = frozenset({"", "*", "all", "any", "everyone", "admin*"})
 
 
+def _sha256_canonical(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def canonical_map_sha256(access_map: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest of the parsed explicit access map."""
-    raw = json.dumps(access_map, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return _sha256_canonical(access_map)
+
+
+def build_access_rollback_plan(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Return a non-mutating rollback preview describing how to restore a saved policy."""
+    uid = str(snapshot.get("user_id") or "")
+    prev = snapshot.get("previous_policy")
+    if not uid or not isinstance(prev, dict):
+        return {"ok": False, "error": "invalid_snapshot"}
+    return {
+        "ok": True,
+        "dry_run": True,
+        "user": sanitize_text(snapshot.get("user") or ""),
+        "user_id": uid,
+        "method": "POST",
+        "endpoint": f"/Users/{uid}/Policy",
+        "policy_sha256": _sha256_canonical(prev),
+        "previous_policy": dict(prev),
+    }
 
 
 def load_access_map(path: str) -> tuple[Optional[dict[str, Any]], str, str]:
@@ -90,16 +119,23 @@ def validate_access_map(data: Any) -> tuple[bool, str]:
     return True, ""
 
 
-def _resolve_folder_ids(media_folders: list[dict[str, Any]]) -> dict[str, str]:
+def _resolve_folder_ids(media_folders: list[dict[str, Any]]) -> tuple[Optional[dict[str, str]], str]:
     mapping: dict[str, str] = {}
+    seen_ids: set[str] = set()
     for folder in media_folders:
         if not isinstance(folder, dict):
-            continue
+            return None, "malformed_media_folder_entry"
         name = str(folder.get("Name") or "").strip().lower()
         fid = str(folder.get("Id") or "").strip()
-        if name and fid:
-            mapping[name] = fid
-    return mapping
+        if not name or not fid:
+            return None, "malformed_media_folder_entry"
+        if name in mapping:
+            return None, f"ambiguous_folder_name:{sanitize_text(name)}"
+        if fid in seen_ids:
+            return None, f"duplicate_folder_id:{sanitize_text(fid)}"
+        mapping[name] = fid
+        seen_ids.add(fid)
+    return mapping, ""
 
 
 def _compute_target_policy(
@@ -110,6 +146,13 @@ def _compute_target_policy(
     """Compute desired policy overlay + field diff without mutating current_policy."""
     desired: dict[str, Any] = dict(current_policy)
     diff: dict[str, Any] = {}
+
+    if "EnabledFolders" in current_policy and current_policy["EnabledFolders"] is not None:
+        if not isinstance(current_policy["EnabledFolders"], list):
+            return None, {}, "malformed_enabled_folders"
+
+    if bool(current_policy.get("IsAdministrator", False)) and not bool(entry.get("allow_global_grant", False)):
+        return None, {}, "cannot_modify_admin_account_without_allow_global_grant"
 
     def _set_field(key: str, new_val: Any) -> None:
         if desired.get(key) != new_val:
@@ -147,6 +190,47 @@ def _compute_target_policy(
     return desired, diff, ""
 
 
+def _build_plan_digest(
+    *,
+    server_id: str,
+    map_hash: str,
+    pending_updates: list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]],
+) -> str:
+    """Hash concrete server identity, map digest, user IDs, previous & desired policies."""
+    entries = []
+    for uid, uname, prev_pol, desired_pol, diff in sorted(pending_updates, key=lambda x: x[0]):
+        entries.append(
+            {
+                "user_id": uid,
+                "username": uname.lower(),
+                "previous_policy_sha256": _sha256_canonical(prev_pol),
+                "desired_policy_sha256": _sha256_canonical(desired_pol),
+                "changes": diff,
+            }
+        )
+    return _sha256_canonical(
+        {
+            "kind": "jellyfin_access_sync_plan_v1",
+            "server_id": server_id,
+            "map_sha256": map_hash,
+            "entries": entries,
+        }
+    )
+
+
+def _refetch_user(jellyfin: Any, uid: str) -> Optional[dict[str, Any]]:
+    if hasattr(jellyfin, "user"):
+        u = jellyfin.user(uid)
+        if isinstance(u, dict):
+            return u
+        return None
+    users = jellyfin.users()
+    if not isinstance(users, list):
+        return None
+    matches = [u for u in users if isinstance(u, dict) and str(u.get("Id") or "").strip() == uid]
+    return matches[0] if len(matches) == 1 else None
+
+
 def run_access_sync_task(
     *,
     jellyfin: Any,
@@ -156,14 +240,21 @@ def run_access_sync_task(
     max_changes: int,
     apply_actions: bool,
     snapshots: Optional[list[dict[str, Any]]] = None,
+    persist_snapshot_fn: Optional[Callable[[list[dict[str, Any]]], bool]] = None,
+    plan_seen: Optional[dict[str, float]] = None,
+    plan_max_age_sec: float = 3600.0,
     now: float = 0.0,
 ) -> dict[str, Any]:
-    """Audit/preview or apply explicit Jellyfin user policy sync with fail-closed gates."""
+    """Audit/preview or apply explicit Jellyfin user policy sync with concrete plan binding."""
     result: dict[str, Any] = {
         "enabled": True,
+        "ok": True,
         "dry_run": not apply_actions,
         "blocked": False,
+        "partial_failure": False,
+        "server_id": "",
         "map_sha256": "",
+        "plan_sha256": "",
         "proposals": [],
         "applied": [],
         "unchanged": [],
@@ -173,24 +264,53 @@ def run_access_sync_task(
     }
     access_map, map_hash, err = load_access_map(access_map_file)
     if access_map is None:
-        result["blocked"] = True
-        result["reason"] = err
+        result.update({"ok": False, "blocked": True, "reason": err})
         return result
     result["map_sha256"] = map_hash
 
     if not getattr(jellyfin, "configured", False):
-        result["blocked"] = True
-        result["reason"] = "jellyfin_not_configured"
+        result.update({"ok": False, "blocked": True, "reason": "jellyfin_not_configured"})
         return result
+
+    sys_info = jellyfin.system_info() if hasattr(jellyfin, "system_info") else None
+    server_id = str(sys_info.get("Id") or "").strip() if isinstance(sys_info, dict) else ""
+    if not server_id:
+        result.update({"ok": False, "blocked": True, "reason": "jellyfin_server_id_unavailable"})
+        return result
+    result["server_id"] = server_id
 
     users = jellyfin.users()
     folders = jellyfin.media_folders()
     if not isinstance(users, list) or not isinstance(folders, list):
-        result["blocked"] = True
-        result["reason"] = "jellyfin_users_or_folders_unavailable"
+        result.update({"ok": False, "blocked": True, "reason": "jellyfin_users_or_folders_unavailable"})
         return result
 
-    folder_ids = _resolve_folder_ids(folders)
+    folder_ids, f_err = _resolve_folder_ids(folders)
+    if folder_ids is None:
+        result.update({"ok": False, "blocked": True, "reason": f_err})
+        return result
+
+    # Reject ambiguous duplicate usernames or duplicate user IDs returned by server
+    seen_server_names: set[str] = set()
+    seen_server_ids: set[str] = set()
+    for user in users:
+        if not isinstance(user, dict):
+            result.update({"ok": False, "blocked": True, "reason": "malformed_jellyfin_user_entry"})
+            return result
+        uname = str(user.get("Name") or "").strip()
+        uid = str(user.get("Id") or "").strip()
+        if not uname or not uid:
+            result.update({"ok": False, "blocked": True, "reason": "malformed_jellyfin_user_entry"})
+            return result
+        if uname.lower() in seen_server_names:
+            result.update({"ok": False, "blocked": True, "reason": f"ambiguous_server_username:{sanitize_text(uname)}"})
+            return result
+        if uid in seen_server_ids:
+            result.update({"ok": False, "blocked": True, "reason": f"duplicate_server_user_id:{sanitize_text(uid)}"})
+            return result
+        seen_server_names.add(uname.lower())
+        seen_server_ids.add(uid)
+
     excluded_l = {u.strip().lower() for u in excluded_usernames}
     entries_by_name = {
         str(e["jellyfin_user"]).strip().lower(): e
@@ -199,13 +319,9 @@ def run_access_sync_task(
 
     pending_updates: list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     for user in users:
-        if not isinstance(user, dict):
-            continue
-        uname = str(user.get("Name") or "").strip()
+        uname = str(user["Name"]).strip()
         uname_l = uname.lower()
-        uid = str(user.get("Id") or "").strip()
-        if not uid or not uname:
-            continue
+        uid = str(user["Id"]).strip()
         if uname_l in excluded_l:
             result["skipped_service_users"].append(uname)
             continue
@@ -215,56 +331,117 @@ def run_access_sync_task(
             continue
         cur_policy = user.get("Policy")
         if not isinstance(cur_policy, dict):
-            result["blocked"] = True
-            result["reason"] = f"missing_policy_for:{sanitize_text(uname)}"
+            result.update({"ok": False, "blocked": True, "reason": f"missing_policy_for:{sanitize_text(uname)}"})
             return result
         desired_policy, diff, perr = _compute_target_policy(cur_policy, entry, folder_ids)
         if desired_policy is None:
-            result["blocked"] = True
-            result["reason"] = f"{sanitize_text(uname)}:{perr}"
+            result.update({"ok": False, "blocked": True, "reason": f"{sanitize_text(uname)}:{perr}"})
             return result
         if not diff:
             result["unchanged"].append(uname)
             continue
         pending_updates.append((uid, uname, cur_policy, desired_policy, diff))
-        result["proposals"].append({"user": uname, "user_id": uid, "changes": diff})
+        result["proposals"].append(
+            {
+                "user": uname,
+                "user_id": uid,
+                "previous_policy_sha256": _sha256_canonical(cur_policy),
+                "desired_policy_sha256": _sha256_canonical(desired_policy),
+                "changes": diff,
+            }
+        )
 
-    # Warn if mapping references unknown Jellyfin users (do not silently ignore)
-    live_names = {str(u.get("Name") or "").strip().lower() for u in users if isinstance(u, dict)}
-    missing_users = sorted(name for name in entries_by_name if name not in live_names)
+    missing_users = sorted(name for name in entries_by_name if name not in seen_server_names)
     if missing_users:
         result["missing_users"] = missing_users
 
+    if pending_updates:
+        result["plan_sha256"] = _build_plan_digest(
+            server_id=server_id,
+            map_hash=map_hash,
+            pending_updates=pending_updates,
+        )
+        if plan_seen is not None and now > 0:
+            plan_seen.setdefault(result["plan_sha256"], now)
+            if len(plan_seen) > 50:
+                oldest = sorted(plan_seen.items(), key=lambda kv: kv[1])[:-50]
+                for k, _ in oldest:
+                    plan_seen.pop(k, None)
+
     if len(pending_updates) > max(1, int(max_changes)):
-        result["blocked"] = True
-        result["reason"] = f"max_changes_exceeded:{len(pending_updates)}>{max_changes}"
+        result.update(
+            {
+                "ok": False,
+                "blocked": True,
+                "dry_run": True,
+                "reason": f"max_changes_exceeded:{len(pending_updates)}>{max_changes}",
+            }
+        )
         return result
 
     if not apply_actions or not pending_updates:
         return result
 
     clean_confirm = (confirm_hash or "").strip().lower()
-    if clean_confirm != map_hash.lower():
-        result["blocked"] = True
-        result["reason"] = "confirm_hash_mismatch"
-        result["dry_run"] = True
+    if not result["plan_sha256"] or clean_confirm != result["plan_sha256"].lower():
+        result.update({"ok": False, "blocked": True, "dry_run": True, "reason": "confirm_hash_mismatch"})
         return result
 
+    if plan_seen is not None and now > 0 and plan_max_age_sec > 0:
+        first_seen = float(plan_seen.get(result["plan_sha256"], now))
+        if (now - first_seen) > plan_max_age_sec:
+            result.update({"ok": False, "blocked": True, "dry_run": True, "reason": "plan_expired"})
+            return result
+
     for uid, uname, prev_policy, desired_policy, diff in pending_updates:
+        # Re-fetch right before mutating to catch concurrent policy/identity drift
+        live_user = _refetch_user(jellyfin, uid)
+        if not isinstance(live_user, dict):
+            result["errors"].append(f"prewrite_user_unavailable:{sanitize_text(uname)}")
+            result["partial_failure"] = bool(result["applied"])
+            result["ok"] = False
+            continue
+        live_name = str(live_user.get("Name") or "").strip().lower()
+        live_pol = live_user.get("Policy")
+        if live_name != uname.lower() or not isinstance(live_pol, dict) or _sha256_canonical(live_pol) != _sha256_canonical(prev_policy):
+            result["errors"].append(f"policy_drifted_before_write:{sanitize_text(uname)}")
+            result["partial_failure"] = bool(result["applied"])
+            result["ok"] = False
+            continue
+
+        snap_entry = {
+            "timestamp": now,
+            "server_id": server_id,
+            "user_id": uid,
+            "user": uname,
+            "previous_policy": dict(prev_policy),
+        }
         if snapshots is not None:
-            snapshots.append(
-                {
-                    "timestamp": now,
-                    "user_id": uid,
-                    "user": uname,
-                    "previous_policy": dict(prev_policy),
-                }
-            )
+            snapshots.append(snap_entry)
             if len(snapshots) > MAX_ACCESS_SNAPSHOTS:
                 del snapshots[:-MAX_ACCESS_SNAPSHOTS]
+        if persist_snapshot_fn is not None:
+            try:
+                saved_ok = bool(persist_snapshot_fn(snapshots if snapshots is not None else [snap_entry]))
+            except Exception:
+                saved_ok = False
+            if not saved_ok:
+                if snapshots is not None and snapshots and snapshots[-1] is snap_entry:
+                    snapshots.pop()
+                result["errors"].append(f"snapshot_persist_failed:{sanitize_text(uname)}")
+                result["blocked"] = True
+                result["partial_failure"] = bool(result["applied"])
+                result["ok"] = False
+                return result
+
         ok = jellyfin.update_user_policy(uid, desired_policy)
         if ok:
             result["applied"].append({"user": uname, "user_id": uid, "changes": diff})
         else:
             result["errors"].append(f"policy_update_failed:{sanitize_text(uname)}")
+            result["partial_failure"] = bool(result["applied"])
+            result["ok"] = False
+
+    if result["errors"] and result["applied"]:
+        result["partial_failure"] = True
     return result

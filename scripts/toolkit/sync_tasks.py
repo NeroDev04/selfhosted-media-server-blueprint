@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .http_client import sanitize_text
 from .media_check import FAR_FUTURE, parse_iso_date
-from .media_titles import extract_canonical_title, normalize_title, season_episode_from_text
+from .media_titles import extract_canonical_title, matches_title, normalize_title, season_episode_from_text
 from .sync_config import SyncSettings
 from .sync_media_ops import RetryCircuitBreaker, classify_queue_record, identity_keys
 from .sync_queue import compute_tuning_diff
@@ -341,9 +342,35 @@ def run_maintainerr_guard_task(
     return result
 
 
-def _canonical_plan_hash(proposals: list[dict[str, Any]]) -> str:
-    canonical = json.dumps(proposals, sort_keys=True, separators=(",", ":")).encode("utf-8")
+def _canonical_plan_hash(plan_entries: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(
+        {"kind": "media_deletion_plan_v1", "entries": sorted(plan_entries, key=lambda x: (str(x.get("service")), str(x.get("id"))))},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _matches_any_title(candidate: str, titles: set[str]) -> bool:
+    norm_cand = normalize_title(candidate)
+    if not norm_cand:
+        return False
+    for raw in titles:
+        if not raw:
+            continue
+        if normalize_title(raw) == norm_cand:
+            return True
+        if matches_title(raw, candidate):
+            return True
+    return False
+
+
+def _path_within_dir(target: Path, base_resolved: Path) -> bool:
+    try:
+        resolved = target.resolve()
+        return resolved == base_resolved or base_resolved in resolved.parents
+    except OSError:
+        return False
 
 
 def run_deletion_sync_task(
@@ -358,47 +385,79 @@ def run_deletion_sync_task(
     seerr_requests: Optional[list[dict[str, Any]]] = None,
     sync_seerr_requests: bool = False,
     jellyfin_sessions: Optional[list[dict[str, Any]]] = None,
+    require_sessions: bool = False,
+    favorite_keys: Optional[set[str]] = None,
     active_terms: Optional[set[str]] = None,
+    require_active_terms: bool = False,
+    media_dir: str = "",
+    guard: Any = None,
     max_deletions: int = 3,
     confirm_hash: str = "",
     require_confirm_hash: bool = False,
+    confirm_expires_at: float = 0.0,
+    plan_seen: Optional[dict[str, float]] = None,
+    plan_max_age_sec: float = 3600.0,
+    reverify_before_delete: bool = True,
     recovery_log: Optional[list[dict[str, Any]]] = None,
+    persist_recovery_fn: Optional[Callable[[list[dict[str, Any]]], bool]] = None,
     now: float = 0.0,
 ) -> dict[str, Any]:
     """Identify missing-file library entries with optional Seerr request reconciliation.
 
-    Never deletes unless mount_ok, retention_delete_enabled, apply_actions, bounded cap,
-    and (when required) plan SHA-256 confirmation all succeed. Saves recovery records
-    before any deletion call so operators can restore entries if needed.
+    Note: removes ARR library entries (`deleteFiles=false`) and optional matching Seerr
+    requests only. `recovery_log` stores metadata & request IDs for manual re-adding;
+    it is NOT a media-file backup or quarantine.
     """
     can_delete = bool(apply_actions and mount_ok and retention_delete_enabled)
     result: dict[str, Any] = {
         "enabled": True,
+        "ok": True,
         "dry_run": not can_delete,
+        "recovery_scope": "metadata_and_requests_only",
         "plan_sha256": "",
         "proposals": [],
         "applied": [],
         "request_proposals": [],
         "request_applied": [],
+        "failed_items": [],
+        "failed_requests": [],
+        "errors": [],
+        "partial_failure": False,
         "skipped_protected": 0,
         "blocked": False,
     }
     if not mount_ok:
-        result["blocked"] = True
-        result["reason"] = "mount_guard failed"
+        result.update({"ok": False, "blocked": True, "reason": "mount_guard failed", "dry_run": True})
         return result
     if apply_actions and not retention_delete_enabled:
-        result["blocked"] = True
-        result["reason"] = "MEDIA_SYNC_RETENTION_DELETE_ENABLED is false"
+        result.update({"ok": False, "blocked": True, "reason": "MEDIA_SYNC_RETENTION_DELETE_ENABLED is false", "dry_run": True})
+    if require_sessions and not isinstance(jellyfin_sessions, list):
+        result.update({"ok": False, "blocked": True, "reason": "jellyfin sessions unavailable (fail-closed)", "dry_run": True})
+        return result
+    if require_active_terms and not isinstance(active_terms, set):
+        result.update({"ok": False, "blocked": True, "reason": "active download terms unavailable (fail-closed)", "dry_run": True})
+        return result
+
+    media_base: Optional[Path] = None
+    if media_dir:
+        mb = Path(media_dir)
+        if not mb.is_dir() or mb.is_symlink():
+            result.update({"ok": False, "blocked": True, "reason": "media_dir missing or symlink", "dry_run": True})
+            return result
+        media_base = mb.resolve()
 
     active_keys: set[str] = set()
     if isinstance(jellyfin_sessions, list):
         for sess in jellyfin_sessions:
             if isinstance(sess, dict) and isinstance(sess.get("NowPlayingItem"), dict):
                 active_keys.update(identity_keys(sess["NowPlayingItem"]))
-    norm_terms = {normalize_title(t) for t in (active_terms or set()) if t}
+    fav_keys = set(favorite_keys or set())
+    dl_terms = set(active_terms or set())
 
-    pending_targets: list[tuple[str, Any, dict[str, Any], str, str]] = []
+    pending_targets: list[tuple[str, Any, str, dict[str, Any], str, str]] = []
+    title_counts: dict[tuple[str, str], int] = {}
+    cached_libs: dict[str, tuple[list[dict[str, Any]], dict[int, str]]] = {}
+
     for app_name, client, endpoint in (
         ("radarr", radarr, "/api/v3/movie"),
         ("sonarr", sonarr, "/api/v3/series"),
@@ -408,42 +467,82 @@ def run_deletion_sync_task(
         items = client.library(endpoint)
         tag_map = client.tags()
         if items is None or tag_map is None:
-            result["blocked"] = True
-            result["reason"] = f"{app_name} library/tags unavailable"
+            result.update({"ok": False, "blocked": True, "reason": f"{app_name} library/tags unavailable", "dry_run": True})
             continue
+        cached_libs[app_name] = (items, tag_map)
+        for item in items:
+            if isinstance(item, dict) and item.get("title"):
+                nt = normalize_title(str(item["title"]))
+                if nt:
+                    title_counts[(app_name, nt)] = title_counts.get((app_name, nt), 0) + 1
+
+    if result["blocked"] and any(app_name not in cached_libs for app_name, c in (("radarr", radarr), ("sonarr", sonarr)) if c.configured):
+        return result
+
+    for app_name, client, endpoint in (
+        ("radarr", radarr, "/api/v3/movie"),
+        ("sonarr", sonarr, "/api/v3/series"),
+    ):
+        if app_name not in cached_libs:
+            continue
+        items, tag_map = cached_libs[app_name]
+        target_url = sanitize_text(str(getattr(client, "base_url", "") or ""))
         for item in items:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
             labels = {tag_map.get(int(t), "").strip().lower() for t in (item.get("tags") or []) if str(t).isdigit()}
-            if labels & protected_tags:
+            if labels & protected_tags or bool(item.get("isFavorite", False)):
                 result["skipped_protected"] += 1
                 continue
-            if active_keys and (identity_keys(item) & active_keys):
+            ik = identity_keys(item)
+            if (active_keys and (ik & active_keys)) or (fav_keys and (ik & fav_keys)):
                 result["skipped_protected"] += 1
                 continue
-            title_raw = str(item.get("title") or f"item-{item['id']}")
-            if norm_terms and normalize_title(title_raw) in norm_terms:
+            title_raw = str(item.get("title") or "").strip()
+            nt = normalize_title(title_raw)
+            if not title_raw or not nt or title_counts.get((app_name, nt), 0) > 1:
+                result["skipped_protected"] += 1
+                continue
+            if dl_terms and _matches_any_title(title_raw, dl_terms):
                 result["skipped_protected"] += 1
                 continue
             path = str(item.get("path") or "").strip()
             has_file = bool(item.get("hasFile", False)) if app_name == "radarr" else int((item.get("statistics") or {}).get("episodeFileCount", 0) or 0) > 0
-            if not has_file or not path or Path(path).exists():
+            if not has_file or not path:
+                continue
+            item_path = Path(path)
+            if item_path.is_symlink():
+                result["skipped_protected"] += 1
+                continue
+            if media_base is not None and not _path_within_dir(item_path, media_base):
+                result["skipped_protected"] += 1
+                continue
+            if item_path.exists():
                 continue
             title = _safe_str(title_raw)
             del_ep = f"{endpoint}/{item['id']}?deleteFiles=false&addImportListExclusion=false"
-            prop = {"service": app_name, "id": item["id"], "title": title, "reason": "missing_on_disk"}
+            prop = {
+                "service": app_name,
+                "target_url": target_url,
+                "id": item["id"],
+                "title": title,
+                "path": sanitize_text(path),
+                "tmdbId": item.get("tmdbId"),
+                "tvdbId": item.get("tvdbId"),
+                "action": del_ep,
+                "reason": "missing_on_disk",
+            }
             result["proposals"].append(prop)
-            pending_targets.append((app_name, client, item, title, del_ep))
+            pending_targets.append((app_name, client, endpoint, item, title, del_ep))
 
     # Optional Seerr request reconciliation (strictly scoped to missing target tmdbId/tvdbId)
     matched_requests: list[tuple[int | str, str]] = []
     if sync_seerr_requests and seerr is not None and getattr(seerr, "configured", False):
         if not isinstance(seerr_requests, list):
-            result["blocked"] = True
-            result["reason"] = "seerr requests unavailable (fail-closed)"
+            result.update({"ok": False, "blocked": True, "reason": "seerr requests unavailable (fail-closed)", "dry_run": True})
         else:
-            target_tmdb = {str(it.get("tmdbId")) for _a, _c, it, _t, _e in pending_targets if it.get("tmdbId")}
-            target_tvdb = {str(it.get("tvdbId")) for _a, _c, it, _t, _e in pending_targets if it.get("tvdbId")}
+            target_tmdb = {str(it.get("tmdbId")) for _a, _c, _e, it, _t, _d in pending_targets if it.get("tmdbId")}
+            target_tvdb = {str(it.get("tvdbId")) for _a, _c, _e, it, _t, _d in pending_targets if it.get("tvdbId")}
             for req in seerr_requests:
                 if not isinstance(req, dict) or req.get("id") is None:
                     continue
@@ -456,54 +555,132 @@ def run_deletion_sync_task(
                     result["request_proposals"].append({"service": "seerr", "request_id": rid, "reason": reason})
                     matched_requests.append((rid, reason))
 
-    result["plan_sha256"] = _canonical_plan_hash(result["proposals"]) if result["proposals"] else ""
+    # Bind plan_sha256 to exact targets, paths, IDs, actions, and matched request IDs
+    hash_entries = [
+        {**prop, "matched_request_ids": sorted(str(r) for r, _ in matched_requests)}
+        for prop in result["proposals"]
+    ]
+    result["plan_sha256"] = _canonical_plan_hash(hash_entries) if hash_entries else ""
+    ts = now if now > 0 else time.time()
+    if plan_seen is not None and result["plan_sha256"] and ts > 0:
+        plan_seen.setdefault(result["plan_sha256"], ts)
+        if len(plan_seen) > 50:
+            for k, _ in sorted(plan_seen.items(), key=lambda kv: kv[1])[:-50]:
+                plan_seen.pop(k, None)
 
     if len(pending_targets) > max(1, int(max_deletions)):
-        result["blocked"] = True
-        result["reason"] = f"max_deletions_exceeded:{len(pending_targets)}>{max_deletions}"
-        result["dry_run"] = True
+        result.update(
+            {
+                "ok": False,
+                "blocked": True,
+                "dry_run": True,
+                "reason": f"max_deletions_exceeded:{len(pending_targets)}>{max_deletions}",
+            }
+        )
         return result
 
     if can_delete and pending_targets and (require_confirm_hash or confirm_hash):
         clean_hash = (confirm_hash or "").strip().lower()
         if not result["plan_sha256"] or clean_hash != result["plan_sha256"].lower():
-            result["blocked"] = True
-            result["reason"] = "confirm_hash_mismatch"
-            result["dry_run"] = True
+            result.update({"ok": False, "blocked": True, "dry_run": True, "reason": "confirm_hash_mismatch"})
             return result
+        if confirm_expires_at > 0 and ts > confirm_expires_at:
+            result.update({"ok": False, "blocked": True, "dry_run": True, "reason": "plan_expired"})
+            return result
+        if plan_seen is not None and plan_max_age_sec > 0 and ts > 0:
+            first_seen = float(plan_seen.get(result["plan_sha256"], ts))
+            if (ts - first_seen) > plan_max_age_sec:
+                result.update({"ok": False, "blocked": True, "dry_run": True, "reason": "plan_expired"})
+                return result
 
     if not can_delete or result["blocked"]:
         return result
 
-    ts = now if now > 0 else time.time()
     deleted_any = False
-    for app_name, client, item, title, del_ep in pending_targets:
+    for app_name, client, endpoint, item, title, del_ep in pending_targets:
+        # Re-verify mount integrity, path absence, and live item state right before deletion
+        if guard is not None:
+            g_ok, _g_errs = guard.verify_integrity()
+            if not g_ok:
+                result["errors"].append(f"predelete_mount_failed:{app_name}:{item.get('id')}")
+                result["blocked"] = True
+                result["ok"] = False
+                break
+        if Path(str(item.get("path") or "")).exists():
+            result["errors"].append(f"path_reappeared_before_delete:{app_name}:{item.get('id')}")
+            result["failed_items"].append({"service": app_name, "id": item.get("id")})
+            result["ok"] = False
+            continue
+        if reverify_before_delete:
+            live_items = client.library(endpoint)
+            live_tags = client.tags()
+            if live_items is None or live_tags is None:
+                result["errors"].append(f"predelete_api_unavailable:{app_name}:{item.get('id')}")
+                result["blocked"] = True
+                result["ok"] = False
+                break
+            match = next((x for x in live_items if isinstance(x, dict) and x.get("id") == item.get("id")), None)
+            if match is None:
+                result["errors"].append(f"item_disappeared_before_delete:{app_name}:{item.get('id')}")
+                result["ok"] = False
+                continue
+            live_labels = {live_tags.get(int(t), "").strip().lower() for t in (match.get("tags") or []) if str(t).isdigit()}
+            if (live_labels & protected_tags) or str(match.get("path") or "") != str(item.get("path") or ""):
+                result["errors"].append(f"item_drifted_before_delete:{app_name}:{item.get('id')}")
+                result["failed_items"].append({"service": app_name, "id": item.get("id")})
+                result["ok"] = False
+                continue
+
+        rec_entry = {
+            "timestamp": ts,
+            "scope": "metadata_only",
+            "service": app_name,
+            "id": item.get("id"),
+            "title": title,
+            "path": sanitize_text(str(item.get("path") or "")),
+            "tmdbId": item.get("tmdbId"),
+            "tvdbId": item.get("tvdbId"),
+            "imdbId": item.get("imdbId"),
+            "qualityProfileId": item.get("qualityProfileId"),
+            "rootFolderPath": sanitize_text(str(item.get("rootFolderPath") or "")),
+            "reason": "missing_on_disk",
+        }
         if recovery_log is not None:
-            recovery_log.append(
-                {
-                    "timestamp": ts,
-                    "service": app_name,
-                    "id": item.get("id"),
-                    "title": title,
-                    "path": sanitize_text(str(item.get("path") or "")),
-                    "tmdbId": item.get("tmdbId"),
-                    "tvdbId": item.get("tvdbId"),
-                    "imdbId": item.get("imdbId"),
-                    "qualityProfileId": item.get("qualityProfileId"),
-                    "rootFolderPath": sanitize_text(str(item.get("rootFolderPath") or "")),
-                    "reason": "missing_on_disk",
-                }
-            )
+            recovery_log.append(rec_entry)
             if len(recovery_log) > MAX_RECOVERY_RECORDS:
                 del recovery_log[:-MAX_RECOVERY_RECORDS]
+        if persist_recovery_fn is not None:
+            try:
+                saved_ok = bool(persist_recovery_fn(recovery_log if recovery_log is not None else [rec_entry]))
+            except Exception:
+                saved_ok = False
+            if not saved_ok:
+                if recovery_log is not None and recovery_log and recovery_log[-1] is rec_entry:
+                    recovery_log.pop()
+                result["errors"].append(f"recovery_persist_failed:{app_name}:{item.get('id')}")
+                result["blocked"] = True
+                result["ok"] = False
+                break
+
         if client.delete_item(del_ep):
             deleted_any = True
             result["applied"].append({"service": app_name, "id": item["id"], "title": title})
+        else:
+            result["failed_items"].append({"service": app_name, "id": item.get("id")})
+            result["errors"].append(f"delete_failed:{app_name}:{item.get('id')}")
+            result["ok"] = False
 
     if deleted_any and matched_requests and seerr is not None and hasattr(seerr, "delete_request"):
         for rid, _reason in matched_requests:
             if seerr.delete_request(rid):
                 result["request_applied"].append({"service": "seerr", "request_id": rid})
+            else:
+                result["failed_requests"].append({"service": "seerr", "request_id": rid})
+                result["errors"].append(f"seerr_delete_failed:{rid}")
+                result["ok"] = False
+
+    if result["errors"] and (result["applied"] or result["request_applied"]):
+        result["partial_failure"] = True
     return result
 
 
@@ -556,63 +733,78 @@ def run_usenet_cleanup_task(
     incomplete_max_age_hours: float = 24.0,
 ) -> dict[str, Any]:
     """Find stale orphaned completed (and optional incomplete) staging folders; fail-closed."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "partial_failure": False,
+        "blocked": False,
+    }
     if not mount_ok:
-        result["blocked"] = True
-        result["reason"] = "mount_guard failed"
+        result.update({"ok": False, "blocked": True, "reason": "mount_guard failed"})
         return result
     if not downloads_dir and not incomplete_dir:
-        result["blocked"] = True
-        result["reason"] = "MEDIA_SYNC_DOWNLOADS_DIR not set"
+        result.update({"ok": False, "blocked": True, "reason": "MEDIA_SYNC_DOWNLOADS_DIR not set"})
         return result
     if active_titles is None:
-        result["blocked"] = True
-        result["reason"] = "active queue unavailable (fail-closed)"
+        result.update({"ok": False, "blocked": True, "reason": "active queue unavailable (fail-closed)"})
         return result
 
-    norm_active = {normalize_title(t) for t in active_titles if t}
     targets: list[tuple[str, str, float]] = []
     if downloads_dir:
         targets.append(("complete", downloads_dir, max_age_hours))
     if incomplete_dir:
         targets.append(("incomplete", incomplete_dir, incomplete_max_age_hours))
 
-    any_valid = False
+    # Validate all configured directories fail-closed before deleting anything
+    validated: list[tuple[str, Path, int, float]] = []
     for kind, raw_dir, age_hours in targets:
         base = Path(raw_dir)
         if not base.is_dir() or base.is_symlink():
-            if kind == "complete":
-                result["blocked"] = True
-                result["reason"] = "downloads_dir missing or symlink"
-                return result
-            continue
-        any_valid = True
-        base_resolved = base.resolve()
-        min_age_sec = max(1.0, float(age_hours)) * 3600.0
-        for entry in sorted(base.iterdir()):
-            if entry.is_symlink() or not entry.is_dir():
+            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir missing or symlink"})
+            return result
+        try:
+            base_resolved = base.resolve()
+            base_dev = os.stat(base_resolved).st_dev
+        except OSError:
+            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir unreadable"})
+            return result
+        validated.append((kind, base_resolved, base_dev, max(1.0, float(age_hours)) * 3600.0))
+
+    for kind, base_resolved, base_dev, min_age_sec in validated:
+        for entry in sorted(base_resolved.iterdir()):
+            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
                 continue
             try:
                 resolved = entry.resolve()
                 if base_resolved not in resolved.parents:
                     continue
-                age = now - entry.stat().st_mtime
-            except OSError:
+                st = entry.stat(follow_symlinks=False)
+                if st.st_dev != base_dev:
+                    continue
+                age = now - st.st_mtime
+            except OSError as exc:
+                result["errors"].append(f"stat_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
+                result["ok"] = False
                 continue
             if age < min_age_sec:
                 continue
-            if normalize_title(entry.name) in norm_active:
+            if active_titles and _matches_any_title(entry.name, active_titles):
                 continue
             result["proposals"].append({"kind": kind, "path": entry.name, "age_hours": round(age / 3600.0, 1)})
             if apply_actions:
                 try:
                     shutil.rmtree(resolved)
                     result["applied"].append({"kind": kind, "path": entry.name})
-                except OSError:
-                    continue
-    if not any_valid:
-        result["blocked"] = True
-        result["reason"] = "downloads_dir missing or symlink"
+                except OSError as exc:
+                    result["errors"].append(f"rmtree_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
+                    result["ok"] = False
+
+    if result["errors"] and result["applied"]:
+        result["partial_failure"] = True
     return result
 
 
@@ -669,20 +861,29 @@ def run_sab_queue_control_task(
     sab: Any,
     sab_queue: Optional[dict[str, Any]],
     purge_titles: Optional[set[str]] = None,
+    live_library_titles: Optional[set[str]] = None,
     enable_purge: bool = False,
     libraries_ok: bool = False,
+    max_purges: int = 3,
     apply_actions: bool,
 ) -> dict[str, Any]:
     """Optional sequential episode prioritization and deleted-title slot purge for SABnzbd."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "partial_failure": False,
+        "blocked": False,
+    }
     if not getattr(sab, "configured", False) or sab_queue is None:
-        result["blocked"] = True
-        result["reason"] = "sabnzbd queue unavailable"
+        result.update({"ok": False, "blocked": True, "reason": "sabnzbd queue unavailable"})
         return result
 
-    if enable_purge and purge_titles and not libraries_ok:
-        result["blocked"] = True
-        result["reason"] = "libraries unavailable for safe purge (fail-closed)"
+    if enable_purge and purge_titles and (not libraries_ok or live_library_titles is None):
+        result.update({"ok": False, "blocked": True, "reason": "libraries unavailable for safe purge (fail-closed)"})
         return result
 
     slots = [s for s in (sab_queue.get("slots") or []) if isinstance(s, dict) and s.get("nzo_id")]
@@ -707,27 +908,42 @@ def run_sab_queue_control_task(
         by_queue = sorted(entries, key=lambda x: x[1])
         if [e[2] for e in by_ep] == [e[2] for e in by_queue]:
             continue
-        # Promote earliest episode to High (1), leave middle Normal (0), later Low (-1)
         for pos, (ep_num, _idx, nzo_id, title) in enumerate(by_ep):
             target_prio = 1 if pos == 0 else (0 if pos == 1 else -1)
             result["proposals"].append({"action": "priority", "nzo_id": nzo_id, "episode": ep_num, "priority": target_prio, "title": title})
-            if apply_actions and sab.queue_priority(nzo_id, target_prio):
-                result["applied"].append({"action": "priority", "nzo_id": nzo_id, "priority": target_prio})
+            if apply_actions:
+                if sab.queue_priority(nzo_id, target_prio):
+                    result["applied"].append({"action": "priority", "nzo_id": nzo_id, "priority": target_prio})
+                else:
+                    result["errors"].append(f"priority_failed:{nzo_id}")
+                    result["ok"] = False
 
-    # 2. Optional purge of slots matching explicitly deleted titles (requires readable libraries!)
+    # 2. Optional purge of slots matching explicitly deleted titles (never purge re-added live titles!)
     if enable_purge and purge_titles:
-        if not libraries_ok:
-            result["blocked"] = True
-            result["reason"] = "libraries unavailable for safe purge (fail-closed)"
-            return result
         norm_purge = {normalize_title(t) for t in purge_titles if t}
+        live_titles = live_library_titles or set()
+        purge_candidates: list[tuple[str, str]] = []
         for slot in slots:
             fname = str(slot.get("filename") or "")
-            if normalize_title(fname) in norm_purge:
-                nzo_id = str(slot["nzo_id"])
-                result["proposals"].append({"action": "purge", "nzo_id": nzo_id, "title": _safe_str(fname)})
-                if apply_actions and sab.delete_queue_item(nzo_id, del_files=False):
+            if normalize_title(fname) not in norm_purge:
+                continue
+            if live_titles and _matches_any_title(fname, live_titles):
+                continue
+            purge_candidates.append((str(slot["nzo_id"]), _safe_str(fname)))
+        if len(purge_candidates) > max(1, int(max_purges)):
+            result.update({"ok": False, "blocked": True, "reason": f"max_purges_exceeded:{len(purge_candidates)}>{max_purges}"})
+            return result
+        for nzo_id, title in purge_candidates:
+            result["proposals"].append({"action": "purge", "nzo_id": nzo_id, "title": title})
+            if apply_actions:
+                if sab.delete_queue_item(nzo_id, del_files=False):
                     result["applied"].append({"action": "purge", "nzo_id": nzo_id})
+                else:
+                    result["errors"].append(f"purge_failed:{nzo_id}")
+                    result["ok"] = False
+
+    if result["errors"] and result["applied"]:
+        result["partial_failure"] = True
     return result
 
 
@@ -742,25 +958,35 @@ def run_force_import_task(
     min_size_mb: float = 50.0,
 ) -> dict[str, Any]:
     """Optional ManualImport fallback for blocked completed downloads (strict containment & uniqueness)."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "partial_failure": False,
+        "blocked": False,
+    }
     if not mount_ok:
-        result["blocked"] = True
-        result["reason"] = "mount_guard failed"
+        result.update({"ok": False, "blocked": True, "reason": "mount_guard failed"})
         return result
     if not downloads_dir:
-        result["blocked"] = True
-        result["reason"] = "MEDIA_SYNC_DOWNLOADS_DIR not set"
+        result.update({"ok": False, "blocked": True, "reason": "MEDIA_SYNC_DOWNLOADS_DIR not set"})
         return result
     if queue_records is None:
-        result["blocked"] = True
-        result["reason"] = f"{app_name} queue unavailable"
+        result.update({"ok": False, "blocked": True, "reason": f"{app_name} queue unavailable"})
         return result
     base = Path(downloads_dir)
     if not base.is_dir() or base.is_symlink():
-        result["blocked"] = True
-        result["reason"] = "downloads_dir missing or symlink"
+        result.update({"ok": False, "blocked": True, "reason": "downloads_dir missing or symlink"})
         return result
     base_resolved = base.resolve()
+    try:
+        base_dev = os.stat(base_resolved).st_dev
+    except OSError:
+        result.update({"ok": False, "blocked": True, "reason": "downloads_dir unreadable"})
+        return result
     min_bytes = int(max(1.0, float(min_size_mb)) * 1024 * 1024)
 
     for rec in queue_records:
@@ -773,22 +999,35 @@ def run_force_import_task(
         if not out_raw:
             continue
         out_path = Path(out_raw)
-        if out_path.is_symlink():
+        if out_path.is_symlink() or not _path_within_dir(out_path, base_resolved):
             continue
         try:
-            out_resolved = out_path.resolve()
-            if out_resolved != base_resolved and base_resolved not in out_resolved.parents:
+            if out_path.exists() and os.stat(out_path.resolve()).st_dev != base_dev:
                 continue
         except OSError:
             continue
         cands = client.manual_import_candidates(out_raw)
+        if cands is None:
+            result["errors"].append(f"manual_import_query_failed:{app_name}")
+            result["ok"] = False
+            continue
         if not isinstance(cands, list):
             continue
         valid_files: list[dict[str, Any]] = []
         for cand in cands:
             if not isinstance(cand, dict) or not cand.get("path"):
                 continue
-            fname = Path(str(cand["path"])).name.lower()
+            cand_path = Path(str(cand["path"]))
+            if cand_path.is_symlink() or not _path_within_dir(cand_path, base_resolved):
+                continue
+            if cand_path.exists():
+                try:
+                    st = os.stat(cand_path.resolve())
+                    if not cand_path.is_file() or st.st_dev != base_dev:
+                        continue
+                except OSError:
+                    continue
+            fname = cand_path.name.lower()
             if "sample" in fname:
                 continue
             if int(cand.get("size") or 0) < min_bytes:
@@ -823,8 +1062,15 @@ def run_force_import_task(
             payload_file["episodeIds"] = ep_ids
         cmd = {"name": "ManualImport", "files": [payload_file]}
         result["proposals"].append({"service": app_name, "title": title, "path": sanitize_text(str(picked["path"]))})
-        if apply_actions and client.post_command(cmd):
-            result["applied"].append({"service": app_name, "title": title})
+        if apply_actions:
+            if client.post_command(cmd):
+                result["applied"].append({"service": app_name, "title": title})
+            else:
+                result["errors"].append(f"manual_import_cmd_failed:{app_name}")
+                result["ok"] = False
+
+    if result["errors"] and result["applied"]:
+        result["partial_failure"] = True
     return result
 
 

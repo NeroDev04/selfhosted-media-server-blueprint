@@ -81,12 +81,12 @@ tests/                            Isolated tests with synthetic fixtures only
 
 | Functional Area (Neutral) | Status | Public Implementation / Notes |
 | :--- | :--- | :--- |
-| Live-updated Discord progress cards | **Implemented (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`): neutral edit-in-place embeds, `429 Retry-After` cooldown, `404` recovery, `https://` poster/webhook check, zero mentions/tokens. |
+| Live-updated Discord progress cards | **Implemented (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`): neutral edit-in-place embeds, `minimize_data=true` default, redirect-free transport (`3xx` rejected), official Discord host allowlist, allowlisted `https://` poster hosts + DNS rebinding check, `429 Retry-After` + `5xx` backoff, `404` recovery, burst cap (`max_creates_per_cycle=2`), zero mentions/tokens. |
 | Branded panorama/banner image rendering | **Excluded** | Omitted intentionally (static branded artwork / asset-heavy); neutral text/embed cards replace it. |
-| Explicit user access synchronization | **Implemented (opt-in)** | `sync_access.py` (`MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`): explicit JSON map, rejects wildcards/global grants/unknown folders, requires `map_sha256` confirmation, saves `previous_policy` rollback snapshots. |
+| Explicit user access synchronization | **Implemented (opt-in)** | `sync_access.py` (`MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`): explicit JSON map, rejects wildcards/duplicates/unknown folders/admin edits/global grants, requires `plan_sha256` bound to `server_id` + `user_id` + previous & desired policy (with expiry & pre-write re-check), persists `previous_policy` snapshot atomically before write, reports `partial_failure`. |
 | Read-only least-privilege access audit | **Implemented** | `sync_queue.audit_user_access()` flags `EnableAllFolders` / `IsAdministrator` for non-service accounts. |
 | Client-specific homescreen YAML sync / custom boxset purge | **Excluded** | Client-specific config format & custom collection deletion omitted for safety; users manage homescreens/collections inside Jellyfin. |
-| Cross-service deletion & Seerr request sync | **Implemented (opt-in)** | `run_deletion_sync_task` (`MEDIA_SYNC_ENABLE_DELETION_SYNC=false`, `MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS=false`): triple opt-in + confirmed `plan_sha256` + `max_deletions` cap + active stream/download/tag protection + `recovery_log` written before deletion. |
+| Cross-service deletion & Seerr request sync | **Implemented (opt-in)** | `run_deletion_sync_task` (`MEDIA_SYNC_ENABLE_DELETION_SYNC=false`, `MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS=false`): triple opt-in + `plan_sha256` bound to exact service/URL/ID/provider-ID/path/action/requests + expiry + cap + favorite/stream/download/duplicate-title/symlink guards + pre-delete re-check + atomic `recovery_log` written before removal (**metadata & request recovery only, NOT media-file backup**). |
 | Favorite-to-tag protection sync | **Implemented (opt-in)** | `run_favorite_sync_task` propagates Jellyfin favorites to protected Radarr/Sonarr tags. |
 | Maintainerr exclusion guard (tags, import age, episode favorites) | **Implemented (opt-in)** | `run_maintainerr_guard_task` protects tagged items, recently imported items (`MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS=60`), and series with favorited episodes. |
 | Auto-import scan for completed queue items | **Implemented (opt-in)** | `run_auto_import_task` triggers `DownloadedMoviesScan`/`DownloadedEpisodesScan` when settled and `mount_ok=true`. |
@@ -97,7 +97,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Unfound-movie one-time alert monitor | **Implemented (opt-in, read-only)** | `run_unfound_movies_task` (`MEDIA_SYNC_ENABLE_UNFOUND_MOVIES=false`, grace `7200s`), deduplicated in `state.json`, clears when resolved. |
 | Failed request healing (Seerr) | **Implemented (opt-in)** | `run_request_healing_task` retries failed Seerr requests within retry budget. |
 | Dynamic downloader bandwidth throttling | **Implemented (opt-in)** | `sync_queue.plan_throttle_tier` + live `set_speedlimit` hysteresis (`SAB_THROTTLE_ENABLED=false`). |
-| Sequential episode priority & deleted-title slot purge | **Implemented (opt-in)** | `run_sab_queue_control_task` (`MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL=false`, purge additionally requires `MEDIA_SYNC_SAB_PURGE_DELETED=false`->`true` + readable libraries). |
+| Sequential episode priority & deleted-title slot purge | **Implemented (opt-in)** | `run_sab_queue_control_task` (`MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL=false`, purge additionally requires `MEDIA_SYNC_SAB_PURGE_DELETED=true`, readable libraries, **absence from `live_library_titles`**, and `max_purges=3`). |
 | Startup downloader misc config tuning | **Implemented (opt-in)** | Read-only `compute_tuning_diff` by default; `run_sab_tuning_apply_task` (`MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY=false`) writes `sab_tuning_backup` before mutating. |
 | Staging cleanup (`complete/` & `incomplete/`) | **Implemented (opt-in)** | `run_usenet_cleanup_task` age-gated, non-symlink, containment-checked, fail-closed on missing queue/mount. Orphaned SABnzbd slot guessing without explicit deletion records is omitted. |
 | 3-stage storage retention safeguards (`80/90/95%`) | **Implemented** | `sync_retention.py` hysteresis planner, favorite/tag/stream/API/mount fail-closed guards, triple opt-in + JIT write probe. |
@@ -109,8 +109,8 @@ tests/                            Isolated tests with synthetic fixtures only
 
 ### Rollback & Recovery Artifacts (`media_sync_state.json`, mode `0600`)
 
-- **`access_snapshots`**: stores up to 20 `previous_policy` objects captured immediately before `access_sync` modifies a Jellyfin user. To roll back, POST the saved `previous_policy` back to `/Users/{user_id}/Policy` (or revert in the Jellyfin Dashboard).
-- **`recovery_log`**: stores up to 100 removed-item records (IDs, title, path, `tmdbId`/`tvdbId`/`imdbId`, quality profile, root folder, timestamp) written **before** `deletion_sync` removes an entry so operators can re-add items cleanly if needed.
+- **`access_snapshots`**: stores up to 20 `previous_policy` objects (including `server_id` and `user_id`) persisted **atomically before** `access_sync` modifies a Jellyfin user. Call `build_access_rollback_plan(snapshot)` for a dry-run rollback preview, then POST `previous_policy` back to `/Users/{user_id}/Policy` (or revert in the Jellyfin Dashboard).
+- **`recovery_log`**: stores up to 100 removed-item metadata records (`scope: "metadata_only"`, IDs, title, path, `tmdbId`/`tvdbId`/`imdbId`, quality profile, root folder, timestamp) persisted **atomically before** `deletion_sync` removes an ARR library entry (`deleteFiles=false`). **Important:** `recovery_log` does **NOT** back up, quarantine, or restore deleted media files — use separate storage backups for media files.
 - **`sab_tuning_backup`**: stores original SABnzbd `misc` values before `sab_tuning_apply` updates them; restore via SABnzbd UI or `mode=set_config&section=misc`.
 
 ## Verified vs. Unverified Status

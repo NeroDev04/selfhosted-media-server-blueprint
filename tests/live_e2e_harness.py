@@ -688,7 +688,7 @@ def main() -> int:
                 max_changes=5, apply_actions=True, snapshots=c_snaps,
             )
             assert c_deny_app["ok"] and len(c_deny_app["applied"]) == 1, c_deny_app
-            # Jellyfin 12 removes BoxSet filesystem/index entries asynchronously after DELETE 204.
+            # Jellyfin 12 updates BoxSet and Movie library indices asynchronously after DELETE 204.
             after_bs: list[dict] = []
             for _ in range(20):
                 after_bs = jf_client.items(item_types="BoxSet") or []
@@ -696,10 +696,24 @@ def main() -> int:
                     break
                 time.sleep(0.5)
             assert not any(b.get("Name") == "Disposable BoxSet" for b in after_bs), after_bs
-            st_chk, body_chk = _http_req(
-                "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr
+            st_chk = 0
+            movies_chk: list[dict] = []
+            movie_present = False
+            for _ in range(20):
+                st_chk, body_chk = _http_req(
+                    "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr
+                )
+                if st_chk == 200:
+                    movies_chk = json.loads(body_chk).get("Items") or []
+                    if any(str(m.get("Id")) == movie_id for m in movies_chk):
+                        movie_present = True
+                        break
+                time.sleep(0.5)
+            assert movie_present, (
+                f"Movie {movie_id} missing after BoxSet delete: status={st_chk}, "
+                f"items={[{'Id': m.get('Id'), 'Name': m.get('Name')} for m in movies_chk]}, "
+                f"file_exists={synth_movie_file.exists()}"
             )
-            assert st_chk == 200 and any(str(m.get("Id")) == movie_id for m in (json.loads(body_chk).get("Items") or []))
             assert synth_movie_file.read_bytes() == orig_movie_bytes
             print("JELLYFIN_LIVE_BOXSET_REMOVAL_PRESERVES_MOVIE_OK")
         else:

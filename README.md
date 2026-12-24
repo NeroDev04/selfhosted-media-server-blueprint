@@ -1,5 +1,8 @@
 # Self-Hosted Media Server Blueprint
 
+> [!WARNING]
+> **Public Beta (`v0.2.0-beta.1`):** All **44 automated unit/integration tests** and **Docker Compose validation** (base stack, all 12 optional profiles, and all 4 overlays) pass in isolation, **but a full clean-host live end-to-end deployment has not yet been performed**. Start in an isolated test environment with synthetic media, keep modules opt-in, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and never commit real secrets or filled `.env` files to the repository.
+
 Modular, hardware-independent, secure-by-default Docker Compose and operations blueprint for running a self-hosted media server and optional authorized media-management workflows (including user-configured, lawful Usenet setups).
 
 > [!IMPORTANT]

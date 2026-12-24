@@ -1,5 +1,8 @@
 # Quick Start Guide (Wizard & Manual)
 
+> [!WARNING]
+> **Public Beta (`v0.2.0-beta.1`):** 44 automated tests and Compose validation pass, **but no full clean-host live end-to-end deployment has been completed yet**. Test first in an isolated environment using synthetic media, keep optional profiles disabled until needed, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and keep all real secrets strictly local (never committed to Git).
+
 No AI assistant is required. Use either the guided setup wizard or the manual steps below.
 
 ## 1. Prerequisites

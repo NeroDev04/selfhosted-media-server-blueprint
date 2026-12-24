@@ -161,7 +161,7 @@ if os.path.isdir(snap_root):
                 continue
             path = os.path.join(root, name)
             rel = os.path.relpath(path, snap_root)
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
             try:
                 row = conn.execute("PRAGMA quick_check").fetchone()
                 if not row or row[0] != "ok":
@@ -249,6 +249,8 @@ restored = 0
 if os.path.isdir(snap_root):
     for root, _, files in os.walk(snap_root):
         for name in sorted(files):
+            if name.endswith(("-wal", "-shm", "-journal")):
+                continue
             src = os.path.join(root, name)
             rel = os.path.relpath(src, snap_root)
             if rel.startswith("config" + os.sep):

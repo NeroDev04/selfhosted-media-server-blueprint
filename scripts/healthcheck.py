@@ -86,7 +86,8 @@ def run_healthcheck(
     if jellyfin_url:
         base = jellyfin_url.rstrip("/")
         status, _, err = client.request("GET", f"{base}/health", timeout=timeout, max_retries=0)
-        record("jellyfin_health", status == 200, f"HTTP {status}" if err is None else err)
+        detail = f"HTTP {status}" if status == 200 else (err or f"HTTP {status}")
+        record("jellyfin_health", status == 200, detail)
         if jellyfin_api_key:
             s_status, payload, s_err = client.request(
                 "GET", f"{base}/Sessions", headers={"X-Emby-Token": jellyfin_api_key}, timeout=timeout, max_retries=0

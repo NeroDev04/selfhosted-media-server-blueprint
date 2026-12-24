@@ -1,7 +1,7 @@
 # Quick Start Guide (Wizard & Manual)
 
 > [!WARNING]
-> **Public Beta (`v0.2.0-beta.2`):** 44 automated tests, Compose validation, ShellCheck, and isolated `media-sync` container build/smoke tests run in CI, **but no full clean-host multi-container live deployment has been completed yet**. Test first in an isolated environment using synthetic media, keep optional profiles disabled until needed, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and keep all real secrets strictly local (never committed to Git).
+> **Public Beta (`v0.2.0-beta.2`):** 44 automated tests, Compose validation, ShellCheck, isolated `media-sync` container build/smoke tests, and a clean-host single-tier E2E smoke test (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` + live SQLite backup/restore) pass in CI. **Two-tier separate-disk mounting, `arm64`, GPU passthrough, remaining optional profiles, and live API integrations remain untested at runtime.** Test first in an isolated environment using synthetic media, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and keep all real secrets strictly local (never committed to Git).
 
 No AI assistant is required. Use either the guided setup wizard or the manual steps below.
 

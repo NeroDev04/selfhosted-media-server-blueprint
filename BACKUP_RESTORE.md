@@ -34,7 +34,7 @@ Before modifying anything, the script validates:
 - `gzip -t` archive integrity
 - **Archive safety (fail-closed):** strictly rejects absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, and device nodes
 - Presence of `docker-compose.yml` and optional `MIN_SQLITE_DBS`
-- `PRAGMA quick_check` on every extracted SQLite snapshot
+- `PRAGMA quick_check` (opened with `?mode=ro&immutable=1`) on every extracted SQLite snapshot; `-wal`/`-shm`/`-journal` sidecars are skipped during restore so clean snapshots are never overwritten or inflated by generated sidecars (verified against live SQLite databases in the clean-host E2E test)
 
 In non-interactive mode without `--yes`, the script aborts safely. Mount canaries are created only with `--create-canary`, `.env` is restored only with `--restore-env`, and `data_states/*.json` only with `--restore-data-states`.
 

@@ -1,4 +1,4 @@
-"""Validate docker-compose.yml, all 12 profiles, 4 overlays, and .env.example safety defaults."""
+"""Validate docker-compose.yml, all 13 profiles, 4 overlays, and .env.example safety defaults."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ class ComposeAndEnvTests(unittest.TestCase):
         for p in base["services"]["jellyfin"].get("ports", []):
             self.assertEqual(p.get("host_ip"), "127.0.0.1")
 
-        # Validate all 12 profiles together with synthetic placeholder env vars
+        # Validate all 13 profiles together with synthetic placeholder env vars
         synth_env = {
             **os.environ,
             "DOCKER_GID": "999",

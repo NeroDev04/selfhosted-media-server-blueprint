@@ -3,7 +3,7 @@
 ## Core Security Guarantees
 
 1. **No public ports by default:**
-   Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}` across the core stack and **all 12 optional profiles**. Remote/LAN exposure requires explicit user configuration behind TLS/authentication or a private VPN.
+   Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}` across the core stack and **all 13 optional profiles** (20 services). Remote/LAN exposure requires explicit user configuration behind TLS/authentication or a private VPN.
 2. **No public admin interfaces or default passwords:**
    All secrets, API keys, passwords, tokens, and provider/indexer settings in `.env.example` are empty. `code-server` refuses to launch without `CODE_SERVER_PASSWORD`; `socket-proxy` falls back to `65534:65534` when `DOCKER_GID` is unset.
 3. **Least-privilege media mounts:**
@@ -12,7 +12,8 @@
    Media containers refuse to start if the mount canary is missing or shares a device ID with `/` (when `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`). Retention planning refuses to act if mount integrity fails or any required API response is missing or malformed.
 5. **No automatic deletions, updates, or reboots:**
    - `scripts/media_audit.py` is strictly read-only.
-   - `scripts/media_sync.py` defaults to `MEDIA_SYNC_DRY_RUN=true` (requires `--apply` **and** `MEDIA_SYNC_DRY_RUN=false` for mutating calls) and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` (triple gate including `jit_write_probe()` for retention deletions).
+   - `scripts/media_sync.py` defaults to `MEDIA_SYNC_DRY_RUN=true` (requires `--apply` **and** `MEDIA_SYNC_DRY_RUN=false` for mutating calls), all 8 optional task loops default to `MEDIA_SYNC_ENABLE_*=false` (triple opt-in), and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` (triple gate including `jit_write_probe()` for retention deletions).
+   - `scripts/bootstrap_stack.py` defaults to dry-run, only configures root folders/tags/download-client/Jellyfin-connect when `--apply` is passed, never touches indexers or Usenet servers, and never echoes keys.
    - Favorites are protected even in stage 3 unless `MEDIA_SYNC_STAGE3_DELETE_FAVORITES=true` is explicitly set.
    - `scripts/container_update_report.py` has no auto-update code path.
    - `scripts/docker_maintenance.sh`, `scripts/setup_host.sh`, `scripts/setup_wizard.py`, `scripts/cpu_thermal_limit.py`, and `scripts/host_maintenance.py` all default to dry-run.
@@ -33,6 +34,8 @@
 | `autoheal` | Mounts `/var/run/docker.sock` **read-write** (high privilege if compromised). | Disabled by default; SHA-256 digest pinned; label opt-in (`autoheal=true`) only. |
 | `tools` (`code-server`) | Browser IDE inside a container. | Loopback only, mandatory password, workspace `:ro`; stop after use. |
 | `remote-cloudflare` / `remote-tailscale` | External access path to local services. | Enforce MFA / zero-trust ACLs; never expose internal admin tools unauthenticated. |
+| `proxy` (`caddy`) | Terminates HTTP/HTTPS and proxies to internal services when exposed beyond loopback. | Binds to `127.0.0.1:8088/8448` by default; expose only behind explicit firewall/TLS rules and keep admin UIs private. |
+| `bootstrap_stack.py` | Reads local `.env` API keys to wire Radarr/Sonarr/SABnzbd/Jellyfin over loopback/internal URLs. | Dry-run by default; never touches indexers/Usenet servers; masks secrets in all outputs. |
 | `host_maintenance.py` as `root` | Runs host package upgrades. | Install only as a root-owned copy (`0750`) with root-owned policy (`0644`); empty trusted-origin allowlist fails closed. |
 
 ## Backup Handling

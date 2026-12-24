@@ -53,11 +53,14 @@ Modular, hardware-independent, secure-by-default Docker Compose and operations b
 | Authorized Usenet download & indexer hub (SABnzbd, Prowlarr) | Opt-in profile | `--profile usenet` | Disabled; zero preconfigured providers/indexers; loopback only |
 | Request frontend (Seerr, unpatched upstream) | Opt-in profile | `--profile requests` | Disabled; empty config; loopback only; no third-party patches |
 | Retention rules engine (Maintainerr) | Opt-in profile | `--profile retention` | Disabled; media `:ro,rslave`; loopback only; user defines rules |
-| Quality profile sync (Recyclarr, one-shot) | Opt-in profile | `--profile quality-profiles` | Disabled; empty config dir; no bundled YAMLs |
-| Modular automation daemon (`media-sync`) | Implemented (stdlib) | `--profile automation` / `scripts/media_sync.py` | **Dry-run & proposal-only**; zero deletions without double opt-in |
-| Event & progress cards (generic JSON / opt-in Discord) | Implemented | `scripts/toolkit/sync_cards.py` | Secret-sanitized, deduplicated, mock demo mode (`--mock-demo`) |
+| Quality profile sync (Recyclarr, one-shot) | Opt-in profile | `--profile quality-profiles` / `templates/recyclarr/` | Disabled; neutral starter skeleton only; no bundled profiles or keys |
+| Reverse proxy (Caddy `2.11.9-alpine`) | Opt-in profile | `--profile proxy` / `templates/caddy/Caddyfile.example` | Disabled; binds strictly to `127.0.0.1:8088/8448`; own domain/TLS only |
+| Local API wiring helper (`bootstrap_stack.py`) | Implemented (stdlib) | `scripts/bootstrap_stack.py` | Dry-run default; never touches indexers/Usenet servers or echoes keys |
+| Modular automation daemon (`media-sync`) | Implemented (stdlib) | `--profile automation` / `scripts/media_sync.py` | **Dry-run & proposal-only**; all active tasks default `false` |
+| 8 opt-in automation task loops | Implemented (stdlib) | `scripts/toolkit/sync_tasks.py` | `MEDIA_SYNC_ENABLE_*=false`; mutations require triple opt-in + fail-closed guards |
+| Event & progress cards (generic JSON / opt-in Discord) | Implemented | `scripts/toolkit/sync_cards.py` | Secret-sanitized, deduplicated, mock demo mode (`--mock-demo`, `--pipeline-markdown`) |
 | Import health, dedup, retry circuit-breaker, consistency audit | Implemented | `scripts/toolkit/sync_media_ops.py` | Read-only classification & proposals; TTL claims |
-| 3-stage storage retention safeguards (`80/90/95%`) | Implemented | `scripts/toolkit/sync_retention.py` | **No deletion** unless `apply` + `MEDIA_SYNC_RETENTION_DELETE_ENABLED=true` + JIT probe; protects tags/favorites/active streams; fail-closed on missing mount/API data |
+| 3-stage storage retention safeguards (`80/90/95%`) | Implemented | `scripts/toolkit/sync_retention.py` | **No deletion** unless triple opt-in (`apply` + `MEDIA_SYNC_DRY_RUN=false` + `MEDIA_SYNC_RETENTION_DELETE_ENABLED=true`) + JIT probe; protects tags/favorites/active streams; fail-closed on missing mount/API data |
 | Queue monitoring, dynamic throttling, tuning diff | Implemented | `scripts/toolkit/sync_queue.py` | Throttle disabled by default (`SAB_THROTTLE_ENABLED=false`) |
 | Guided interactive setup wizard | Implemented | `scripts/setup_wizard.py` | Dry-run default; never prompts for or logs secrets |
 | GPU transcoding overlays (Intel / generic VA-API / NVIDIA) | Overlays | `compose/gpu-*.yml` | Not enabled by default; syntax checked only |
@@ -124,8 +127,8 @@ python3 scripts/container_update_report.py --dry-run
 
 ## Honest Limitations & Tested Status
 
-- **Verified in this environment:** Linux `x86_64`, Python `3.12.3` (stdlib only), GNU Bash `5.2.21`, Docker Compose `v2.40.3`; isolated synthetic tests for every script and `toolkit/` subsystem; Compose config validation across base + all 12 profiles + all 4 overlays; read-only registry API tag checks (no image pulls).
-- **Not runtime-verified here:** `arm64`/`aarch64` container execution, macOS/Windows hosts, Podman, hardware GPU transcoding, `cpu_thermal_limit.py` on physical sensors/cpufreq, live container pulls/starts, `media_sync.py` against live third-party services, `host_maintenance.py --apply` with real `apt`, and `recyclarr` sync against live Radarr/Sonarr.
+- **Verified in CI / this environment:** Linux `x86_64`, Python `3.12` (stdlib only), GNU Bash `5.2`, Docker Compose `v2.40+`; **50/50** isolated unit/integration tests; ShellCheck (`--severity=error`); Compose validation across base + **all 13 profiles / 20 services + all 4 overlays**; hardened `media-sync` container builds (with and without `INSTALL_FFMPEG=true`); clean-host **Single-Tier E2E** (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`, fail-closed mount guard, loopback-only ports, read-only `/data/media`, `bootstrap_stack.py --loopback --dry-run`, `healthcheck.py`, live SQLite backup/restore) and **Two-Tier E2E** (loopback ext4 device auto-detected, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`, `jellyfin` + `media-sync` healthy).
+- **Not runtime-verified here:** `arm64`/`aarch64` container execution, macOS/Windows hosts, Podman, hardware GPU transcoding overlays, `cpu_thermal_limit.py` on physical sensors/cpufreq, remaining optional profiles (`bazarr`, `seerr`, `maintainerr`, `recyclarr`, `monitoring`, `updates`, `autoheal`, `remote-*`, `proxy`, `tools`), live `media-sync` mutations or `bootstrap_stack.py --apply` against real configured APIs, and `host_maintenance.py --apply` with real `apt`.
 - `scripts/backup_configs.sh` uses GNU `tar` options (`--transform`, `--warning=no-file-changed`).
 - `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` modifies a binary inside `linuxserver/jellyfin` and must be re-tested after every Jellyfin image update.
 - Official third-party docs should be consulted before configuring Usenet providers, indexers, quality profiles, or request workflows.

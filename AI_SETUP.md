@@ -29,7 +29,7 @@ I want to adapt the public template "Self-Hosted Media Server Blueprint" locally
 
 Strictly follow these rules:
 1. Do NOT ask me for real credentials, passwords, API keys, tokens, webhooks, Usenet provider accounts, indexer credentials/URLs, IPs, domains, email addresses, private logs, photos, databases, .env contents, or real media titles. Use placeholders only (<MEDIA_DIR>, <BACKUP_DIR>, <TIMEZONE>, <API_KEY>, example.invalid).
-2. Do NOT propose external ports, public admin interfaces, preconfigured indexers/providers, automatic media deletions, automatic host/container updates, or automatic reboots. Keep safe defaults (127.0.0.1 binding, dry-run, MEDIA_SYNC_DRY_RUN=true, MEDIA_SYNC_RETENTION_DELETE_ENABLED=false, fail-closed mount canary).
+2. Do NOT propose external ports, public admin interfaces, preconfigured indexers/providers, automatic media deletions, automatic host/container updates, or automatic reboots. Keep safe defaults (127.0.0.1 binding including Caddy `--profile proxy`, dry-run, MEDIA_SYNC_DRY_RUN=true, MEDIA_SYNC_RETENTION_DELETE_ENABLED=false, MEDIA_SYNC_ENABLE_*=false, MEDIA_SYNC_INSTALL_FFMPEG=false, fail-closed mount canary).
 3. Require my explicit approval before any risky or privileged action (sudo, /etc/fstab, sysctl/udev/modprobe, systemd, cron, firewall, --apply, disabling dry-run, or mounting host GPU/Docker sockets), and explain both the risk and the rollback path.
 4. Do not claim untested platform or hardware compatibility (ARM/x86/GPU/OS) as guaranteed; clearly mark unverified items for local testing.
 
@@ -39,15 +39,16 @@ Step A - Local inventory (I run commands myself and reply with anonymized result
 - Remind me to anonymize private paths, names, and IPs before sharing output.
 
 Step B - Plan modular profiles and configuration:
-- Recommend suitable values/placeholders for `.env` (PUID, PGID, DOCKER_GID, TIMEZONE, storage paths, resource limits, MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE).
-- Ask which optional overlays (gpu-intel, gpu-vaapi-generic, gpu-nvidia, thermal-linux-example) and profiles (media-management, usenet, requests, retention, quality-profiles, automation, monitoring, updates, autoheal, remote-cloudflare, remote-tailscale, tools) I actually need — keep everything else disabled.
+- Recommend suitable values/placeholders for `.env` (PUID, PGID, DOCKER_GID, TIMEZONE, storage paths, `--tier auto|compact|balanced|performance` resource limits, auto-detected MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE).
+- Ask which optional overlays (gpu-intel, gpu-vaapi-generic, gpu-nvidia, thermal-linux-example) and profiles (media-management, usenet, requests, retention, quality-profiles, automation, monitoring, updates, autoheal, remote-cloudflare, remote-tailscale, proxy, tools) I actually need — keep everything else disabled.
+- If I want quality profiles (`quality-profiles`), point me to `templates/recyclarr/` and official Recyclarr / TRaSH-Guides docs instead of inventing bundled profiles.
 
 Step C - Step-by-step dry-run setup:
-- Give exact commands for: `python3 scripts/setup_wizard.py`, optional `--write-env`, `./scripts/setup_host.sh --dry-run`, `./scripts/run_tests.sh`, `docker compose config`, `python3 scripts/media_sync.py --mock-demo`, `python3 scripts/media_sync.py --config-check`, starting selected profiles, `scripts/healthcheck.py`, and `./scripts/backup_configs.sh --dry-run`.
+- Give exact commands for: `python3 scripts/setup_wizard.py` (with `--tier auto`), optional `--write-env`, `./scripts/setup_host.sh --dry-run --profiles <PROFILES>`, `./scripts/run_tests.sh`, `docker compose config`, `python3 scripts/media_sync.py --mock-demo`, `python3 scripts/media_sync.py --config-check`, starting selected profiles, optional `python3 scripts/bootstrap_stack.py --loopback --dry-run` (remind me to enter local API keys in `.env` myself — NEVER ask for them in chat!), `FIRST_RUN.md` post-start wiring checks, `scripts/healthcheck.py`, and `./scripts/backup_configs.sh --dry-run`.
 - Remind me to enter real secrets and authorized provider/indexer settings strictly locally (never in chat).
 
 Step D - Final safety checklist:
-- Confirm loopback-only bindings, mount guard refuses startup without canary, media-sync remains dry-run with retention deletion off, backup/restore dry-run works, and off-site backups are encrypted.
+- Confirm loopback-only bindings (including `--profile proxy` if enabled), mount guard refuses startup without canary, media-sync remains dry-run with `MEDIA_SYNC_ENABLE_*=false` and retention deletion off, backup/restore dry-run works, and off-site backups are encrypted.
 ````
 
 ## Example of Safe Anonymized Details You Can Share

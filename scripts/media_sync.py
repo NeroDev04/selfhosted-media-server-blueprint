@@ -4,7 +4,7 @@
 Capabilities (all integrations optional and disabled when unconfigured):
   - Queue health monitoring, fatal rejection classification, retry circuit breaker
   - Library file/metadata consistency checks and deduplication (read-only)
-  - 3-stage storage retention safeguards (proposal-only unless double opt-in!)
+  - 3-stage storage retention safeguards (proposal-only unless triple opt-in!)
   - Dynamic bandwidth throttle planning (opt-in via SAB_THROTTLE_ENABLED=true)
   - Read-before-write downloader tuning diff preview
   - Neutral event & progress card rendering (generic JSON / opt-in Discord webhook)

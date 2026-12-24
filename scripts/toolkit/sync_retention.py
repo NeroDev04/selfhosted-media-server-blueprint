@@ -134,7 +134,7 @@ def plan_retention_actions(
     delete_fn: Optional[Callable[[RetentionCandidate], bool]] = None,
     apply: bool = False,
 ) -> RetentionPlan:
-    """Build (and only with explicit double opt-in execute) a fail-closed retention plan."""
+    """Build (and only with explicit triple opt-in execute) a fail-closed retention plan."""
     cur_now = now or datetime.datetime.now(UTC)
 
     # 1. Fail-closed mount guard check

@@ -169,8 +169,13 @@ def run_collection_sync_task(
             res.update({"ok": False, "blocked": True})
             break
         match = next((b for b in live_sets if isinstance(b, dict) and str(b.get("Id") or "") == entry["id"]), None)
-        if match is None or str(match.get("Type") or "") != "BoxSet":
-            res["errors"].append(f"boxset_missing_or_type_changed:{entry['id']}")
+        if (
+            match is None
+            or str(match.get("Type") or "") != "BoxSet"
+            or sanitize_text(str(match.get("Name") or "").strip()).lower() != entry["name"].lower()
+            or str(match.get("Name") or "").strip().lower() in allow_l
+        ):
+            res["errors"].append(f"boxset_missing_or_drifted:{entry['id']}")
             res["ok"] = False
             continue
 

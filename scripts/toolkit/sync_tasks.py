@@ -1157,7 +1157,7 @@ def run_orphan_alias_import_task(
             if not isinstance(cand, dict) or not cand.get("path"):
                 continue
             cp = Path(str(cand["path"]))
-            if cp.is_symlink() or not _path_within_dir(cp, base_resolved):
+            if cp.is_symlink() or not _path_within_dir(cp, entry.resolve()):
                 continue
             if cp.exists():
                 try:

@@ -191,6 +191,27 @@ class TestJellyfinConfigAndCollections(unittest.TestCase):
                 )
                 self.assertEqual(state.deleted_ids, [])
 
+                # Renamed-BoxSet drift right before DELETE must abort fail-closed
+                orig_items = jf.items
+                calls = [0]
+
+                def _drifted_items(item_types: str = "BoxSet"):
+                    calls[0] += 1
+                    data = orig_items(item_types=item_types)
+                    if calls[0] >= 2 and isinstance(data, list):
+                        return [{**x, "Name": "Favorites"} if x.get("Id") == "bs-old" else x for x in data]
+                    return data
+
+                jf.items = _drifted_items  # type: ignore[method-assign]
+                r_drift = run_collection_sync_task(
+                    jellyfin=jf, policy_file=str(pol_path), confirm_hash=r_prev["plan_sha256"],
+                    apply_actions=True, snapshots=snaps, persist_snapshot_fn=lambda _s: True, now=499.0,
+                )
+                self.assertFalse(r_drift["ok"])
+                self.assertTrue(any("boxset_missing_or_drifted" in e for e in r_drift["errors"]))
+                self.assertEqual(state.deleted_ids, [])
+                jf.items = orig_items  # type: ignore[method-assign]
+
                 r_app = run_collection_sync_task(
                     jellyfin=jf, policy_file=str(pol_path), confirm_hash=r_prev["plan_sha256"],
                     apply_actions=True, snapshots=snaps, persist_snapshot_fn=lambda _s: True, now=500.0,

@@ -688,7 +688,13 @@ def main() -> int:
                 max_changes=5, apply_actions=True, snapshots=c_snaps,
             )
             assert c_deny_app["ok"] and len(c_deny_app["applied"]) == 1, c_deny_app
-            after_bs = jf_client.items(item_types="BoxSet") or []
+            # Jellyfin 12 removes BoxSet filesystem/index entries asynchronously after DELETE 204.
+            after_bs: list[dict] = []
+            for _ in range(20):
+                after_bs = jf_client.items(item_types="BoxSet") or []
+                if not any(b.get("Name") == "Disposable BoxSet" for b in after_bs):
+                    break
+                time.sleep(0.5)
             assert not any(b.get("Name") == "Disposable BoxSet" for b in after_bs), after_bs
             st_chk, body_chk = _http_req(
                 "GET", "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true", headers=jf_auth_hdr

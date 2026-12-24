@@ -3,36 +3,42 @@
 ## Core Security Guarantees
 
 1. **No public ports by default:**
-   Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}`. Access from a LAN or the internet requires deliberate reconfiguration or a properly secured reverse proxy / VPN.
-2. **No public admin interfaces:**
-   `beszel`, `dozzle`, `socket-proxy`, and `code-server` live in disabled profiles and bind to loopback only.
-3. **No default passwords or embedded tokens:**
-   `.env.example` contains only empty fields or `*.example.invalid` placeholders. `code-server` refuses to start via its entrypoint check without `CODE_SERVER_PASSWORD`, `socket-proxy` falls back to `65534:65534` without `DOCKER_GID` (no socket access), and `cloudflared`/`beszel-agent` receive no dummy tokens.
-4. **Read-only media mount:**
-   Jellyfin receives `${MEDIA_DIR}` with `:ro,rslave` by default.
+   Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}` across the core stack and **all 12 optional profiles**. Remote/LAN exposure requires explicit user configuration behind TLS/authentication or a private VPN.
+2. **No public admin interfaces or default passwords:**
+   All secrets, API keys, passwords, tokens, and provider/indexer settings in `.env.example` are empty. `code-server` refuses to launch without `CODE_SERVER_PASSWORD`; `socket-proxy` falls back to `65534:65534` when `DOCKER_GID` is unset.
+3. **Least-privilege media mounts:**
+   `jellyfin`, `maintainerr`, and `media-sync` mount `MEDIA_DIR` **read-only** (`:ro,rslave`). Read-write access to `MEDIA_DIR` is granted only to the explicit opt-in `usenet` and `media-management` profiles.
+4. **Fail-closed mount & API guards:**
+   Media containers refuse to start if the mount canary is missing or shares a device ID with `/` (when `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`). Retention planning refuses to act if mount integrity fails or any required API response is missing or malformed.
 5. **No automatic deletions, updates, or reboots:**
-   - Media audit (`scripts/media_audit.py`) is strictly read-only.
+   - `scripts/media_audit.py` is strictly read-only.
+   - `scripts/media_sync.py` defaults to `MEDIA_SYNC_DRY_RUN=true` (requires `--apply` **and** `MEDIA_SYNC_DRY_RUN=false` for mutating calls) and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` (triple gate including `jit_write_probe()` for retention deletions).
+   - Favorites are protected even in stage 3 unless `MEDIA_SYNC_STAGE3_DELETE_FAVORITES=true` is explicitly set.
    - `scripts/container_update_report.py` has no auto-update code path.
-   - `scripts/docker_maintenance.sh` requires `--apply` plus explicit `DOCKER_PRUNE_*=true` flags per category.
-   - `scripts/host_maintenance.py` requires `--apply` plus `host_updates_enabled: true`; rebooting additionally requires both `reboot.enabled: true` **and** `--allow-reboot`, plus kernel-count and weekly-cap checks.
-6. **Secret hygiene in code and logs:**
-   - `scripts/toolkit/http_client.py` masks query/log secrets (`api_key`, `apikey`, `token`, `password`, `secret`, `key`, `access_token`), `Bearer` tokens, and Discord webhook tokens.
+   - `scripts/docker_maintenance.sh`, `scripts/setup_host.sh`, `scripts/setup_wizard.py`, `scripts/cpu_thermal_limit.py`, and `scripts/host_maintenance.py` all default to dry-run.
+6. **Secret hygiene (no secret echoing):**
+   - `scripts/toolkit/http_client.py` masks query/log secrets (`api_key`, `apikey`, `token`, `password`, `secret`, `key`, `access_token`), `Bearer` tokens, and webhook tokens.
+   - `scripts/toolkit/sync_cards.py` sanitizes every event and progress card field.
    - `scripts/backup_configs.sh` excludes `.env` by default (`BACKUP_INCLUDE_ENV=false`).
+   - `scripts/setup_wizard.py` never prompts for or writes real secrets.
 
 ## Risks of Optional Profiles (Read Before Enabling)
 
-| Profile / Service | Risk | Recommendation |
+| Profile / Service | Risk | Mitigation |
 | :--- | :--- | :--- |
-| `monitoring` / `updates` (`socket-proxy`) | Exposes read-only Docker container/image metadata (which can include env metadata). | Keep on isolated `socket-proxy-net`; set `DOCKER_GID` accurately; never expose port `2375` externally. |
-| `autoheal` | Mounts `/var/run/docker.sock` **read-write** (equivalent to broad host privileges if compromised). | Enable only if strictly needed; keep SHA-256 digest pin and label opt-in (`autoheal=true`). |
-| `tools` (`code-server`) | Full browser-based IDE inside a container. | Keep loopback-only (`127.0.0.1`), use a strong password, workspace defaults to `:ro`, and stop when finished. |
-| `remote-cloudflare` / `remote-tailscale` | Enables remote access to local services. | Enforce MFA / zero-trust policies, minimize exposed services, and never expose `socket-proxy`/`dozzle`/`beszel` without strong authentication. |
-| `host_maintenance.py` as `root` | Runs OS package upgrades on the host. | Install only as a root-owned copy (`root:root 0750`) with a root-owned policy (`0644`); never run directly from a user-writable repo as root. |
+| `usenet` / `media-management` | Containers receive RW access to `MEDIA_DIR` and hold local API keys / authorized provider credentials. | Bind to `127.0.0.1`; enable authentication inside each app; mount guard stays ON; back up encrypted. |
+| `retention` (`maintainerr`) | Rules you create can delete media via Radarr/Sonarr APIs. | `MEDIA_DIR` mounted `:ro,rslave`; test rules in dry-run/preview mode; keep favorites/keep tags excluded. |
+| `automation` (`media-sync`) | If double/triple opt-in is enabled, can adjust download limits, pause queues, emit webhooks, or delete retention candidates. | Defaults to dry-run + proposal-only + `SAB_THROTTLE_ENABLED=false`; runs `read_only: true`, `cap_drop: [ALL]`, non-root. |
+| `monitoring` / `updates` (`socket-proxy`) | Exposes read-only Docker metadata (may include env metadata). | Keep on internal `socket-proxy-net`; never expose port `2375` externally. |
+| `autoheal` | Mounts `/var/run/docker.sock` **read-write** (high privilege if compromised). | Disabled by default; SHA-256 digest pinned; label opt-in (`autoheal=true`) only. |
+| `tools` (`code-server`) | Browser IDE inside a container. | Loopback only, mandatory password, workspace `:ro`; stop after use. |
+| `remote-cloudflare` / `remote-tailscale` | External access path to local services. | Enforce MFA / zero-trust ACLs; never expose internal admin tools unauthenticated. |
+| `host_maintenance.py` as `root` | Runs host package upgrades. | Install only as a root-owned copy (`0750`) with root-owned policy (`0644`); empty trusted-origin allowlist fails closed. |
 
-## Handling Backup Archives
+## Backup Handling
 
-If you set `BACKUP_INCLUDE_ENV=true`, the resulting `.tar.gz` archive contains plaintext secrets. Keep backup directories/archives restricted (`0700`/`0600`) and encrypt off-site copies (for example with `rclone crypt`, `age`, or `restic`).
+If you enable `BACKUP_INCLUDE_ENV=true`, backup archives contain plaintext secrets. Restrict permissions (`0700`/`0600`) and encrypt off-site copies (`rclone crypt`, `age`, or `restic`).
 
 ## Reporting Security Issues
 
-Please report vulnerabilities confidentially using GitHub **Private vulnerability reporting** (`Security` → `Advisories`) — no private email address is published intentionally.
+Please report vulnerabilities confidentially using GitHub **Private vulnerability reporting** (`Security` → `Advisories`) — no private email address is published.

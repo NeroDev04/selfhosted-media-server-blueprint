@@ -1,94 +1,125 @@
 # Self-Hosted Media Server Blueprint
 
-Hardware-independent, secure-by-default Docker Compose and operations template for running your own media server **exclusively for your own or lawfully obtained media**.
+Modular, hardware-independent, secure-by-default Docker Compose and operations blueprint for running a self-hosted media server and optional authorized media-management workflows (including user-configured, lawful Usenet setups).
 
 > [!IMPORTANT]
-> This repository is a **sanitized blueprint with no production credentials, no real media titles, no indexer/acquisition configurations, and no private host topology**. All examples and test fixtures are synthetic.
+> This repository contains **zero production credentials, zero preconfigured providers or indexers, zero real media titles, zero copyrighted downloads, and zero private host topology**. All optional integrations start empty and disabled; all examples and test fixtures are synthetic.
 
-## What Is This Template For?
+## Easy First-Run Path
 
-- Self-hosted streaming of your own videos, recordings, series, or home movies via **Jellyfin**.
-- Fail-closed safeguards (mount canary, separate-device checks, `--dry-run` defaults, no automatic deletions or updates).
-- Generic, reusable operations and maintenance scripts (SQLite-consistent backup/restore, health checks, read-only media audit, read-only update report, opt-in host helper).
-- Optional, strictly disabled Compose profiles for monitoring, update notifications, autoheal, remote access, and a web editor.
+1. **Preview your host and generate a safe `.env` (dry-run by default):**
+   ```bash
+   python3 scripts/setup_wizard.py
+   # After reviewing the summary, write .env (mode 0600, all secrets empty):
+   python3 scripts/setup_wizard.py --write-env
+   ```
+   Prefer manual setup? See [QUICKSTART.md](QUICKSTART.md). Prefer optional AI-assisted planning without sharing secrets? See [AI_SETUP.md](AI_SETUP.md).
+2. **Validate tests and Compose configuration:**
+   ```bash
+   ./scripts/run_tests.sh
+   docker compose config >/dev/null
+   ```
+3. **Prepare local directories and mount canary (`MEDIA_DIR` must be mounted if separate-device guard is enabled):**
+   ```bash
+   ./scripts/setup_host.sh --dry-run
+   # Create directories and place .mount_ok on mounted media storage (see QUICKSTART.md)
+   ```
+4. **Start the minimal core (Jellyfin on `127.0.0.1:8096` only, read-only media mount):**
+   ```bash
+   docker compose up -d
+   ```
+5. **Opt in to additional profiles only as needed:**
+   ```bash
+   # Example: add authorized Usenet, media management, automation (dry-run), and monitoring
+   docker compose \
+     --profile media-management \
+     --profile usenet \
+     --profile automation \
+     --profile monitoring \
+     up -d
+   ```
 
-## Secure Defaults (Out of the Box)
+## Capability Matrix
 
-- **Loopback only:** All web UIs (including Jellyfin) bind exclusively to `127.0.0.1` by default (`BIND_ADDRESS=127.0.0.1`). No external ports are exposed without explicit configuration.
-- **No default passwords:** Every secret variable in [`.env.example`](.env.example) is empty. Optional services that require passwords or tokens (`code-server`, `cloudflared`, `beszel-agent`) refuse to work without local configuration.
-- **No automatic media deletion:** No automated deletion logic is included; `scripts/media_audit.py` is strictly read-only.
-- **No automatic container updates, host updates, or reboots:** Maintenance, setup, and Docker scripts default to **dry-run** and require explicit local opt-in (`--apply` and policy flags).
-- **No GPU or hardware lock-in:** Hardware transcoding, CPU/RAM limits, paths, UID/GID, timezone, and optional Linux tuning templates are all configurable.
-- **No AI requirement:** Setup works completely manually ([QUICKSTART.md](QUICKSTART.md)); an optional privacy-conscious AI prompt is also provided ([AI_SETUP.md](AI_SETUP.md)).
+| Capability | Status | Compose Profile / Script | Safe Default |
+| :--- | :--- | :--- | :--- |
+| Core media streaming (Jellyfin) | Implemented | default (`docker-compose.yml`) | Loopback `127.0.0.1:8096`, media `:ro,rslave`, mount guard ON |
+| Library & subtitle management (Radarr, Sonarr, Bazarr) | Opt-in profile | `--profile media-management` | Disabled; empty config dirs; loopback only; mount guard ON |
+| Authorized Usenet download & indexer hub (SABnzbd, Prowlarr) | Opt-in profile | `--profile usenet` | Disabled; zero preconfigured providers/indexers; loopback only |
+| Request frontend (Seerr, unpatched upstream) | Opt-in profile | `--profile requests` | Disabled; empty config; loopback only; no third-party patches |
+| Retention rules engine (Maintainerr) | Opt-in profile | `--profile retention` | Disabled; media `:ro,rslave`; loopback only; user defines rules |
+| Quality profile sync (Recyclarr, one-shot) | Opt-in profile | `--profile quality-profiles` | Disabled; empty config dir; no bundled YAMLs |
+| Modular automation daemon (`media-sync`) | Implemented (stdlib) | `--profile automation` / `scripts/media_sync.py` | **Dry-run & proposal-only**; zero deletions without double opt-in |
+| Event & progress cards (generic JSON / opt-in Discord) | Implemented | `scripts/toolkit/sync_cards.py` | Secret-sanitized, deduplicated, mock demo mode (`--mock-demo`) |
+| Import health, dedup, retry circuit-breaker, consistency audit | Implemented | `scripts/toolkit/sync_media_ops.py` | Read-only classification & proposals; TTL claims |
+| 3-stage storage retention safeguards (`80/90/95%`) | Implemented | `scripts/toolkit/sync_retention.py` | **No deletion** unless `apply` + `MEDIA_SYNC_RETENTION_DELETE_ENABLED=true` + JIT probe; protects tags/favorites/active streams; fail-closed on missing mount/API data |
+| Queue monitoring, dynamic throttling, tuning diff | Implemented | `scripts/toolkit/sync_queue.py` | Throttle disabled by default (`SAB_THROTTLE_ENABLED=false`) |
+| Guided interactive setup wizard | Implemented | `scripts/setup_wizard.py` | Dry-run default; never prompts for or logs secrets |
+| GPU transcoding overlays (Intel / generic VA-API / NVIDIA) | Overlays | `compose/gpu-*.yml` | Not enabled by default; syntax checked only |
+| Optional CPU thermal limiter (Linux `cpufreq`/`hwmon`) | Implemented (opt-in) | `compose/thermal-linux-example.yml` | Dry-run default (`THERMAL_APPLY=false`) |
+| Monitoring & logs (socket-proxy, Beszel, Dozzle) | Opt-in profile | `--profile monitoring` | Disabled; `socket-proxy` GET-only; loopback only |
+| Update collector (Diun) + read-only update report | Implemented | `--profile updates` / `scripts/container_update_report.py` | Notification only; auto-updates permanently off |
+| Opt-in host OS maintenance helper | Implemented | `scripts/host_maintenance.py` | Dry-run default; empty trusted-origin allowlist fails closed; reboot disabled |
+| Backup & safe restore (online SQLite + tar-slip/symlink guards) | Implemented | `scripts/backup_configs.sh`, `scripts/restore_from_backup.sh` | `.env` excluded & pruning off by default; generic optional `rclone` |
+| Autoheal (`docker.sock` RW) | Opt-in profile | `--profile autoheal` | Disabled; label opt-in (`autoheal=true`); see [SECURITY.md](SECURITY.md) |
+| Remote access (Cloudflare Tunnel / Tailscale) | Opt-in profiles | `--profile remote-cloudflare` / `remote-tailscale` | Disabled; empty tokens / no default tailnet values |
+| Browser IDE (`code-server`) | Opt-in profile | `--profile tools` | Disabled; loopback only; fails closed without password |
+| Third-party UI themes / binary patches | **Excluded** | Link to upstream docs | Avoids unlicensed assets & fragile version-coupled patches |
+| Preconfigured indexers, providers, or quality YAMLs | **Excluded** | Link to upstream docs | Users supply only their own authorized sources and profiles |
+| Automatic media deletion / auto-update / auto-reboot | **Excluded by default** | Explicit opt-in gates only | Fail-closed safety posture |
 
-## Architecture at a Glance
+## Secure Defaults
 
-| Component | Default | Purpose |
-| :--- | :--- | :--- |
-| `jellyfin` | enabled (`127.0.0.1:8096` only) | Media server for own/lawfully obtained media |
-| `compose/gpu-*.yml` | optional (overlay) | Intel VA-API/QSV, generic VA-API, or NVIDIA (untested template) |
-| `compose/thermal-linux-example.yml` | optional (overlay) | Linux `cpufreq`/`hwmon` thermal limiter (dry-run default) |
-| Profile `monitoring` | disabled | `socket-proxy` (GET-only), `beszel`, `beszel-agent`, `dozzle` |
-| Profile `updates` | disabled | `socket-proxy` + `diun` (notification collector only, no auto-updates) |
-| Profile `autoheal` | disabled | Label-based opt-in restart (`autoheal=true`; mounts Docker socket RW!) |
-| Profile `remote-cloudflare` | disabled | Outbound Cloudflare Tunnel (requires token) |
-| Profile `remote-tailscale` | disabled | Tailscale in userspace mode (no preconfigured tailnet values) |
-| Profile `tools` | disabled | `code-server` (loopback only, mandatory password) |
+- **Loopback-only ports:** Every published port binds to `${BIND_ADDRESS:-127.0.0.1}`.
+- **Empty secrets:** All keys, passwords, tokens, and provider URLs in [`.env.example`](.env.example) are empty.
+- **Fail-closed mount guards:** Media containers refuse to start if the mount canary is missing or (when enabled) on the root device.
+- **No secret echoing:** HTTP clients, event cards, notifications, and error messages mask query secrets, bearer tokens, and webhook tokens.
+- **Pure Python stdlib:** All helper scripts, `media_sync.py`, and `setup_wizard.py` require zero third-party pip packages.
 
-## Quick Start (Manual)
+## Common Commands
 
 ```bash
-cp .env.example .env && chmod 600 .env
-./scripts/setup_host.sh --dry-run
-# Then customize .env locally (paths, PUID/PGID, TIMEZONE, optional limits)
-./scripts/run_tests.sh
-docker compose config >/dev/null
-docker compose up -d
-```
+# Mock event & progress cards (zero network/filesystem changes)
+python3 scripts/media_sync.py --mock-demo
 
-Full step-by-step instructions (including external storage and mount canary): [QUICKSTART.md](QUICKSTART.md).
+# Validate media-sync environment config (read-only)
+python3 scripts/media_sync.py --config-check
+
+# Run one read-only media-sync cycle
+python3 scripts/media_sync.py --once --dry-run
+
+# Isolated unit, integration, and Compose validation tests
+./scripts/run_tests.sh
+
+# Read-only health check & own-media audit
+python3 scripts/healthcheck.py --data-dir ./runtime/data --media-dir ./runtime/media --jellyfin-url http://127.0.0.1:8096
+python3 scripts/media_audit.py /path/to/your-media --type movie --probe
+
+# SQLite-consistent backup & safe restore previews
+./scripts/backup_configs.sh --dry-run
+./scripts/restore_from_backup.sh --dry-run /path/to/backup.tar.gz
+
+# Read-only container update report & Docker maintenance dry-run
+python3 scripts/container_update_report.py --dry-run
+./scripts/docker_maintenance.sh --dry-run
+```
 
 ## Documentation
 
 | File | Contents |
 | :--- | :--- |
-| [QUICKSTART.md](QUICKSTART.md) | Manual installation without AI, mount guard, optional overlays and profiles |
-| [AI_SETUP.md](AI_SETUP.md) | Optional copy-paste prompt for AI-assisted setup with strict privacy rules |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Modular Compose architecture, directory layout, compatibility status |
-| [SECURITY.md](SECURITY.md) | Security model, loopback default, Docker socket risks, secret hygiene |
-| [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Consistent SQLite backup/restore, tar-slip protection, optional encrypted off-site backup |
-| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Notes on referenced (not bundled) third-party container images and tools |
+| [QUICKSTART.md](QUICKSTART.md) | Wizard & manual setup, mount guard, enabling all opt-in profiles, upstream links |
+| [AI_SETUP.md](AI_SETUP.md) | Optional privacy-safe AI setup prompt covering modular profiles & `media-sync` |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Subsystem architecture, `media-sync` modules, storage model, compatibility matrix |
+| [SECURITY.md](SECURITY.md) | Threat model, loopback defaults, opt-in risks (`docker.sock`, downloader/ARR APIs) |
+| [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Consistent SQLite backup/restore, tar-slip/symlink guards, optional encrypted `rclone` |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Referenced (not bundled) upstream projects & official documentation links |
 | [LICENSE](LICENSE) | MIT License (`Copyright (c) 2026 NeroDev04`) |
 
-## Common Operations Commands
+## Honest Limitations & Tested Status
 
-```bash
-# Isolated tests, syntax checks, and Compose validation
-./scripts/run_tests.sh
-
-# Read-only health check (mount canary, RAM/disk, optional Jellyfin)
-python3 scripts/healthcheck.py --data-dir ./runtime/data --media-dir ./runtime/media --jellyfin-url http://127.0.0.1:8096
-
-# Read-only media audit (never deletes or moves files)
-python3 scripts/media_audit.py /path/to/your-media --type movie --probe
-
-# Backup (dry-run first!)
-./scripts/backup_configs.sh --dry-run
-./scripts/backup_configs.sh
-
-# Restore preview (validates archive safety + SQLite quick_check)
-./scripts/restore_from_backup.sh --dry-run /path/to/backup.tar.gz
-
-# Docker maintenance (defaults to dry-run; pruning requires --apply + opt-in flags)
-./scripts/docker_maintenance.sh --dry-run
-
-# Read-only update report (never modifies containers)
-python3 scripts/container_update_report.py --dry-run
-```
-
-## Known Limitations & Verified Platforms
-
-- **Verified test environment:** Linux `x86_64`, Python `3.12.3`, GNU Bash `5.2.21`, Docker Compose `v2.40.3`.
-- **Not verified at runtime:** `arm64`/`aarch64` container execution, macOS/Windows hosts, Podman, hardware transcoding (`gpu-intel.yml`, `gpu-vaapi-generic.yml`, `gpu-nvidia.yml`), `cpu_thermal_limit.py` on real hardware, live image pulls, and `host_maintenance.py --apply` against live `apt`.
+- **Verified in this environment:** Linux `x86_64`, Python `3.12.3` (stdlib only), GNU Bash `5.2.21`, Docker Compose `v2.40.3`; isolated synthetic tests for every script and `toolkit/` subsystem; Compose config validation across base + all 12 profiles + all 4 overlays; read-only registry API tag checks (no image pulls).
+- **Not runtime-verified here:** `arm64`/`aarch64` container execution, macOS/Windows hosts, Podman, hardware GPU transcoding, `cpu_thermal_limit.py` on physical sensors/cpufreq, live container pulls/starts, `media_sync.py` against live third-party services, `host_maintenance.py --apply` with real `apt`, and `recyclarr` sync against live Radarr/Sonarr.
 - `scripts/backup_configs.sh` uses GNU `tar` options (`--transform`, `--warning=no-file-changed`).
-- `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` modifies a binary inside the `linuxserver/jellyfin` container and must be re-tested after every image update.
+- `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` modifies a binary inside `linuxserver/jellyfin` and must be re-tested after every Jellyfin image update.
+- Official third-party docs should be consulted before configuring Usenet providers, indexers, quality profiles, or request workflows.

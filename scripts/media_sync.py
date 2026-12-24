@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Modular, fail-closed media management daemon (dry-run by default).
+
+Capabilities (all integrations optional and disabled when unconfigured):
+  - Queue health monitoring, fatal rejection classification, retry circuit breaker
+  - Library file/metadata consistency checks and deduplication (read-only)
+  - 3-stage storage retention safeguards (proposal-only unless double opt-in!)
+  - Dynamic bandwidth throttle planning (opt-in via SAB_THROTTLE_ENABLED=true)
+  - Read-before-write downloader tuning diff preview
+  - Neutral event & progress card rendering (generic JSON / opt-in Discord webhook)
+  - Heartbeat file, single-instance lock, monotonic cadences, graceful shutdown
+
+Safety guarantees:
+  - Defaults strictly to dry-run (MEDIA_SYNC_DRY_RUN=true).
+  - Mutating actions require BOTH --apply AND MEDIA_SYNC_DRY_RUN=false.
+  - Retention deletion additionally requires MEDIA_SYNC_RETENTION_DELETE_ENABLED=true
+    AND passing StorageGuard.jit_write_probe().
+  - Secrets are never echoed to stdout, logs, state files, or cards.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import threading
+import time
+from typing import Any, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from toolkit.http_client import HttpClient, ServiceHealth  # noqa: E402
+from toolkit.notify import WebhookNotifier  # noqa: E402
+from toolkit.state import JsonStore  # noqa: E402
+from toolkit.storage import StorageGuard  # noqa: E402
+from toolkit.sync_cards import (  # noqa: E402
+    CardTracker,
+    build_event_card,
+    build_progress_card,
+    card_to_webhook_payload,
+    extract_quality_label,
+)
+from toolkit.sync_clients import (  # noqa: E402
+    ArrApiClient,
+    DownloaderClient,
+    JellyfinApiClient,
+    MaintainerrClient,
+    RequestClient,
+)
+from toolkit.sync_config import SyncSettings  # noqa: E402
+from toolkit.sync_media_ops import (  # noqa: E402
+    RetryCircuitBreaker,
+    check_library_consistency,
+    classify_queue_record,
+    evaluate_failed_requests,
+)
+from toolkit.sync_queue import (  # noqa: E402
+    TIER_UNLIMITED,
+    audit_user_access,
+    classify_jellyfin_sessions,
+    compute_cpu_iowait,
+    compute_tuning_diff,
+    plan_throttle_tier,
+    read_proc_stat,
+)
+from toolkit.sync_retention import plan_retention_actions  # noqa: E402
+
+
+class _Cadence:
+    """Monotonic cadence gate so periodic tasks never drift on wall-clock jumps."""
+
+    def __init__(self, interval_sec: float) -> None:
+        self.interval_sec = max(0.0, float(interval_sec))
+        self._last = -1e9
+
+    def due(self, now_mono: float) -> bool:
+        if (now_mono - self._last) >= self.interval_sec:
+            self._last = now_mono
+            return True
+        return False
+
+
+def _disk_usage(path: str) -> tuple[Optional[int], Optional[int]]:
+    try:
+        usage = shutil.disk_usage(path)
+        return int(usage.total), int(usage.used)
+    except OSError:
+        return None, None
+
+
+def _normalize_arr_items(
+    raw_items: Optional[list[dict[str, Any]]],
+    *,
+    media_type: str,
+    tag_map: Optional[dict[int, str]] = None,
+) -> Optional[list[dict[str, Any]]]:
+    if raw_items is None or not isinstance(raw_items, list):
+        return None
+    tags = tag_map or {}
+    out: list[dict[str, Any]] = []
+    for rec in raw_items:
+        if not isinstance(rec, dict):
+            continue
+        size_on_disk = int(rec.get("sizeOnDisk") or (rec.get("statistics") or {}).get("sizeOnDisk") or 0)
+        tag_labels = [tags.get(int(tid), str(tid)) for tid in (rec.get("tags") or []) if str(tid).isdigit()]
+        out.append(
+            {
+                "id": rec.get("id", ""),
+                "media_type": media_type,
+                "title": str(rec.get("title") or "Untitled"),
+                "path": str(rec.get("path") or ""),
+                "tmdbId": rec.get("tmdbId"),
+                "tvdbId": rec.get("tvdbId"),
+                "imdbId": rec.get("imdbId"),
+                "size_bytes": size_on_disk,
+                "tag_labels": tag_labels,
+                "added_at": rec.get("added"),
+                "watched": bool(rec.get("watched", False)),
+                "is_favorite": bool(rec.get("isFavorite", False)),
+                "delete_endpoint": f"/api/v3/{'movie' if media_type == 'movie' else 'series'}/{rec.get('id')}?deleteFiles=true",
+            }
+        )
+    return out
+
+
+class MediaSyncRuntime:
+    """Orchestrates one or more isolated, fail-closed media management cycles."""
+
+    def __init__(self, settings: SyncSettings, *, apply: bool = False) -> None:
+        self.s = settings
+        self.apply_mode = bool(apply and not settings.dry_run)
+        self.store = JsonStore(mode=0o600)
+        self.health = ServiceHealth(
+            ("jellyfin", "radarr", "sonarr", "sabnzbd", "seerr", "maintainerr"),
+            alert_threshold=settings.service_alert_fail_threshold,
+        )
+        self.http = HttpClient(user_agent="media-sync-blueprint/1.0", health=self.health)
+        self.jellyfin = JellyfinApiClient(settings.jellyfin_url, settings.jellyfin_key, http=self.http)
+        self.radarr = ArrApiClient(settings.radarr_url, settings.radarr_key, service="radarr", http=self.http)
+        self.sonarr = ArrApiClient(settings.sonarr_url, settings.sonarr_key, service="sonarr", http=self.http)
+        self.sab = DownloaderClient(settings.sabnzbd_url, settings.sabnzbd_key, http=self.http)
+        self.seerr = RequestClient(settings.seerr_url, settings.seerr_key, http=self.http)
+        self.maintainerr = MaintainerrClient(settings.maintainerr_url, http=self.http)
+        self.guard = StorageGuard(
+            data_dir=settings.data_dir,
+            media_dir=settings.media_dir,
+            canary_name=settings.canary_name,
+            require_separate_device=settings.require_separate_device,
+        )
+        self.notifier = WebhookNotifier(
+            settings.notify_webhook_url,
+            notify_format=settings.notify_format,
+            source="media-sync",
+        )
+        self.cards = CardTracker(dedup_ttl_sec=settings.card_dedup_ttl_sec)
+        self.breaker = RetryCircuitBreaker(
+            max_retries=settings.retry_max_attempts,
+            cooldown_sec=settings.retry_cooldown_sec,
+            lockout_sec=settings.retry_lockout_sec,
+            long_lockout_sec=settings.retry_long_lockout_sec,
+        )
+        self._first_seen_queue: dict[str, float] = {}
+        self._prev_cpu = read_proc_stat()
+        self._throttle_tier = TIER_UNLIMITED
+        self._storage_stage = 0
+        self._consistency_cadence = _Cadence(settings.consistency_cadence_sec)
+        self._retention_cadence = _Cadence(settings.retention_cadence_sec)
+        self._load_state()
+
+    def _load_state(self) -> None:
+        raw = self.store.load(self.s.state_file, {})
+        if not isinstance(raw, dict):
+            return
+        self.cards.load(raw.get("cards_seen"))
+        self.breaker.load(raw.get("retry_state"))
+        self._storage_stage = int(raw.get("storage_stage", 0) or 0)
+        self._throttle_tier = int(raw.get("throttle_tier", TIER_UNLIMITED) or TIER_UNLIMITED)
+
+    def _save_state(self) -> None:
+        data = {
+            "cards_seen": self.cards.export(),
+            "retry_state": self.breaker.export(),
+            "storage_stage": self._storage_stage,
+            "throttle_tier": self._throttle_tier,
+        }
+        self.store.save(self.s.state_file, data)
+
+    def _write_heartbeat(self) -> None:
+        if not self.s.heartbeat_file:
+            return
+        try:
+            hb_path = Path(self.s.heartbeat_file)
+            hb_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = hb_path.with_suffix(".tmp")
+            tmp.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            os.replace(tmp, hb_path)
+        except OSError:
+            pass
+
+    def _emit_card(self, dedup_key: str, card: dict[str, Any], *, now: float) -> Optional[dict[str, Any]]:
+        if not self.cards.should_emit(dedup_key, now=now):
+            return None
+        if self.apply_mode and self.notifier.enabled:
+            payload = card_to_webhook_payload(card, notify_format=self.s.notify_format, source="media-sync")
+            self.notifier.send(payload.get("title", card["title"]), card.get("lines", []), severity=card["severity"])
+        return card
+
+    def run_cycle(self, *, force_all: bool = False, now_epoch: Optional[float] = None) -> dict[str, Any]:
+        now = time.time() if now_epoch is None else now_epoch
+        now_mono = time.monotonic()
+        summary: dict[str, Any] = {
+            "dry_run": not self.apply_mode,
+            "configured_services": self.s.configured_services(),
+            "mount_ok": False,
+            "active_work": False,
+            "queue_issues": [],
+            "progress_cards": [],
+            "events": [],
+            "throttle": None,
+            "tuning_diff": {},
+            "request_proposals": [],
+            "consistency": None,
+            "access_audit": None,
+            "retention": None,
+            "errors": [],
+        }
+
+        m_ok, m_errs = self.guard.verify_integrity()
+        summary["mount_ok"] = m_ok
+        if not m_ok:
+            summary["errors"].extend(f"mount_guard: {e}" for e in m_errs)
+
+        # 1. Jellyfin sessions (read-only; isolated errors)
+        jf_sessions: Optional[list[dict[str, Any]]] = None
+        if self.jellyfin.configured:
+            try:
+                jf_sessions = self.jellyfin.sessions()
+                if jf_sessions is None:
+                    summary["errors"].append("jellyfin: sessions unavailable")
+            except Exception as exc:
+                summary["errors"].append(f"jellyfin: {type(exc).__name__}")
+
+        sess_state = classify_jellyfin_sessions(jf_sessions, extra_local_cidrs=self.s.extra_local_cidrs)
+        if sess_state.any_active:
+            summary["active_work"] = True
+
+        # 2. Download queue monitoring & dynamic throttle planning (isolated)
+        sab_queue: Optional[dict[str, Any]] = None
+        if self.sab.configured:
+            try:
+                sab_queue = self.sab.queue()
+                if sab_queue is None:
+                    summary["errors"].append("sabnzbd: queue unavailable")
+                else:
+                    slots = sab_queue.get("slots") or []
+                    if slots:
+                        summary["active_work"] = True
+                    for slot in slots[:10]:
+                        if not isinstance(slot, dict):
+                            continue
+                        pct = float(slot.get("percentage") or 0.0)
+                        name = str(slot.get("filename") or "Download")
+                        size_mb = float(slot.get("mb") or 0.0)
+                        card = build_progress_card(
+                            name,
+                            stage=str(slot.get("status") or "Downloading"),
+                            progress_pct=pct,
+                            size_mb=size_mb,
+                            quality=extract_quality_label(name),
+                        )
+                        summary["progress_cards"].append(card)
+                misc_cfg = self.sab.get_misc_config()
+                summary["tuning_diff"] = compute_tuning_diff(misc_cfg)
+            except Exception as exc:
+                summary["errors"].append(f"sabnzbd: {type(exc).__name__}")
+
+        curr_cpu = read_proc_stat()
+        cpu_pct, io_pct = compute_cpu_iowait(self._prev_cpu, curr_cpu)
+        self._prev_cpu = curr_cpu
+        if self.s.sab_throttle_enabled:
+            decision = plan_throttle_tier(self._throttle_tier, sess_state, cpu_pct, io_pct, self.s)
+            self._throttle_tier = decision.tier
+            summary["throttle"] = {"tier": decision.tier, "limit": decision.limit, "reason": decision.reason}
+            if self.apply_mode and self.sab.configured:
+                self.sab.set_speedlimit(decision.limit)
+
+        # 3. ARR queue health classification (read-only)
+        for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+            if not client.configured:
+                continue
+            try:
+                records = client.queue()
+                if records is None:
+                    summary["errors"].append(f"{app_name}: queue unavailable")
+                    continue
+                if records:
+                    summary["active_work"] = True
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    cls = classify_queue_record(
+                        rec,
+                        first_seen=self._first_seen_queue,
+                        now=now,
+                        fatal_grace_sec=self.s.fatal_grace_sec,
+                        stuck_deadman_sec=self.s.stuck_deadman_sec,
+                    )
+                    if cls in ("fatal_reject", "stuck_deadman"):
+                        title = str(rec.get("title") or "Queue item")
+                        summary["queue_issues"].append({"service": app_name, "classification": cls, "title": title})
+                        ev = self._emit_card(
+                            f"queue:{app_name}:{cls}:{title}",
+                            build_event_card(
+                                "queue_issue",
+                                f"{app_name.capitalize()} queue issue",
+                                [f"Item: {title}", f"Status: {cls}"],
+                                severity="warn" if cls == "stuck_deadman" else "error",
+                            ),
+                            now=now,
+                        )
+                        if ev:
+                            summary["events"].append(ev)
+            except Exception as exc:
+                summary["errors"].append(f"{app_name}: {type(exc).__name__}")
+
+        # 4. Failed request retry proposals (read-only)
+        if self.seerr.configured:
+            try:
+                reqs = self.seerr.requests()
+                if reqs is None:
+                    summary["errors"].append("seerr: requests unavailable")
+                else:
+                    summary["request_proposals"] = evaluate_failed_requests(reqs, breaker=self.breaker, now=now)
+            except Exception as exc:
+                summary["errors"].append(f"seerr: {type(exc).__name__}")
+
+        # 5. Consistency & access audits (periodic, read-only)
+        if force_all or self._consistency_cadence.due(now_mono):
+            if self.jellyfin.configured:
+                try:
+                    jf_items = self.jellyfin.items()
+                    if jf_items is not None:
+                        summary["consistency"] = check_library_consistency(jf_items)
+                    users = self.jellyfin.users()
+                    if users is not None:
+                        summary["access_audit"] = audit_user_access(users, excluded_usernames=self.s.service_usernames)
+                except Exception as exc:
+                    summary["errors"].append(f"jellyfin_audit: {type(exc).__name__}")
+
+        # 6. Storage retention safeguard planner (fail-closed, proposal-only by default!)
+        if force_all or self._retention_cadence.due(now_mono):
+            combined_items: Optional[list[dict[str, Any]]] = None
+            exclusions: Optional[list[dict[str, Any]]] = None
+            if self.radarr.configured or self.sonarr.configured:
+                collected: list[dict[str, Any]] = []
+                data_ok = True
+                if self.radarr.configured:
+                    rm = _normalize_arr_items(self.radarr.library("/api/v3/movie"), media_type="movie", tag_map=self.radarr.tags())
+                    if rm is None:
+                        data_ok = False
+                    else:
+                        collected.extend(rm)
+                if self.sonarr.configured:
+                    ss = _normalize_arr_items(self.sonarr.library("/api/v3/series"), media_type="series", tag_map=self.sonarr.tags())
+                    if ss is None:
+                        data_ok = False
+                    else:
+                        collected.extend(ss)
+                combined_items = collected if data_ok else None
+            if self.maintainerr.configured:
+                exclusions = self.maintainerr.exclusions()
+            elif combined_items is not None:
+                exclusions = []
+
+            if self.radarr.configured or self.sonarr.configured or not m_ok:
+                total_b, used_b = _disk_usage(self.s.media_dir)
+                def _delete_cb(cand: Any) -> bool:
+                    client = self.radarr if cand.media_type == "movie" else self.sonarr
+                    return bool(cand.delete_endpoint and client.delete_item(cand.delete_endpoint))
+
+                plan = plan_retention_actions(
+                    items=combined_items,
+                    active_sessions=jf_sessions,
+                    exclusions=exclusions,
+                    total_bytes=total_b,
+                    used_bytes=used_b,
+                    current_stage=self._storage_stage,
+                    settings=self.s,
+                    guard=self.guard,
+                    delete_fn=_delete_cb if self.apply_mode else None,
+                    apply=self.apply_mode,
+                )
+                self._storage_stage = plan.stage
+                summary["retention"] = {
+                    "stage": plan.stage,
+                    "used_pct": plan.used_pct,
+                    "target_pct": plan.target_pct,
+                    "blocked": plan.blocked,
+                    "block_reasons": plan.block_reasons,
+                    "protected_count": plan.protected_count,
+                    "candidate_count": len(plan.candidates),
+                    "pause_downloader": plan.pause_downloader,
+                    "applied_deletions": plan.applied_deletions,
+                    "dry_run": plan.dry_run,
+                }
+                if plan.pause_downloader and self.apply_mode and self.sab.configured:
+                    self.sab.pause()
+
+        self._write_heartbeat()
+        self._save_state()
+        return summary
+
+
+def build_mock_demo() -> dict[str, Any]:
+    """Return synthetic event and progress cards with zero network or filesystem changes."""
+    return {
+        "mode": "mock-demo",
+        "cards": [
+            build_progress_card(
+                "Example Documentary (2025)",
+                stage="Downloading",
+                progress_pct=64.0,
+                size_mb=4200.0,
+                quality=extract_quality_label("Example.Documentary.2025.1080p.HEVC"),
+                detail="Synthetic demo item (no real download active).",
+            ),
+            build_event_card(
+                "retention_proposal",
+                "Storage threshold dry-run notice",
+                [
+                    "Stage: 1 (dry-run proposal only)",
+                    "Protected tags respected: keep, favorite, protected",
+                    "Deletions executed: 0",
+                ],
+                severity="info",
+            ),
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Modular media management daemon (dry-run by default).")
+    parser.add_argument("--once", action="store_true", help="Run a single monitoring cycle and exit.")
+    parser.add_argument("--dry-run", action="store_true", help="Force read-only/proposal-only mode (default).")
+    parser.add_argument("--apply", action="store_true", help="Opt-in: allow mutating actions (also requires MEDIA_SYNC_DRY_RUN=false).")
+    parser.add_argument("--config-check", action="store_true", help="Validate environment settings and exit.")
+    parser.add_argument("--mock-demo", action="store_true", help="Print synthetic event/progress cards and exit.")
+    parser.add_argument("--lock-file", type=Path, default=Path("/tmp/media_sync.lock"))
+    args = parser.parse_args(argv)
+
+    if args.mock_demo:
+        print(json.dumps(build_mock_demo(), indent=2))
+        return 0
+
+    settings = SyncSettings.from_env()
+    cfg_errors = settings.validate()
+    if args.config_check:
+        out = {
+            "ok": len(cfg_errors) == 0,
+            "errors": cfg_errors,
+            "configured_services": settings.configured_services(),
+            "dry_run": settings.dry_run,
+            "retention_delete_enabled": settings.retention_delete_enabled,
+        }
+        print(json.dumps(out, indent=2))
+        return 0 if out["ok"] else 1
+    if cfg_errors:
+        print(json.dumps({"ok": False, "errors": cfg_errors}, indent=2), file=sys.stderr)
+        return 1
+
+    apply_effective = bool(args.apply and not args.dry_run and not settings.dry_run)
+    args.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.lock_file, "w", encoding="utf-8") as lfh:
+        try:
+            fcntl.flock(lfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("ERROR: Another media_sync instance holds the lock.", file=sys.stderr)
+            return 2
+
+        runtime = MediaSyncRuntime(settings, apply=apply_effective)
+        if args.once:
+            print(json.dumps(runtime.run_cycle(force_all=True), indent=2))
+            return 0
+
+        stop_ev = threading.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop_ev.set())
+
+        while not stop_ev.is_set():
+            res = runtime.run_cycle()
+            wait_sec = settings.poll_interval_active if res["active_work"] else settings.poll_interval_idle
+            stop_ev.wait(wait_sec)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

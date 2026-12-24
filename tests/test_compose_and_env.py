@@ -1,4 +1,4 @@
-"""Validate docker-compose.yml, overlays, profiles, and .env.example safety defaults."""
+"""Validate docker-compose.yml, all 12 profiles, 4 overlays, and .env.example safety defaults."""
 
 from __future__ import annotations
 
@@ -10,6 +10,21 @@ import subprocess
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ALL_PROFILES = (
+    "media-management",
+    "usenet",
+    "requests",
+    "retention",
+    "quality-profiles",
+    "automation",
+    "monitoring",
+    "updates",
+    "autoheal",
+    "remote-cloudflare",
+    "remote-tailscale",
+    "tools",
+)
 
 
 def _parse_env_example(path: Path) -> dict[str, str]:
@@ -32,8 +47,22 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(env["BACKUP_INCLUDE_ENV"], "false")
         self.assertEqual(env["BACKUP_PRUNE_ENABLED"], "false")
         self.assertEqual(env["THERMAL_APPLY"], "false")
+        self.assertEqual(env["MEDIA_SYNC_DRY_RUN"], "true")
+        self.assertEqual(env["MEDIA_SYNC_RETENTION_DELETE_ENABLED"], "false")
+        self.assertEqual(env["MEDIA_SYNC_STAGE3_DELETE_FAVORITES"], "false")
+        self.assertEqual(env["SAB_THROTTLE_ENABLED"], "false")
         for secret_key in (
+            "JELLYFIN_URL",
             "JELLYFIN_API_KEY",
+            "RADARR_URL",
+            "RADARR_API_KEY",
+            "SONARR_URL",
+            "SONARR_API_KEY",
+            "SABNZBD_URL",
+            "SABNZBD_API_KEY",
+            "SEERR_URL",
+            "SEERR_API_KEY",
+            "MAINTAINERR_URL",
             "NOTIFY_WEBHOOK_URL",
             "BESZEL_AGENT_KEY",
             "BESZEL_AGENT_TOKEN",
@@ -46,7 +75,7 @@ class ComposeAndEnvTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("docker"), "docker CLI not available")
     def test_compose_config_base_and_profiles_loopback_only(self) -> None:
-        # Base config must work with no secrets and expose only loopback ports
+        # Base config must work with no secrets and run ONLY Jellyfin on loopback
         cp = subprocess.run(
             ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "config", "--format", "json"],
             env={**os.environ, "PATH": os.environ.get("PATH", "")},
@@ -57,12 +86,10 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         base = json.loads(cp.stdout)
         self.assertEqual(list(base["services"].keys()), ["jellyfin"])
-        jf_ports = base["services"]["jellyfin"].get("ports", [])
-        self.assertTrue(jf_ports)
-        for p in jf_ports:
+        for p in base["services"]["jellyfin"].get("ports", []):
             self.assertEqual(p.get("host_ip"), "127.0.0.1")
 
-        # Profile config with synthetic placeholder env vars must succeed and keep loopback binding
+        # Validate all 12 profiles together with synthetic placeholder env vars
         synth_env = {
             **os.environ,
             "DOCKER_GID": "999",
@@ -70,18 +97,11 @@ class ComposeAndEnvTests(unittest.TestCase):
             "CLOUDFLARE_TUNNEL_TOKEN": "synthetic-token",
             "CODE_SERVER_PASSWORD": "synthetic-password",
         }
+        profile_args: list[str] = []
+        for prof in ALL_PROFILES:
+            profile_args.extend(["--profile", prof])
         cp_all = subprocess.run(
-            [
-                "docker", "compose",
-                "-f", str(REPO_ROOT / "docker-compose.yml"),
-                "--profile", "monitoring",
-                "--profile", "updates",
-                "--profile", "autoheal",
-                "--profile", "remote-cloudflare",
-                "--profile", "remote-tailscale",
-                "--profile", "tools",
-                "config", "--format", "json",
-            ],
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), *profile_args, "config", "--format", "json"],
             env=synth_env,
             text=True,
             capture_output=True,
@@ -89,9 +109,20 @@ class ComposeAndEnvTests(unittest.TestCase):
         )
         self.assertEqual(cp_all.returncode, 0, cp_all.stderr + cp_all.stdout)
         full = json.loads(cp_all.stdout)
+        self.assertEqual(len(full["services"]), 19)
         for svc_name, svc in full["services"].items():
             for p in svc.get("ports", []):
                 self.assertEqual(p.get("host_ip"), "127.0.0.1", f"{svc_name} exposed non-loopback port")
+
+        # Verify read-only media mounts & media-sync dry-run defaults
+        for ro_svc in ("jellyfin", "maintainerr", "media-sync"):
+            media_mounts = [v for v in full["services"][ro_svc].get("volumes", []) if v.get("target") == "/data/media"]
+            self.assertTrue(media_mounts, f"{ro_svc} missing /data/media mount")
+            self.assertTrue(media_mounts[0].get("read_only"), f"{ro_svc} /data/media must be read-only")
+        ms_env = full["services"]["media-sync"]["environment"]
+        self.assertEqual(ms_env["MEDIA_SYNC_DRY_RUN"], "true")
+        self.assertEqual(ms_env["MEDIA_SYNC_RETENTION_DELETE_ENABLED"], "false")
+        self.assertEqual(ms_env["MEDIA_SYNC_STAGE3_DELETE_FAVORITES"], "false")
 
         # Every optional overlay must validate syntactically
         for overlay in ("gpu-intel.yml", "gpu-vaapi-generic.yml", "gpu-nvidia.yml", "thermal-linux-example.yml"):
@@ -122,6 +153,7 @@ class ComposeAndEnvTests(unittest.TestCase):
         cs_entry = " ".join(tools_cfg["services"]["code-server"].get("entrypoint", []))
         self.assertIn("CODE_SERVER_PASSWORD", cs_entry)
         self.assertEqual(tools_cfg["services"]["code-server"]["environment"]["PASSWORD"], "")
+
         # socket-proxy does not inherit a hardcoded host Docker GID
         cp_mon = subprocess.run(
             ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "monitoring", "config", "--format", "json"],

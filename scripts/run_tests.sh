@@ -34,6 +34,8 @@ python3 -m py_compile \
     scripts/cpu_thermal_limit.py \
     scripts/healthcheck.py \
     scripts/media_audit.py \
+    scripts/media_sync.py \
+    scripts/setup_wizard.py \
     scripts/toolkit/*.py \
     tests/*.py
 echo "    Python syntax OK."

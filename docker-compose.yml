@@ -1,23 +1,32 @@
 # ==============================================================================
-# Self-Hosted Media Server Blueprint - Neutral Docker Compose Stack
+# Self-Hosted Media Server Blueprint - Modular Docker Compose Stack
 # ==============================================================================
-# Purpose: Self-hosted streaming for own/lawfully obtained media only.
-# Default: Runs ONLY Jellyfin bound to 127.0.0.1 (no external ports exposed,
-#          no GPU device assumed, no auto-updates, no automatic media deletion).
+# Purpose: Self-hosted streaming and optional media management strictly for
+#          own or lawfully authorized content (including authorized Usenet
+#          workflows). Zero preconfigured providers, indexers, or credentials.
 #
-# Optional overlays (use with `-f docker-compose.yml -f compose/<file>.yml`):
-#   compose/gpu-intel.yml            Intel QuickSync / VA-API transcoding
-#   compose/gpu-vaapi-generic.yml    Generic /dev/dri VA-API transcoding
-#   compose/gpu-nvidia.yml           NVIDIA NVENC example (unverified template)
-#   compose/thermal-linux-example.yml Optional Linux cpufreq thermal watchdog
+# Default (no --profile):
+#   Runs ONLY Jellyfin bound to 127.0.0.1:8096 with a read-only media mount.
 #
-# Optional profiles (enable explicitly with `--profile <name>`):
+# Optional hardware / thermal overlays (`-f docker-compose.yml -f compose/<file>.yml`):
+#   compose/gpu-intel.yml              Intel QuickSync / VA-API transcoding
+#   compose/gpu-vaapi-generic.yml      Generic /dev/dri VA-API transcoding
+#   compose/gpu-nvidia.yml             NVIDIA NVENC example (untested template)
+#   compose/thermal-linux-example.yml  Optional Linux cpufreq thermal limiter
+#
+# Optional opt-in profiles (`--profile <name>`):
+#   media-management   radarr + sonarr + bazarr (empty configs, loopback only)
+#   usenet             sabnzbd + prowlarr (empty configs, authorized sources only)
+#   requests           seerr (unpatched upstream image, loopback only)
+#   retention          maintainerr (read-only media mount, loopback only)
+#   quality-profiles   recyclarr (one-shot, empty config dir; no bundled YAMLs)
+#   automation         media-sync daemon (dry-run & proposal-only by default!)
 #   monitoring         socket-proxy + beszel + beszel-agent + dozzle
-#   updates            socket-proxy + diun (read-only update notifications)
-#   autoheal           autoheal (label opt-in only: autoheal=true; mounts docker.sock RW!)
-#   remote-cloudflare  cloudflared tunnel (requires CLOUDFLARE_TUNNEL_TOKEN)
-#   remote-tailscale   tailscale userspace node (no tailnet defaults included)
-#   tools              code-server (loopback-only; requires CODE_SERVER_PASSWORD)
+#   updates            socket-proxy + diun (notification-only, no auto-updates)
+#   autoheal           autoheal (label opt-in only; mounts docker.sock RW!)
+#   remote-cloudflare  cloudflared outbound tunnel (requires token)
+#   remote-tailscale   tailscale userspace node (no tailnet defaults)
+#   tools              code-server (loopback only; password mandatory)
 # ==============================================================================
 
 x-logging: &default-logging
@@ -28,7 +37,7 @@ x-logging: &default-logging
 
 services:
   # ============================================================================
-  # CORE: Media Streaming (Own / Lawfully Obtained Media)
+  # CORE (Default): Media Streaming
   # ============================================================================
   jellyfin:
     image: ${JELLYFIN_IMAGE:-lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65}
@@ -69,6 +78,408 @@ services:
       timeout: 10s
       retries: 5
       start_period: 120s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: usenet (Authorized Usenet Download & Indexer Hub)
+  # ============================================================================
+  sabnzbd:
+    image: ${SABNZBD_IMAGE:-lscr.io/linuxserver/sabnzbd:5.2.0-ls288}
+    container_name: sabnzbd
+    profiles: ["usenet"]
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/sabnzbd:/config
+      - ${DATA_ROOT:-./runtime/data}:/data:rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:rslave
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${SABNZBD_PORT:-8080}:8080"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${SABNZBD_MEM_LIMIT:-1024m}
+          cpus: "${SABNZBD_CPUS:-1.5}"
+        reservations:
+          memory: ${SABNZBD_MEM_RESERVATION:-128m}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:8080/api?mode=version >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  prowlarr:
+    image: ${PROWLARR_IMAGE:-lscr.io/linuxserver/prowlarr:3.2.1.5871-ls174}
+    container_name: prowlarr
+    profiles: ["usenet"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/prowlarr:/config
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROWLARR_PORT:-9696}:9696"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${PROWLARR_MEM_LIMIT:-320m}
+          cpus: "${PROWLARR_CPUS:-1.0}"
+        reservations:
+          memory: ${PROWLARR_MEM_RESERVATION:-64m}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9696/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: media-management (Library & Subtitle Management)
+  # ============================================================================
+  radarr:
+    image: ${RADARR_IMAGE:-lscr.io/linuxserver/radarr:7.1.2.11103-ls332}
+    container_name: radarr
+    profiles: ["media-management"]
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/radarr:/config
+      - ${DATA_ROOT:-./runtime/data}:/data:rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:rslave
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${RADARR_PORT:-7878}:7878"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${RADARR_MEM_LIMIT:-1024m}
+          cpus: "${RADARR_CPUS:-1.5}"
+        reservations:
+          memory: ${RADARR_MEM_RESERVATION:-128m}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:7878/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  sonarr:
+    image: ${SONARR_IMAGE:-lscr.io/linuxserver/sonarr:4.0.20.3014-ls10}
+    container_name: sonarr
+    profiles: ["media-management"]
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/sonarr:/config
+      - ${DATA_ROOT:-./runtime/data}:/data:rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:rslave
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${SONARR_PORT:-8989}:8989"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${SONARR_MEM_LIMIT:-768m}
+          cpus: "${SONARR_CPUS:-1.5}"
+        reservations:
+          memory: ${SONARR_MEM_RESERVATION:-128m}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:8989/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  bazarr:
+    image: ${BAZARR_IMAGE:-lscr.io/linuxserver/bazarr:v1.6.3-ls378}
+    container_name: bazarr
+    profiles: ["media-management"]
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/bazarr:/config
+      - ${DATA_ROOT:-./runtime/data}:/data:rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:rslave
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${BAZARR_PORT:-6767}:6767"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${BAZARR_MEM_LIMIT:-384m}
+          cpus: "${BAZARR_CPUS:-1.0}"
+        reservations:
+          memory: ${BAZARR_MEM_RESERVATION:-128m}
+    stop_grace_period: 20s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:6767/api/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: requests (Unpatched Seerr Request Frontend)
+  # ============================================================================
+  seerr:
+    image: ${SEERR_IMAGE:-ghcr.io/seerr-team/seerr:v3.5.2}
+    container_name: seerr
+    profiles: ["requests"]
+    init: true
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TIMEZONE:-UTC}
+      - PORT=5055
+      - JELLYFIN_URL=http://jellyfin:8096
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/seerr:/app/config
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${SEERR_PORT:-5055}:5055"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: ${SEERR_MEM_LIMIT:-384m}
+          cpus: "${SEERR_CPUS:-1.5}"
+        reservations:
+          memory: ${SEERR_MEM_RESERVATION:-128m}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:5055/api/v1/status >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      jellyfin:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: retention (Maintainerr Rules Engine; Read-Only Media)
+  # ============================================================================
+  maintainerr:
+    image: ${MAINTAINERR_IMAGE:-ghcr.io/maintainerr/maintainerr:3.34.0}
+    container_name: maintainerr
+    profiles: ["retention"]
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/opt/app/start.sh"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/maintainerr:/opt/data
+      - ${DATA_ROOT:-./runtime/data}:/data:ro,rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:ro,rslave
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${MAINTAINERR_PORT:-6246}:6246"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: ${MAINTAINERR_MEM_LIMIT:-512m}
+          cpus: "${MAINTAINERR_CPUS:-1.0}"
+        reservations:
+          memory: ${MAINTAINERR_MEM_RESERVATION:-96m}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:6246/api/app/status >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      jellyfin:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: quality-profiles (One-Shot Recyclarr; Empty Config Dir)
+  # ============================================================================
+  recyclarr:
+    image: ${RECYCLARR_IMAGE:-ghcr.io/recyclarr/recyclarr:9.1.0}
+    container_name: recyclarr
+    profiles: ["quality-profiles"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: "no"
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+      - RADARR_API_KEY=${RADARR_API_KEY:-}
+      - SONARR_API_KEY=${SONARR_API_KEY:-}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/recyclarr:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: ${RECYCLARR_MEM_LIMIT:-128m}
+          cpus: "${RECYCLARR_CPUS:-0.5}"
+        reservations:
+          memory: ${RECYCLARR_MEM_RESERVATION:-32m}
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: automation (MediaSync Daemon; Dry-Run by Default!)
+  # ============================================================================
+  media-sync:
+    build:
+      context: .
+      dockerfile: compose/media-sync.Dockerfile
+    image: ${MEDIA_SYNC_IMAGE:-local/media-sync-blueprint:1.0.0}
+    container_name: media-sync
+    profiles: ["automation"]
+    labels:
+      - "diun.enable=false"
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+      - MEDIA_SYNC_DRY_RUN=${MEDIA_SYNC_DRY_RUN:-true}
+      - MEDIA_SYNC_RETENTION_DELETE_ENABLED=${MEDIA_SYNC_RETENTION_DELETE_ENABLED:-false}
+      - MEDIA_SYNC_STAGE3_DELETE_FAVORITES=${MEDIA_SYNC_STAGE3_DELETE_FAVORITES:-false}
+      - MEDIA_SYNC_PROTECTED_TAGS=${MEDIA_SYNC_PROTECTED_TAGS:-keep,permanent,protected,fav,favorite,dnd,pinned,save,archive,important,retain}
+      - MEDIA_SYNC_SERVICE_USERS=${MEDIA_SYNC_SERVICE_USERS:-}
+      - MEDIA_SYNC_LOCAL_CIDRS=${MEDIA_SYNC_LOCAL_CIDRS:-}
+      - MEDIA_SYNC_HEARTBEAT_FILE=/tmp/media_sync_heartbeat
+      - MEDIA_SYNC_STATE_FILE=/data/media_sync_state.json
+      - DATA_ROOT=/data
+      - MEDIA_DIR=/data/media
+      - MOUNT_GUARD_CANARY_NAME=${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+      - JELLYFIN_URL=${JELLYFIN_URL:-}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - RADARR_URL=${RADARR_URL:-}
+      - RADARR_API_KEY=${RADARR_API_KEY:-}
+      - SONARR_URL=${SONARR_URL:-}
+      - SONARR_API_KEY=${SONARR_API_KEY:-}
+      - SABNZBD_URL=${SABNZBD_URL:-}
+      - SABNZBD_API_KEY=${SABNZBD_API_KEY:-}
+      - SEERR_URL=${SEERR_URL:-}
+      - SEERR_API_KEY=${SEERR_API_KEY:-}
+      - MAINTAINERR_URL=${MAINTAINERR_URL:-}
+      - NOTIFY_WEBHOOK_URL=${NOTIFY_WEBHOOK_URL:-}
+      - NOTIFY_FORMAT=${NOTIFY_FORMAT:-generic}
+      - SERVICE_ALERT_FAIL_THRESHOLD=${SERVICE_ALERT_FAIL_THRESHOLD:-0}
+      - POLL_INTERVAL_ACTIVE=${POLL_INTERVAL_ACTIVE:-5.0}
+      - POLL_INTERVAL_IDLE=${POLL_INTERVAL_IDLE:-15.0}
+      - STORAGE_STAGE1_TRIGGER_PCT=${STORAGE_STAGE1_TRIGGER_PCT:-80.0}
+      - STORAGE_STAGE1_TARGET_PCT=${STORAGE_STAGE1_TARGET_PCT:-75.0}
+      - STORAGE_STAGE2_TRIGGER_PCT=${STORAGE_STAGE2_TRIGGER_PCT:-90.0}
+      - STORAGE_STAGE2_TARGET_PCT=${STORAGE_STAGE2_TARGET_PCT:-85.0}
+      - STORAGE_STAGE2_MIN_AGE_HOURS=${STORAGE_STAGE2_MIN_AGE_HOURS:-24.0}
+      - STORAGE_STAGE3_TRIGGER_PCT=${STORAGE_STAGE3_TRIGGER_PCT:-95.0}
+      - STORAGE_STAGE3_TARGET_PCT=${STORAGE_STAGE3_TARGET_PCT:-92.0}
+      - RETENTION_MIN_DAYS=${RETENTION_MIN_DAYS:-60}
+      - RETENTION_INACTIVE_WATCH_DAYS=${RETENTION_INACTIVE_WATCH_DAYS:-60}
+      - SAB_THROTTLE_ENABLED=${SAB_THROTTLE_ENABLED:-false}
+      - SAB_THROTTLE_MODERATE_LIMIT=${SAB_THROTTLE_MODERATE_LIMIT:-25M}
+      - SAB_THROTTLE_HEAVY_LIMIT=${SAB_THROTTLE_HEAVY_LIMIT:-10M}
+    volumes:
+      - ${DATA_ROOT:-./runtime/data}:/data:rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:ro,rslave
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: ${MEDIA_SYNC_MEM_LIMIT:-128m}
+          cpus: "${MEDIA_SYNC_CPUS:-0.5}"
+        reservations:
+          memory: ${MEDIA_SYNC_MEM_RESERVATION:-32m}
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import time, sys; sys.exit(0 if time.time() - float(open('/tmp/media_sync_heartbeat').read()) < 60 else 1)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     logging: *default-logging
 
   # ============================================================================
@@ -275,7 +686,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      # Only restart containers explicitly carrying label `autoheal=true`.
       - AUTOHEAL_CONTAINER_LABEL=autoheal
       - AUTOHEAL_INTERVAL=30
       - AUTOHEAL_START_PERIOD=120

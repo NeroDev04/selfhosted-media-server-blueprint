@@ -1,19 +1,29 @@
-# Third-Party Notices
+# Third-Party Notices & Upstream Links
 
-This repository **does not bundle third-party binaries, themes, patches, or container images**.
+This repository **does not bundle third-party binaries, themes, UI patches, quality-profile YAMLs, or container images**.
 
-The following external components are referenced solely by name/image tag in `docker-compose.yml`, `compose/*.yml`, or documentation. When pulled and used, each component remains subject to its respective upstream license:
+The following external projects are referenced solely by name/image tag in `docker-compose.yml`, `compose/*.yml`, or documentation. When pulled and used, each remains subject to its own upstream license. Verify exact license terms directly in each upstream repository before redistributing images or deploying commercially:
 
-- **Jellyfin (`linuxserver/jellyfin` / Jellyfin Project)** — media server container (not bundled)
-- **Beszel (`henrygd/beszel`, `henrygd/beszel-agent`)** — optional monitoring (not bundled)
-- **Dozzle (`amir20/dozzle`)** — optional log viewer (not bundled)
-- **Socket Proxy (`wollomatic/socket-proxy`)** — optional read-only Docker socket proxy (not bundled)
-- **Diun (`crazymax/diun`)** — optional update notification service (not bundled)
-- **Autoheal (`willfarrell/autoheal`)** — optional container restart helper (not bundled)
-- **Cloudflared (`cloudflare/cloudflared`)** — optional tunnel client (not bundled)
-- **Tailscale (`tailscale/tailscale`)** — optional VPN client (not bundled)
-- **code-server (`linuxserver/code-server`)** — optional browser IDE (not bundled)
-- **Python Alpine (`python:3.12-alpine`)** — optional runtime image for the thermal limiter (not bundled)
-- **Optional locally installed CLI tools:** Docker / Docker Compose, `ffmpeg`/`ffprobe`, `rclone`
+| Project | Image Reference | Official Documentation |
+| :--- | :--- | :--- |
+| Jellyfin (LinuxServer) | `lscr.io/linuxserver/jellyfin` | https://jellyfin.org/docs/ |
+| SABnzbd (LinuxServer) | `lscr.io/linuxserver/sabnzbd` | https://sabnzbd.org/wiki/ |
+| Prowlarr (LinuxServer) | `lscr.io/linuxserver/prowlarr` | https://wiki.servarr.com/prowlarr |
+| Radarr (LinuxServer) | `lscr.io/linuxserver/radarr` | https://wiki.servarr.com/radarr |
+| Sonarr (LinuxServer) | `lscr.io/linuxserver/sonarr` | https://wiki.servarr.com/sonarr |
+| Bazarr (LinuxServer) | `lscr.io/linuxserver/bazarr` | https://wiki.bazarr.media/ |
+| Seerr | `ghcr.io/seerr-team/seerr` | https://docs.seerr.dev/ |
+| Maintainerr | `ghcr.io/maintainerr/maintainerr` | https://docs.maintainerr.info/ |
+| Recyclarr | `ghcr.io/recyclarr/recyclarr` | https://recyclarr.dev/ |
+| Beszel & Agent | `henrygd/beszel`, `henrygd/beszel-agent` | https://beszel.dev/ |
+| Dozzle | `amir20/dozzle` | https://dozzle.dev/ |
+| Socket Proxy | `wollomatic/socket-proxy` | https://github.com/wollomatic/socket-proxy |
+| Diun | `crazymax/diun` | https://crazymax.dev/diun/ |
+| Autoheal | `willfarrell/autoheal` | https://github.com/willfarrell/docker-autoheal |
+| Cloudflared | `cloudflare/cloudflared` | https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/ |
+| Tailscale | `tailscale/tailscale` | https://tailscale.com/kb/ |
+| code-server (LinuxServer) | `lscr.io/linuxserver/code-server` | https://coder.com/docs/code-server |
+| Python Alpine | `python:3.12-alpine` | https://hub.docker.com/_/python |
 
-Exact upstream license texts are not embedded here and are explicitly **not assumed**. Verify the license terms directly in each upstream repository if you redistribute images or deploy commercially.
+Optional locally installed CLI tools (not bundled): Docker / Docker Compose, `ffmpeg`/`ffprobe`, `rclone`.
+Exact upstream license texts are not embedded here and are explicitly **not assumed**.

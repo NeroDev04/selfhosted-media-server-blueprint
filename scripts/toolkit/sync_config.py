@@ -1,0 +1,267 @@
+"""Environment-driven configuration for the generic media management daemon.
+
+All defaults are fail-closed and non-destructive:
+  - dry_run defaults to True (mutating actions require explicit opt-in).
+  - retention_delete_enabled defaults to False (proposal-only mode).
+  - stage3_delete_favorites defaults to False.
+  - All external service URLs and API keys default to empty (disabled).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+
+
+def env_str(key: str, default: str = "") -> str:
+    value = os.getenv(key)
+    return value.strip() if value and value.strip() else default
+
+
+def env_bool(key: str, default: bool = False) -> bool:
+    raw = env_str(key).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def env_float(key: str, default: float) -> float:
+    raw = env_str(key)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def env_int(key: str, default: int, *, min_val: int = 0, max_val: int = 100000) -> int:
+    raw = env_str(key)
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, int(raw)))
+    except ValueError:
+        return default
+
+
+def env_csv_frozenset(key: str, default: frozenset[str]) -> frozenset[str]:
+    raw = env_str(key)
+    if not raw:
+        return default
+    items = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return frozenset(items) if items else default
+
+
+DEFAULT_PROTECTED_TAGS: frozenset[str] = frozenset(
+    {
+        "keep",
+        "permanent",
+        "protected",
+        "fav",
+        "favorite",
+        "favorit",
+        "dnd",
+        "pinned",
+        "save",
+        "archive",
+        "archiv",
+        "important",
+        "retain",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SyncSettings:
+    # Optional service endpoints and credentials (empty = integration disabled)
+    jellyfin_url: str = ""
+    jellyfin_key: str = ""
+    radarr_url: str = ""
+    radarr_key: str = ""
+    sonarr_url: str = ""
+    sonarr_key: str = ""
+    sabnzbd_url: str = ""
+    sabnzbd_key: str = ""
+    seerr_url: str = ""
+    seerr_key: str = ""
+    maintainerr_url: str = ""
+    notify_webhook_url: str = ""
+    notify_format: str = "generic"
+    service_alert_fail_threshold: int = 0
+
+    # Storage & runtime paths
+    data_dir: str = "./runtime/data"
+    media_dir: str = "./runtime/media"
+    downloads_dir: str = ""
+    canary_name: str = ".mount_ok"
+    require_separate_device: bool = True
+    heartbeat_file: str = "/tmp/media_sync_heartbeat"
+    state_file: str = "./runtime/data/media_sync_state.json"
+
+    # Safety & operational gates (safe defaults!)
+    dry_run: bool = True
+    retention_delete_enabled: bool = False
+    stage3_delete_favorites: bool = False
+    require_ffprobe: bool = False
+
+    # Polling & cadence (seconds)
+    poll_interval_active: float = 5.0
+    poll_interval_idle: float = 15.0
+    auto_import_settle_sec: float = 90.0
+    force_import_settle_sec: float = 15.0
+    fatal_grace_sec: float = 60.0
+    stuck_deadman_sec: float = 900.0
+    missing_min_cycles: int = 5
+    missing_min_sec: float = 300.0
+    queue_cadence_sec: float = 15.0
+    consistency_cadence_sec: float = 120.0
+    retention_cadence_sec: float = 300.0
+    card_dedup_ttl_sec: float = 600.0
+
+    # Retry circuit breaker
+    retry_max_attempts: int = 3
+    retry_cooldown_sec: float = 600.0
+    retry_lockout_sec: float = 6 * 3600.0
+    retry_long_lockout_sec: float = 24 * 3600.0
+
+    # 3-stage storage thresholds (hysteresis)
+    storage_stage1_trigger_pct: float = 80.0
+    storage_stage1_target_pct: float = 75.0
+    storage_stage2_trigger_pct: float = 90.0
+    storage_stage2_target_pct: float = 85.0
+    storage_stage2_min_age_hours: float = 24.0
+    storage_stage3_trigger_pct: float = 95.0
+    storage_stage3_target_pct: float = 92.0
+    retention_min_days: int = 60
+    inactive_watch_days: int = 60
+    ssd_emergency_free_gb: float = 30.0
+
+    # Optional dynamic downloader throttling (disabled by default)
+    sab_throttle_enabled: bool = False
+    sab_throttle_moderate_limit: str = "25M"
+    sab_throttle_heavy_limit: str = "10M"
+    throttle_cpu_high: float = 80.0
+    throttle_cpu_low: float = 60.0
+    throttle_cpu_critical: float = 90.0
+    throttle_iowait_high: float = 25.0
+    throttle_iowait_critical: float = 40.0
+    extra_local_cidrs: tuple[str, ...] = ()
+
+    # Protected tags & excluded service usernames (no hardcoded personal names)
+    protected_tags: frozenset[str] = DEFAULT_PROTECTED_TAGS
+    service_usernames: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_env(cls) -> SyncSettings:
+        raw_cidrs = env_str("MEDIA_SYNC_LOCAL_CIDRS")
+        cidrs = tuple(c.strip() for c in raw_cidrs.split(",") if c.strip())
+        return cls(
+            jellyfin_url=env_str("JELLYFIN_URL"),
+            jellyfin_key=env_str("JELLYFIN_API_KEY"),
+            radarr_url=env_str("RADARR_URL"),
+            radarr_key=env_str("RADARR_API_KEY"),
+            sonarr_url=env_str("SONARR_URL"),
+            sonarr_key=env_str("SONARR_API_KEY"),
+            sabnzbd_url=env_str("SABNZBD_URL"),
+            sabnzbd_key=env_str("SABNZBD_API_KEY"),
+            seerr_url=env_str("SEERR_URL"),
+            seerr_key=env_str("SEERR_API_KEY"),
+            maintainerr_url=env_str("MAINTAINERR_URL"),
+            notify_webhook_url=env_str("NOTIFY_WEBHOOK_URL"),
+            notify_format=env_str("NOTIFY_FORMAT", "generic").lower(),
+            service_alert_fail_threshold=env_int("SERVICE_ALERT_FAIL_THRESHOLD", 0, min_val=0, max_val=100),
+            data_dir=env_str("DATA_ROOT", "./runtime/data"),
+            media_dir=env_str("MEDIA_DIR", "./runtime/media"),
+            downloads_dir=env_str("MEDIA_SYNC_DOWNLOADS_DIR", ""),
+            canary_name=env_str("MOUNT_GUARD_CANARY_NAME", ".mount_ok"),
+            require_separate_device=env_bool("MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE", True),
+            heartbeat_file=env_str("MEDIA_SYNC_HEARTBEAT_FILE", "/tmp/media_sync_heartbeat"),
+            state_file=env_str("MEDIA_SYNC_STATE_FILE", "./runtime/data/media_sync_state.json"),
+            dry_run=env_bool("MEDIA_SYNC_DRY_RUN", True),
+            retention_delete_enabled=env_bool("MEDIA_SYNC_RETENTION_DELETE_ENABLED", False),
+            stage3_delete_favorites=env_bool("MEDIA_SYNC_STAGE3_DELETE_FAVORITES", False),
+            require_ffprobe=env_bool("MEDIA_SYNC_REQUIRE_FFPROBE", False),
+            poll_interval_active=env_float("POLL_INTERVAL_ACTIVE", 5.0),
+            poll_interval_idle=env_float("POLL_INTERVAL_IDLE", 15.0),
+            auto_import_settle_sec=env_float("AUTO_IMPORT_SETTLE_SEC", 90.0),
+            force_import_settle_sec=env_float("FORCE_IMPORT_SETTLE_SEC", 15.0),
+            fatal_grace_sec=env_float("MEDIA_SYNC_FATAL_GRACE_SEC", 60.0),
+            stuck_deadman_sec=env_float("MEDIA_SYNC_STUCK_DEADMAN_SEC", 900.0),
+            missing_min_cycles=env_int("MEDIA_SYNC_MISSING_MIN_CYCLES", 5, min_val=1, max_val=100),
+            missing_min_sec=env_float("MEDIA_SYNC_MISSING_MIN_SEC", 300.0),
+            queue_cadence_sec=env_float("MEDIA_SYNC_QUEUE_CADENCE_SEC", 15.0),
+            consistency_cadence_sec=env_float("MEDIA_SYNC_CONSISTENCY_CADENCE_SEC", 120.0),
+            retention_cadence_sec=env_float("MEDIA_SYNC_RETENTION_CADENCE_SEC", 300.0),
+            card_dedup_ttl_sec=env_float("MEDIA_SYNC_CARD_DEDUP_TTL_SEC", 600.0),
+            retry_max_attempts=env_int("MEDIA_SYNC_RETRY_MAX_ATTEMPTS", 3, min_val=1, max_val=20),
+            retry_cooldown_sec=env_float("MEDIA_SYNC_RETRY_COOLDOWN_SEC", 600.0),
+            retry_lockout_sec=env_float("MEDIA_SYNC_RETRY_LOCKOUT_SEC", 6 * 3600.0),
+            retry_long_lockout_sec=env_float("MEDIA_SYNC_RETRY_LONG_LOCKOUT_SEC", 24 * 3600.0),
+            storage_stage1_trigger_pct=env_float("STORAGE_STAGE1_TRIGGER_PCT", 80.0),
+            storage_stage1_target_pct=env_float("STORAGE_STAGE1_TARGET_PCT", 75.0),
+            storage_stage2_trigger_pct=env_float("STORAGE_STAGE2_TRIGGER_PCT", 90.0),
+            storage_stage2_target_pct=env_float("STORAGE_STAGE2_TARGET_PCT", 85.0),
+            storage_stage2_min_age_hours=env_float("STORAGE_STAGE2_MIN_AGE_HOURS", 24.0),
+            storage_stage3_trigger_pct=env_float("STORAGE_STAGE3_TRIGGER_PCT", 95.0),
+            storage_stage3_target_pct=env_float("STORAGE_STAGE3_TARGET_PCT", 92.0),
+            retention_min_days=env_int("RETENTION_MIN_DAYS", 60, min_val=0, max_val=3650),
+            inactive_watch_days=env_int("RETENTION_INACTIVE_WATCH_DAYS", 60, min_val=0, max_val=3650),
+            ssd_emergency_free_gb=env_float("SSD_EMERGENCY_FREE_GB", 30.0),
+            sab_throttle_enabled=env_bool("SAB_THROTTLE_ENABLED", False),
+            sab_throttle_moderate_limit=env_str("SAB_THROTTLE_MODERATE_LIMIT", "25M"),
+            sab_throttle_heavy_limit=env_str("SAB_THROTTLE_HEAVY_LIMIT", "10M"),
+            throttle_cpu_high=env_float("THROTTLE_CPU_HIGH", 80.0),
+            throttle_cpu_low=env_float("THROTTLE_CPU_LOW", 60.0),
+            throttle_cpu_critical=env_float("THROTTLE_CPU_CRITICAL", 90.0),
+            throttle_iowait_high=env_float("THROTTLE_IOWAIT_HIGH", 25.0),
+            throttle_iowait_critical=env_float("THROTTLE_IOWAIT_CRITICAL", 40.0),
+            extra_local_cidrs=cidrs,
+            protected_tags=env_csv_frozenset("MEDIA_SYNC_PROTECTED_TAGS", DEFAULT_PROTECTED_TAGS),
+            service_usernames=env_csv_frozenset("MEDIA_SYNC_SERVICE_USERS", frozenset()),
+        )
+
+    def validate(self) -> list[str]:
+        """Validate configuration invariants; return list of human-readable errors."""
+        errors: list[str] = []
+        if self.poll_interval_active <= 0 or self.poll_interval_idle < self.poll_interval_active:
+            errors.append("Polling intervals must satisfy 0 < POLL_INTERVAL_ACTIVE <= POLL_INTERVAL_IDLE.")
+        if self.notify_format not in ("generic", "discord"):
+            errors.append("NOTIFY_FORMAT must be 'generic' or 'discord'.")
+
+        stages = [
+            ("stage1", self.storage_stage1_target_pct, self.storage_stage1_trigger_pct),
+            ("stage2", self.storage_stage2_target_pct, self.storage_stage2_trigger_pct),
+            ("stage3", self.storage_stage3_target_pct, self.storage_stage3_trigger_pct),
+        ]
+        for name, target, trigger in stages:
+            if not (0.0 < target < trigger <= 100.0):
+                errors.append(f"Invalid storage hysteresis for {name}: require 0 < target ({target}) < trigger ({trigger}) <= 100.")
+        if not (self.storage_stage1_trigger_pct < self.storage_stage2_trigger_pct < self.storage_stage3_trigger_pct):
+            errors.append("Storage trigger percentages must strictly increase across stages 1, 2, and 3.")
+        if not (self.throttle_cpu_low < self.throttle_cpu_high <= self.throttle_cpu_critical <= 100.0):
+            errors.append("CPU throttle thresholds must satisfy low < high <= critical <= 100.")
+        if not (0.0 <= self.throttle_iowait_high <= self.throttle_iowait_critical <= 100.0):
+            errors.append("I/O wait throttle thresholds must satisfy 0 <= high <= critical <= 100.")
+        return errors
+
+    def configured_services(self) -> list[str]:
+        """Return names of services with sufficient URL/key configuration."""
+        out: list[str] = []
+        if self.jellyfin_url and self.jellyfin_key:
+            out.append("jellyfin")
+        if self.radarr_url and self.radarr_key:
+            out.append("radarr")
+        if self.sonarr_url and self.sonarr_key:
+            out.append("sonarr")
+        if self.sabnzbd_url and self.sabnzbd_key:
+            out.append("sabnzbd")
+        if self.seerr_url and self.seerr_key:
+            out.append("seerr")
+        if self.maintainerr_url:
+            out.append("maintainerr")
+        return out

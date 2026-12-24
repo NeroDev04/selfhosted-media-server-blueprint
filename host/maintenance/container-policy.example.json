@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "container_auto_updates": false,
   "timezone": "UTC",
   "registry_arch": "auto",
@@ -26,7 +26,9 @@
     "require_jellyfin_idle": false
   },
   "excluded_update_tokens": [
-    "code-server"
+    "code-server",
+    "media-sync",
+    "recyclarr"
   ],
   "services": {
     "jellyfin": {
@@ -35,6 +37,60 @@
       "hub_repo": "linuxserver/jellyfin",
       "compose_prefix": "lscr.io/linuxserver/jellyfin:",
       "reason": "Review database migrations, plugin compatibility, and hardware transcoding before upgrading."
+    },
+    "sabnzbd": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/sabnzbd",
+      "compose_prefix": "lscr.io/linuxserver/sabnzbd:"
+    },
+    "prowlarr": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/prowlarr",
+      "compose_prefix": "lscr.io/linuxserver/prowlarr:"
+    },
+    "radarr": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/radarr",
+      "compose_prefix": "lscr.io/linuxserver/radarr:"
+    },
+    "sonarr": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/sonarr",
+      "compose_prefix": "lscr.io/linuxserver/sonarr:"
+    },
+    "bazarr": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/bazarr",
+      "compose_prefix": "lscr.io/linuxserver/bazarr:"
+    },
+    "seerr": {
+      "policy": "notify_only",
+      "registry": "ghcr",
+      "hub_repo": "seerr-team/seerr",
+      "compose_prefix": "ghcr.io/seerr-team/seerr:"
+    },
+    "maintainerr": {
+      "policy": "notify_only",
+      "registry": "ghcr",
+      "hub_repo": "maintainerr/maintainerr",
+      "compose_prefix": "ghcr.io/maintainerr/maintainerr:",
+      "reason": "Review retention rule behavior before upgrading."
+    },
+    "recyclarr": {
+      "policy": "tools_stopped",
+      "registry": "ghcr",
+      "hub_repo": "recyclarr/recyclarr",
+      "compose_prefix": "ghcr.io/recyclarr/recyclarr:",
+      "reason": "One-shot optional profile; never auto-start or auto-update."
+    },
+    "media-sync": {
+      "policy": "local_build",
+      "reason": "Built locally from compose/media-sync.Dockerfile."
     },
     "beszel": {
       "policy": "notify_only",

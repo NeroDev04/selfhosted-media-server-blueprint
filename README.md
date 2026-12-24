@@ -3,7 +3,7 @@
 [![CI](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/ci.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/ci.yml)
 
 > [!WARNING]
-> **Public Beta (`v0.2.0-beta.3`):** Automated CI verifies **44 unit/integration tests**, **Docker Compose validation** (base stack, all 12 optional profiles, and all 4 overlays), **ShellCheck**, isolated **`media-sync` container builds/smoke tests** (with and without `INSTALL_FFMPEG=true`), and a **clean-host single-tier E2E smoke test** (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` with synthetic media, fail-closed mount guard, loopback-only ports, read-only `/data/media`, `healthcheck.py`, and live SQLite backup/restore). **Two-tier separate-disk mounting, `arm64`, GPU passthrough, remaining optional profiles, and live API integrations remain untested at runtime.** Start in an isolated test environment with synthetic media, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and never commit real secrets or filled `.env` files to the repository.
+> **Public Beta (`v0.2.0-beta.3`):** Automated CI verifies unit/integration tests, **Docker Compose validation** (base stack, all 13 optional profiles, and all 4 overlays), **ShellCheck**, isolated **`media-sync` container builds/smoke tests** (with and without `INSTALL_FFMPEG=true`), and a **clean-host single-tier E2E smoke test** (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` with synthetic media, fail-closed mount guard, loopback-only ports, read-only `/data/media`, `healthcheck.py`, and live SQLite backup/restore). **Two-tier E2E verification, `arm64`, GPU passthrough, remaining optional profiles, and live API integrations are noted honestly in [ARCHITECTURE.md](ARCHITECTURE.md).** Start in an isolated test environment with synthetic media, keep dry-run defaults enabled (`MEDIA_SYNC_DRY_RUN=true`, `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `BIND_ADDRESS=127.0.0.1`), and never commit real secrets or filled `.env` files to the repository.
 
 Modular, hardware-independent, secure-by-default Docker Compose and operations blueprint for running a self-hosted media server and optional authorized media-management workflows (including user-configured, lawful Usenet setups).
 
@@ -12,13 +12,13 @@ Modular, hardware-independent, secure-by-default Docker Compose and operations b
 
 ## Easy First-Run Path
 
-1. **Preview your host and generate a safe `.env` (dry-run by default):**
+1. **Preview your host and generate a safe `.env` (dry-run by default; auto-detects RAM/CPU tier & Single-/Two-Tier storage):**
    ```bash
    python3 scripts/setup_wizard.py
    # After reviewing the summary, write .env (mode 0600, all secrets empty):
    python3 scripts/setup_wizard.py --write-env
    ```
-   Prefer manual setup? See [QUICKSTART.md](QUICKSTART.md). For service wiring, storage layout, LAN/proxy access, and upgrade/rollback steps after startup, see [FIRST_RUN.md](FIRST_RUN.md). Prefer optional AI-assisted planning without sharing secrets? See [AI_SETUP.md](AI_SETUP.md).
+   After starting your stack and entering local API keys in `.env`, you can preview automated Radarr/Sonarr wiring with `python3 scripts/bootstrap_stack.py --loopback --dry-run` (`--apply` opts in). Prefer manual setup? See [QUICKSTART.md](QUICKSTART.md). For service wiring, storage layout, LAN/Caddy proxy setup, Recyclarr starter docs, and upgrade/rollback steps, see [FIRST_RUN.md](FIRST_RUN.md). Prefer optional AI-assisted planning without sharing secrets? See [AI_SETUP.md](AI_SETUP.md).
 2. **Validate tests and Compose configuration:**
    ```bash
    ./scripts/run_tests.sh

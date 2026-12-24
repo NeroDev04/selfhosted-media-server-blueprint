@@ -13,6 +13,7 @@ on:
       - scripts/media_sync.py
       - scripts/setup_wizard.py
       - scripts/setup_host.sh
+      - scripts/bootstrap_stack.py
       - scripts/healthcheck.py
       - .github/workflows/e2e-clean-host.yml
   pull_request:
@@ -25,6 +26,7 @@ on:
       - scripts/media_sync.py
       - scripts/setup_wizard.py
       - scripts/setup_host.sh
+      - scripts/bootstrap_stack.py
       - scripts/healthcheck.py
       - .github/workflows/e2e-clean-host.yml
 
@@ -170,6 +172,9 @@ jobs:
           print("MEDIA_SYNC_E2E_OK", {"mount_ok": d["mount_ok"], "dry_run": d["dry_run"], "retention": d["retention"], "errors": d["errors"]})
           ' "$E2E_ROOT/ms_once.json"
 
+          # Verify bootstrap_stack.py dry-run behaves cleanly with empty API keys
+          python3 scripts/bootstrap_stack.py --env-file "$E2E_ROOT/.env" --loopback --dry-run
+
           # Read-only healthcheck against all live loopback endpoints
           python3 scripts/healthcheck.py \
             --data-dir "$E2E_ROOT/data" \
@@ -220,3 +225,80 @@ jobs:
               down -v --remove-orphans || true
           fi
           rm -rf "$E2E_ROOT" "$RESTORE_ROOT"
+
+  e2e-two-tier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TWO_TIER_ROOT: /tmp/blueprint-e2e-2t
+      LOOP_IMG: /tmp/blueprint-media.ext4
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Mount synthetic separate ext4 device and verify Two-Tier guard
+        run: |
+          mkdir -p "$TWO_TIER_ROOT/data" "$TWO_TIER_ROOT/media" "$TWO_TIER_ROOT/config" "$TWO_TIER_ROOT/transcode" "$TWO_TIER_ROOT/backups"
+          truncate -s 200M "$LOOP_IMG"
+          mkfs.ext4 -q -F "$LOOP_IMG"
+          sudo mount -o loop "$LOOP_IMG" "$TWO_TIER_ROOT/media"
+          sudo chown "$(id -u):$(id -g)" "$TWO_TIER_ROOT/media"
+
+          # Verify setup_wizard auto-detects separate device IDs!
+          python3 scripts/setup_wizard.py \
+            --non-interactive --yes --write-env \
+            --env-output "$TWO_TIER_ROOT/.env" \
+            --config-dir "$TWO_TIER_ROOT/config" \
+            --data-root "$TWO_TIER_ROOT/data" \
+            --media-dir "$TWO_TIER_ROOT/media" \
+            --transcode-dir "$TWO_TIER_ROOT/transcode" \
+            --backup-dir "$TWO_TIER_ROOT/backups" \
+            --profiles automation
+          grep -q '^MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true$' "$TWO_TIER_ROOT/.env"
+
+          CONFIG_DIR="$TWO_TIER_ROOT/config" \
+          DATA_ROOT="$TWO_TIER_ROOT/data" \
+          MEDIA_DIR="$TWO_TIER_ROOT/media" \
+          TRANSCODE_DIR="$TWO_TIER_ROOT/transcode" \
+          BACKUP_DIR="$TWO_TIER_ROOT/backups" \
+            ./scripts/setup_host.sh --apply --profiles automation
+
+          touch "$TWO_TIER_ROOT/data/.mount_ok" "$TWO_TIER_ROOT/media/.mount_ok"
+          docker compose -f docker-compose.yml --env-file "$TWO_TIER_ROOT/.env" --profile automation up -d --build jellyfin media-sync
+
+          for attempt in $(seq 1 36); do
+            OUT="$(docker compose -f docker-compose.yml --env-file "$TWO_TIER_ROOT/.env" --profile automation ps --format json)"
+            RES="$(python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          by = {r.get("Service"): r.get("Health") or r.get("State") for r in rows}
+          print("ALL_HEALTHY" if by.get("jellyfin") == "healthy" and by.get("media-sync") == "healthy" else str(by))
+          ' "$OUT")"
+            echo "[${attempt}/36] $RES"
+            if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
+            if [ "$attempt" -eq 36 ]; then
+              docker compose -f docker-compose.yml --env-file "$TWO_TIER_ROOT/.env" --profile automation logs --tail 40
+              exit 1
+            fi
+            sleep 5
+          done
+
+          python3 scripts/healthcheck.py \
+            --data-dir "$TWO_TIER_ROOT/data" \
+            --media-dir "$TWO_TIER_ROOT/media" \
+            --jellyfin-url http://127.0.0.1:8096
+
+      - name: Teardown Two-Tier stack and unmount loop device
+        if: always()
+        run: |
+          if [ -f "$TWO_TIER_ROOT/.env" ]; then
+            docker compose -f docker-compose.yml --env-file "$TWO_TIER_ROOT/.env" --profile automation down -v --remove-orphans || true
+          fi
+          sudo umount "$TWO_TIER_ROOT/media" 2>/dev/null || true
+          rm -rf "$TWO_TIER_ROOT" "$LOOP_IMG"

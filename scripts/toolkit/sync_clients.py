@@ -84,6 +84,21 @@ class JellyfinApiClient(_BaseClient):
             return data["Items"]
         return None
 
+    def user_favorites(self, user_id: str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode(
+            {
+                "Recursive": "true",
+                "Filters": "IsFavorite",
+                "IncludeItemTypes": "Movie,Series",
+                "Fields": "ProviderIds",
+            }
+        )
+        safe_uid = urllib.parse.quote(user_id, safe="")
+        data = self._get(f"/Users/{safe_uid}/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
 
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""
@@ -125,6 +140,85 @@ class ArrApiClient(_BaseClient):
         status, _, err = self.http.request(
             "DELETE",
             f"{self.base_url}{endpoint}",
+            headers=self._headers(),
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def post_command(self, payload: dict[str, Any], *, timeout: float = 10.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/api/v3/command",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=payload,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def ensure_tag(self, label: str, *, timeout: float = 8.0) -> Optional[int]:
+        if not self.configured or not label.strip():
+            return None
+        existing = self.tags(timeout=timeout)
+        if existing is None:
+            return None
+        target = label.strip().lower()
+        for tid, tlabel in existing.items():
+            if tlabel.strip().lower() == target:
+                return tid
+        status, payload, err = self.http.request(
+            "POST",
+            f"{self.base_url}/api/v3/tag",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data={"label": target},
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        if err is None and status is not None and 200 <= status < 300 and isinstance(payload, dict) and "id" in payload:
+            return int(payload["id"])
+        return None
+
+    def update_item(self, endpoint: str, item: dict[str, Any], *, timeout: float = 10.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "PUT",
+            f"{self.base_url}{endpoint}",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=item,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def remove_queue_item(
+        self,
+        queue_id: int | str,
+        *,
+        blocklist: bool = True,
+        skip_redownload: bool = False,
+        timeout: float = 8.0,
+    ) -> bool:
+        if not self.configured:
+            return False
+        qs = urllib.parse.urlencode(
+            {
+                "removeFromClient": "true",
+                "blocklist": "true" if blocklist else "false",
+                "skipRedownload": "true" if skip_redownload else "false",
+            }
+        )
+        safe_id = urllib.parse.quote(str(queue_id), safe="")
+        status, _, err = self.http.request(
+            "DELETE",
+            f"{self.base_url}/api/v3/queue/{safe_id}?{qs}",
             headers=self._headers(),
             timeout=timeout,
             service=self.service,
@@ -190,6 +284,20 @@ class RequestClient(_BaseClient):
             return data["results"]
         return None
 
+    def retry_request(self, request_id: int | str, *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        safe_id = urllib.parse.quote(str(request_id), safe="")
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/api/v1/request/{safe_id}/retry",
+            headers={"X-Api-Key": self.api_key},
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
 
 class MaintainerrClient:
     """Read-only client for Maintainerr app status and exclusion lists."""
@@ -219,3 +327,17 @@ class MaintainerrClient:
         if err is not None or status is None or status >= 400:
             return None
         return payload if isinstance(payload, list) else None
+
+    def add_exclusion(self, payload: dict[str, Any], *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/api/exclusions",
+            headers={"Content-Type": "application/json"},
+            data=payload,
+            timeout=timeout,
+            service="maintainerr",
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300

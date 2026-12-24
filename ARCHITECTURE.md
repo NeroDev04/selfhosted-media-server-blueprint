@@ -11,7 +11,7 @@
 ## Repository Layout
 
 ```text
-docker-compose.yml                Core Jellyfin + 12 modular opt-in profiles
+docker-compose.yml                Core Jellyfin + 13 modular opt-in profiles (20 services)
 compose/
   media-sync.Dockerfile           Minimal stdlib-only container build for media-sync
   gpu-intel.yml                   Optional Intel VA-API/QSV overlay (syntax checked)
@@ -19,7 +19,8 @@ compose/
   gpu-nvidia.yml                  Optional NVIDIA example overlay (untested)
   thermal-linux-example.yml       Optional Linux cpufreq/hwmon thermal limiter
 scripts/
-  setup_wizard.py                 Guided English setup wizard (dry-run default)
+  setup_wizard.py                 Guided English setup wizard (dry-run, auto-sizing, device detection)
+  bootstrap_stack.py              Optional local API wiring helper (dry-run default, no indexers)
   media_sync.py                   Modular media management daemon (dry-run default)
   require_mount_entrypoint.sh     Fail-closed mount & canary guard
   backup_configs.sh               Online SQLite backup + optional mirror/rclone
@@ -46,9 +47,10 @@ scripts/
     sync_cards.py                 Neutral event/progress cards, Markdown, dedup tracker
     sync_media_ops.py             Claims, retry breaker, queue classifier, consistency, debounce
     sync_retention.py             Fail-closed 3-stage hysteresis retention planner
+    sync_tasks.py                 8 opt-in task loops (all default false + triple opt-in) + Markdown summary
     sync_queue.py                 Throttle hysteresis, /proc/stat load, tuning diff, access audit
 host/                             Commented OS templates (never auto-installed)
-templates/                        Optional container init wrapper example
+templates/                        Optional Caddy, Recyclarr starter, and init wrapper examples
 tests/                            Isolated tests with synthetic fixtures only
 ```
 
@@ -80,8 +82,9 @@ tests/                            Isolated tests with synthetic fixtures only
 | Linux `x86_64` | Full isolated unit/integration suite & `docker compose config` passed |
 | Python `3.12.3` (stdlib only) | Executed & tested |
 | GNU Bash `5.2.21` / `sh` | Executed & tested |
-| Docker Compose `v2.40.3` | Base + all 12 profiles + all 4 overlays validated |
-| All 19 pinned image tags/digests | Verified read-only via Docker Hub / GHCR APIs (no pulls) |
+| Docker Compose `v2.40.3` | Base + all 13 profiles + all 4 overlays validated |
+| All 20 pinned image tags/digests | Verified read-only via Docker Hub / GHCR APIs (no pulls) |
+| Clean-host single-tier E2E (`ubuntu-latest`) | `jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` healthy; loopback-only; read-only `/data/media`; live SQLite backup/restore |
 | `arm64` / `aarch64` | **Not runtime-tested** (upstream manifests exist for multi-arch tags checked) |
 | macOS / Windows / Podman | **Not tested** (GNU `tar` options & Linux `stat`/sysfs differ) |
 | GPU transcoding overlays | **Syntax checked only** |

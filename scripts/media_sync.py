@@ -71,6 +71,17 @@ from toolkit.sync_queue import (  # noqa: E402
     read_proc_stat,
 )
 from toolkit.sync_retention import plan_retention_actions  # noqa: E402
+from toolkit.sync_tasks import (  # noqa: E402
+    render_pipeline_summary,
+    run_auto_import_task,
+    run_backlog_search_task,
+    run_deletion_sync_task,
+    run_favorite_sync_task,
+    run_maintainerr_guard_task,
+    run_queue_healing_task,
+    run_request_healing_task,
+    run_usenet_cleanup_task,
+)
 
 
 class _Cadence:
@@ -229,6 +240,7 @@ class MediaSyncRuntime:
             "consistency": None,
             "access_audit": None,
             "retention": None,
+            "tasks": {},
             "errors": [],
         }
 
@@ -291,12 +303,14 @@ class MediaSyncRuntime:
             if self.apply_mode and self.sab.configured:
                 self.sab.set_speedlimit(decision.limit)
 
-        # 3. ARR queue health classification (read-only)
+        # 3. ARR queue health classification (read-only) & cached queue data
+        arr_queues: dict[str, Optional[list[dict[str, Any]]]] = {}
         for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
             if not client.configured:
                 continue
             try:
                 records = client.queue()
+                arr_queues[app_name] = records
                 if records is None:
                     summary["errors"].append(f"{app_name}: queue unavailable")
                     continue
@@ -330,14 +344,15 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"{app_name}: {type(exc).__name__}")
 
-        # 4. Failed request retry proposals (read-only)
+        # 4. Failed request retry proposals (read-only) & cached Seerr requests
+        seerr_reqs: Optional[list[dict[str, Any]]] = None
         if self.seerr.configured:
             try:
-                reqs = self.seerr.requests()
-                if reqs is None:
+                seerr_reqs = self.seerr.requests()
+                if seerr_reqs is None:
                     summary["errors"].append("seerr: requests unavailable")
                 else:
-                    summary["request_proposals"] = evaluate_failed_requests(reqs, breaker=self.breaker, now=now)
+                    summary["request_proposals"] = evaluate_failed_requests(seerr_reqs, breaker=self.breaker, now=now)
             except Exception as exc:
                 summary["errors"].append(f"seerr: {type(exc).__name__}")
 
@@ -413,6 +428,141 @@ class MediaSyncRuntime:
                 if plan.pause_downloader and self.apply_mode and self.sab.configured:
                     self.sab.pause()
 
+        # 7. Optional opt-in task loops (all disabled by default; triple opt-in for mutations!)
+        if self.s.enable_auto_import:
+            for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                if not client.configured:
+                    continue
+                try:
+                    summary["tasks"][f"auto_import_{app_name}"] = run_auto_import_task(
+                        app_name=app_name,
+                        client=client,
+                        queue_records=arr_queues.get(app_name),
+                        mount_ok=m_ok,
+                        apply_actions=self.apply_mode,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"auto_import_{app_name}: {type(exc).__name__}")
+
+        if self.s.enable_queue_healing:
+            for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                if not client.configured:
+                    continue
+                try:
+                    summary["tasks"][f"queue_healing_{app_name}"] = run_queue_healing_task(
+                        app_name=app_name,
+                        client=client,
+                        queue_records=arr_queues.get(app_name),
+                        first_seen=self._first_seen_queue,
+                        breaker=self.breaker,
+                        settings=self.s,
+                        now=now,
+                        apply_actions=self.apply_mode,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"queue_healing_{app_name}: {type(exc).__name__}")
+
+        if self.s.enable_backlog_search:
+            for app_name, client, ep in (
+                ("radarr", self.radarr, "/api/v3/movie"),
+                ("sonarr", self.sonarr, "/api/v3/series"),
+            ):
+                if not client.configured:
+                    continue
+                try:
+                    summary["tasks"][f"backlog_search_{app_name}"] = run_backlog_search_task(
+                        app_name=app_name,
+                        client=client,
+                        items=client.library(ep),
+                        breaker=self.breaker,
+                        now=now,
+                        apply_actions=self.apply_mode,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"backlog_search_{app_name}: {type(exc).__name__}")
+
+        if self.s.enable_favorite_sync:
+            try:
+                summary["tasks"]["favorite_sync"] = run_favorite_sync_task(
+                    jellyfin=self.jellyfin,
+                    radarr=self.radarr,
+                    sonarr=self.sonarr,
+                    excluded_usernames=self.s.service_usernames,
+                    favorite_tag=self.s.favorite_tag_name,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"favorite_sync: {type(exc).__name__}")
+
+        if self.s.enable_maintainerr_guard:
+            try:
+                summary["tasks"]["maintainerr_guard"] = run_maintainerr_guard_task(
+                    maintainerr=self.maintainerr,
+                    radarr=self.radarr,
+                    sonarr=self.sonarr,
+                    protected_tags=self.s.protected_tags,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"maintainerr_guard: {type(exc).__name__}")
+
+        if self.s.enable_deletion_sync:
+            try:
+                summary["tasks"]["deletion_sync"] = run_deletion_sync_task(
+                    radarr=self.radarr,
+                    sonarr=self.sonarr,
+                    protected_tags=self.s.protected_tags,
+                    mount_ok=m_ok,
+                    retention_delete_enabled=self.s.retention_delete_enabled,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"deletion_sync: {type(exc).__name__}")
+
+        if self.s.enable_request_healing and self.seerr.configured:
+            try:
+                summary["tasks"]["request_healing"] = run_request_healing_task(
+                    seerr=self.seerr,
+                    requests=seerr_reqs,
+                    breaker=self.breaker,
+                    now=now,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"request_healing: {type(exc).__name__}")
+
+        if self.s.enable_usenet_cleanup:
+            try:
+                active_titles: Optional[set[str]] = set()
+                queues_ok = True
+                if self.sab.configured:
+                    if sab_queue is None:
+                        queues_ok = False
+                    else:
+                        for slot in sab_queue.get("slots") or []:
+                            if isinstance(slot, dict) and slot.get("filename"):
+                                active_titles.add(str(slot["filename"]))
+                for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                    if not client.configured:
+                        continue
+                    recs = arr_queues.get(app_name)
+                    if recs is None:
+                        queues_ok = False
+                    else:
+                        for rec in recs:
+                            if isinstance(rec, dict) and rec.get("title"):
+                                active_titles.add(str(rec["title"]))
+                summary["tasks"]["usenet_cleanup"] = run_usenet_cleanup_task(
+                    downloads_dir=self.s.downloads_dir,
+                    active_titles=active_titles if queues_ok else None,
+                    mount_ok=m_ok,
+                    max_age_hours=self.s.usenet_cleanup_max_age_hours,
+                    now=now,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"usenet_cleanup: {type(exc).__name__}")
+
         self._write_heartbeat()
         self._save_state()
         return summary
@@ -452,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Opt-in: allow mutating actions (also requires MEDIA_SYNC_DRY_RUN=false).")
     parser.add_argument("--config-check", action="store_true", help="Validate environment settings and exit.")
     parser.add_argument("--mock-demo", action="store_true", help="Print synthetic event/progress cards and exit.")
+    parser.add_argument("--pipeline-markdown", action="store_true", help="With --once, output neutral Markdown summary instead of JSON.")
     parser.add_argument("--lock-file", type=Path, default=Path("/tmp/media_sync.lock"))
     args = parser.parse_args(argv)
 
@@ -486,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
 
         runtime = MediaSyncRuntime(settings, apply=apply_effective)
         if args.once:
-            print(json.dumps(runtime.run_cycle(force_all=True), indent=2))
+            res = runtime.run_cycle(force_all=True)
+            print(render_pipeline_summary(res) if args.pipeline_markdown else json.dumps(res, indent=2))
             return 0
 
         stop_ev = threading.Event()

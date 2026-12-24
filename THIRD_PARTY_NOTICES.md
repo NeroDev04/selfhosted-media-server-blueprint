@@ -22,6 +22,7 @@ The following external projects are referenced solely by name/image tag in `dock
 | Autoheal | `willfarrell/autoheal` | https://github.com/willfarrell/docker-autoheal |
 | Cloudflared | `cloudflare/cloudflared` | https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/ |
 | Tailscale | `tailscale/tailscale` | https://tailscale.com/kb/ |
+| Caddy | `caddy` | https://caddyserver.com/docs/ |
 | code-server (LinuxServer) | `lscr.io/linuxserver/code-server` | https://coder.com/docs/code-server |
 | Python Alpine | `python:3.12-alpine` | https://hub.docker.com/_/python |
 

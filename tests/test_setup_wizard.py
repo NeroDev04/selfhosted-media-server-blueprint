@@ -51,6 +51,26 @@ class SetupWizardTests(unittest.TestCase):
         self.assertEqual(urls["MAINTAINERR_URL"], "http://maintainerr:6246")
         self.assertEqual(setup_wizard.build_internal_url_overrides(["monitoring"]), {})
 
+    def test_hardware_tiers_gpu_and_storage_separation(self) -> None:
+        self.assertEqual(setup_wizard.recommend_hardware_tier(None), "compact")
+        self.assertEqual(setup_wizard.recommend_hardware_tier(4096), "compact")
+        self.assertEqual(setup_wizard.recommend_hardware_tier(16384), "balanced")
+        self.assertEqual(setup_wizard.recommend_hardware_tier(32768), "performance")
+        compact = setup_wizard.recommend_service_limits("compact", 2)
+        perf = setup_wizard.recommend_service_limits("performance", 8)
+        self.assertEqual(compact["JELLYFIN_MEM_LIMIT"], "1536m")
+        self.assertEqual(perf["JELLYFIN_MEM_LIMIT"], "4096m")
+        self.assertEqual(perf["CADDY_MEM_LIMIT"], "256m")
+        self.assertEqual(setup_wizard.recommend_gpu_overlay([], False), "none")
+        self.assertEqual(setup_wizard.recommend_gpu_overlay(["card0", "renderD128"], False), "intel")
+        self.assertEqual(setup_wizard.recommend_gpu_overlay(["renderD128"], True), "nvidia")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "data"
+            m = Path(td) / "media"
+            sep, reason = setup_wizard.detect_storage_separation(str(d), str(m))
+            self.assertFalse(sep)
+            self.assertIn("same device", reason)
+
     def test_wizard_dry_run_write_env_and_no_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / ".env"

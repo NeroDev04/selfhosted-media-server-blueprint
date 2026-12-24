@@ -57,24 +57,29 @@ Containers on `media-net` reach each other by **service name**. Your browser rea
 
 ## 3. Recommended First-Run Wiring Order
 
-1. **Jellyfin (`default`):** Open `http://127.0.0.1:8096`, complete the wizard, add libraries pointing to `/data/media/movies` and `/data/media/tv` (read-only mount). Create an API key if you enable `seerr`, `healthcheck.py --jellyfin-url`, or `media-sync`.
+1. **Jellyfin (`default`):** Open `http://127.0.0.1:8096`, complete the wizard, add libraries pointing to `/data/media/movies` and `/data/media/tv` (read-only mount). Create an API key if you enable `seerr`, `healthcheck.py --jellyfin-url`, `bootstrap_stack.py`, or `media-sync`.
 2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, and define categories (e.g. `movies`, `tv`).
 3. **Prowlarr (`usenet`, optional):** Open `http://127.0.0.1:9696`, add only authorized indexers locally, then connect Apps:
    - Radarr URL: `http://radarr:7878` (Prowlarr Server: `http://prowlarr:9696`)
    - Sonarr URL: `http://sonarr:8989` (Prowlarr Server: `http://prowlarr:9696`)
 4. **Radarr & Sonarr (`media-management`, optional):**
-   - Root folders: `/data/media/movies` (Radarr) and `/data/media/tv` (Sonarr).
-   - Download client: SABnzbd at `sabnzbd:8080` with matching categories.
-   - Connect → Jellyfin (`http://jellyfin:8096`) to trigger library refreshes on import.
-   - Create any protection tag you want `media-sync` to honor (defaults include `keep`, `favorite`, `protected`).
+   - **Shortcut (optional API bootstrap):** after placing `RADARR_API_KEY`, `SONARR_API_KEY`, `SABNZBD_API_KEY`, and `JELLYFIN_API_KEY` locally in `.env`, preview and optionally apply root folders, protection tags, SABnzbd download client, and Jellyfin notification links (never touches indexers or Usenet servers):
+     ```bash
+     python3 scripts/bootstrap_stack.py --loopback --dry-run
+     python3 scripts/bootstrap_stack.py --loopback --apply
+     ```
+   - Or manually: set root folders `/data/media/movies` / `/data/media/tv`, download client `sabnzbd:8080`, Connect → Jellyfin (`http://jellyfin:8096`), and protection tags (`keep`, `favorite`, `protected`).
 5. **Bazarr (`media-management`, optional):** Connect to `sonarr:8989` and `radarr:7878`; configure your own subtitle providers locally.
-6. **Seerr (`requests`, optional):** Connect to Jellyfin (`http://jellyfin:8096`), Radarr (`http://radarr:7878`), and Sonarr (`http://sonarr:8989`).
-7. **Maintainerr (`retention`, optional):** Connect to Jellyfin/Radarr/Sonarr and test any rules carefully in preview/dry-run mode first.
-8. **`media-sync` (`automation`, optional):** Copy the non-secret internal URLs (or let `setup_wizard.py` prefill them) and local API keys into `.env`, verify with `python3 scripts/media_sync.py --config-check`, and leave `MEDIA_SYNC_DRY_RUN=true` and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` while observing initial logs.
+6. **Quality Profiles (`quality-profiles`, optional):** See [templates/recyclarr/README.md](templates/recyclarr/README.md) for a minimal placeholder skeleton and links to official Recyclarr / TRaSH-Guides docs.
+7. **Seerr (`requests`, optional):** Connect to Jellyfin (`http://jellyfin:8096`), Radarr (`http://radarr:7878`), and Sonarr (`http://sonarr:8989`).
+8. **Maintainerr (`retention`, optional):** Connect to Jellyfin/Radarr/Sonarr and test any rules carefully in preview/dry-run mode first.
+9. **`media-sync` (`automation`, optional):** Copy the non-secret internal URLs (or let `setup_wizard.py` prefill them) and local API keys into `.env`, verify with `python3 scripts/media_sync.py --config-check`, and leave `MEDIA_SYNC_DRY_RUN=true` and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` while observing initial logs. All optional active task loops (`MEDIA_SYNC_ENABLE_AUTO_IMPORT`, `MEDIA_SYNC_ENABLE_QUEUE_HEALING`, `MEDIA_SYNC_ENABLE_BACKLOG_SEARCH`, `MEDIA_SYNC_ENABLE_FAVORITE_SYNC`, `MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD`, `MEDIA_SYNC_ENABLE_DELETION_SYNC`, `MEDIA_SYNC_ENABLE_REQUEST_HEALING`, `MEDIA_SYNC_ENABLE_USENET_CLEANUP`) default to `false` and require triple opt-in (`flag=true` + `MEDIA_SYNC_DRY_RUN=false` + `--apply`) before mutating anything.
 
 ## 4. Safe LAN or Reverse-Proxy Access (Optional)
 
 The default `BIND_ADDRESS=127.0.0.1` prevents unintended exposure. Choose one explicit option if you want playback on other devices:
+
+- **Opt-in Caddy profile (`--profile proxy`):** copy [templates/caddy/Caddyfile.example](templates/caddy/Caddyfile.example) to `${CONFIG_DIR}/caddy/Caddyfile`, set `PROXY_DOMAIN` in `.env`, run `./scripts/setup_host.sh --apply --profiles proxy`, and start with `--profile proxy` (binds strictly to `127.0.0.1:8088/8448` by default until you explicitly configure external ports/firewall).
 
 - **SSH port forward (quick local test):** `ssh -L 8096:127.0.0.1:8096 <user>@<host>`
 - **Private mesh VPN (recommended for remote access):** enable `--profile remote-tailscale` (userspace mode) or your own WireGuard tunnel; keep admin tools (`radarr`, `sonarr`, `sabnzbd`, `dozzle`, `beszel`, `socket-proxy`) off the public internet.

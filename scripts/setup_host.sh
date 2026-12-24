@@ -143,6 +143,9 @@ if [ "$INIT_DIRS" = true ]; then
                 tools)
                     DIRS+=("${CONFIG_DIR}/code-server")
                     ;;
+                proxy)
+                    DIRS+=("${CONFIG_DIR}/caddy" "${CONFIG_DIR}/caddy/data" "${CONFIG_DIR}/caddy/config")
+                    ;;
                 automation|autoheal|remote-cloudflare|"")
                     ;;
                 *)

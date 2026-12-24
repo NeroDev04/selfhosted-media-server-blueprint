@@ -35,6 +35,7 @@ OPTIONAL_PROFILES: tuple[tuple[str, str], ...] = (
     ("autoheal", "Label opt-in autoheal (mounts Docker socket RW - review SECURITY.md)"),
     ("remote-cloudflare", "Cloudflare Tunnel outbound connector (token required)"),
     ("remote-tailscale", "Tailscale userspace node (no default tailnet values)"),
+    ("proxy", "Caddy reverse proxy (loopback default; adapts to own domain/TLS)"),
     ("tools", "code-server browser IDE (loopback only, password mandatory)"),
 )
 
@@ -51,6 +52,7 @@ def detect_host_environment(
     meminfo_path: Path = Path("/proc/meminfo"),
     dri_path: Path = Path("/dev/dri"),
     docker_sock: Path = Path("/var/run/docker.sock"),
+    nvidia_path: Path = Path("/dev/nvidia0"),
 ) -> dict[str, Any]:
     """Read-only detection of hardware, OS, IDs, storage headroom, and optional GPU paths."""
     mem_mib: int | None = None
@@ -106,9 +108,102 @@ def detect_host_environment(
         "video_gid": video_gid,
         "render_gid": render_gid,
         "dri_devices": dri_devices,
+        "nvidia_device": nvidia_path.exists(),
         "docker_available": bool(shutil.which("docker")),
         "ffprobe_available": bool(shutil.which("ffprobe")),
     }
+
+
+def _nearest_existing_parent(raw_path: str) -> Path | None:
+    p = Path(raw_path).expanduser()
+    if not p.is_absolute():
+        p = (Path.cwd() / p)
+    cur = p
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+    return cur
+
+
+def detect_storage_separation(data_root: str, media_dir: str) -> tuple[bool | None, str]:
+    """Compare filesystem device IDs for DATA_ROOT and MEDIA_DIR (read-only)."""
+    d_par = _nearest_existing_parent(data_root)
+    m_par = _nearest_existing_parent(media_dir)
+    if d_par is None or m_par is None:
+        return None, "unable to resolve parent paths"
+    try:
+        d_dev = os.stat(d_par).st_dev
+        m_dev = os.stat(m_par).st_dev
+    except OSError as exc:
+        return None, f"stat failed ({type(exc).__name__})"
+    if d_dev != m_dev:
+        return True, f"distinct devices ({d_par} dev={d_dev} vs {m_par} dev={m_dev})"
+    return False, f"same device ({d_par} and {m_par} share dev={d_dev})"
+
+
+def recommend_hardware_tier(mem_total_mib: int | None) -> str:
+    """Choose a conservative resource tier from total host RAM."""
+    if mem_total_mib is None or mem_total_mib < 8192:
+        return "compact"
+    if mem_total_mib < 24576:
+        return "balanced"
+    return "performance"
+
+
+def recommend_gpu_overlay(dri_devices: list[str], nvidia_device: bool = False) -> str:
+    """Suggest an optional GPU overlay based on visible device nodes."""
+    if nvidia_device:
+        return "nvidia"
+    if any(d.startswith("renderD") for d in dri_devices):
+        return "intel"
+    return "none"
+
+
+def recommend_service_limits(tier: str, cpu_count: int) -> dict[str, str]:
+    """Return balanced per-service Compose memory/CPU overrides for a host tier."""
+    c_half = f"{max(1.0, min(4.0, round(cpu_count * 0.5, 1))):.1f}"
+    c_mod = f"{max(0.5, min(2.0, round(cpu_count * 0.25, 1))):.1f}"
+    presets: dict[str, dict[str, str]] = {
+        "compact": {
+            "JELLYFIN_MEM_LIMIT": "1536m", "JELLYFIN_MEM_RESERVATION": "256m", "JELLYFIN_CPUS": c_half,
+            "SABNZBD_MEM_LIMIT": "768m", "SABNZBD_MEM_RESERVATION": "128m", "SABNZBD_CPUS": c_mod,
+            "RADARR_MEM_LIMIT": "768m", "RADARR_MEM_RESERVATION": "128m", "RADARR_CPUS": c_mod,
+            "SONARR_MEM_LIMIT": "512m", "SONARR_MEM_RESERVATION": "96m", "SONARR_CPUS": c_mod,
+            "PROWLARR_MEM_LIMIT": "256m", "PROWLARR_MEM_RESERVATION": "64m", "PROWLARR_CPUS": "0.5",
+            "BAZARR_MEM_LIMIT": "256m", "BAZARR_MEM_RESERVATION": "64m", "BAZARR_CPUS": "0.5",
+            "SEERR_MEM_LIMIT": "384m", "SEERR_MEM_RESERVATION": "96m", "SEERR_CPUS": "1.0",
+            "MAINTAINERR_MEM_LIMIT": "384m", "MAINTAINERR_MEM_RESERVATION": "96m", "MAINTAINERR_CPUS": "0.5",
+            "MEDIA_SYNC_MEM_LIMIT": "128m", "MEDIA_SYNC_MEM_RESERVATION": "32m", "MEDIA_SYNC_CPUS": "0.5",
+            "CADDY_MEM_LIMIT": "128m", "CADDY_MEM_RESERVATION": "32m", "CADDY_CPUS": "0.5",
+        },
+        "balanced": {
+            "JELLYFIN_MEM_LIMIT": "2048m", "JELLYFIN_MEM_RESERVATION": "256m", "JELLYFIN_CPUS": c_half,
+            "SABNZBD_MEM_LIMIT": "1024m", "SABNZBD_MEM_RESERVATION": "128m", "SABNZBD_CPUS": "1.5",
+            "RADARR_MEM_LIMIT": "1024m", "RADARR_MEM_RESERVATION": "128m", "RADARR_CPUS": "1.5",
+            "SONARR_MEM_LIMIT": "768m", "SONARR_MEM_RESERVATION": "128m", "SONARR_CPUS": "1.5",
+            "PROWLARR_MEM_LIMIT": "320m", "PROWLARR_MEM_RESERVATION": "64m", "PROWLARR_CPUS": "1.0",
+            "BAZARR_MEM_LIMIT": "384m", "BAZARR_MEM_RESERVATION": "128m", "BAZARR_CPUS": "1.0",
+            "SEERR_MEM_LIMIT": "384m", "SEERR_MEM_RESERVATION": "128m", "SEERR_CPUS": "1.5",
+            "MAINTAINERR_MEM_LIMIT": "512m", "MAINTAINERR_MEM_RESERVATION": "96m", "MAINTAINERR_CPUS": "1.0",
+            "MEDIA_SYNC_MEM_LIMIT": "128m", "MEDIA_SYNC_MEM_RESERVATION": "32m", "MEDIA_SYNC_CPUS": "0.5",
+            "CADDY_MEM_LIMIT": "192m", "CADDY_MEM_RESERVATION": "48m", "CADDY_CPUS": "0.5",
+        },
+        "performance": {
+            "JELLYFIN_MEM_LIMIT": "4096m", "JELLYFIN_MEM_RESERVATION": "512m", "JELLYFIN_CPUS": c_half,
+            "SABNZBD_MEM_LIMIT": "2048m", "SABNZBD_MEM_RESERVATION": "256m", "SABNZBD_CPUS": "2.0",
+            "RADARR_MEM_LIMIT": "1536m", "RADARR_MEM_RESERVATION": "256m", "RADARR_CPUS": "2.0",
+            "SONARR_MEM_LIMIT": "1024m", "SONARR_MEM_RESERVATION": "192m", "SONARR_CPUS": "2.0",
+            "PROWLARR_MEM_LIMIT": "512m", "PROWLARR_MEM_RESERVATION": "96m", "PROWLARR_CPUS": "1.0",
+            "BAZARR_MEM_LIMIT": "512m", "BAZARR_MEM_RESERVATION": "128m", "BAZARR_CPUS": "1.0",
+            "SEERR_MEM_LIMIT": "768m", "SEERR_MEM_RESERVATION": "192m", "SEERR_CPUS": "2.0",
+            "MAINTAINERR_MEM_LIMIT": "768m", "MAINTAINERR_MEM_RESERVATION": "128m", "MAINTAINERR_CPUS": "1.0",
+            "MEDIA_SYNC_MEM_LIMIT": "256m", "MEDIA_SYNC_MEM_RESERVATION": "64m", "MEDIA_SYNC_CPUS": "1.0",
+            "CADDY_MEM_LIMIT": "256m", "CADDY_MEM_RESERVATION": "64m", "CADDY_CPUS": "1.0",
+        },
+    }
+    return dict(presets.get(tier, presets["compact"]))
 
 
 def render_env_content(template_text: str, overrides: dict[str, str]) -> str:
@@ -190,13 +285,18 @@ def run_wizard(args: argparse.Namespace) -> int:
         return 1
 
     info = detect_host_environment()
-    mem_limit, mem_res, cpus = recommend_jellyfin_limits(info["mem_total_mib"], info["cpu_count"])
+    tier = recommend_hardware_tier(info["mem_total_mib"]) if args.tier == "auto" else args.tier
+    limit_overrides = recommend_service_limits(tier, info["cpu_count"])
+    mem_limit = limit_overrides["JELLYFIN_MEM_LIMIT"]
+    mem_res = limit_overrides["JELLYFIN_MEM_RESERVATION"]
+    cpus = limit_overrides["JELLYFIN_CPUS"]
+    suggested_gpu = recommend_gpu_overlay(info["dri_devices"], bool(info.get("nvidia_device")))
 
     print("=== Self-Hosted Media Server Blueprint - Guided Setup Wizard ===")
     print(f"Detected host: {info['os']} / {info['machine']} | Python {info['python']}")
-    print(f"CPU cores: {info['cpu_count']} | RAM: {info['mem_total_mib'] or 'unknown'} MiB | Free /: {info['root_free_gib'] or 'unknown'} GiB")
+    print(f"CPU cores: {info['cpu_count']} | RAM: {info['mem_total_mib'] or 'unknown'} MiB | Free /: {info['root_free_gib'] or 'unknown'} GiB | Tier: {tier}")
     print(f"IDs: PUID={info['puid']} PGID={info['pgid']} DOCKER_GID={info['docker_gid'] or 'not-found'} video={info['video_gid'] or 'n/a'} render={info['render_gid'] or 'n/a'}")
-    print(f"Docker CLI: {'yes' if info['docker_available'] else 'no'} | ffprobe: {'yes' if info['ffprobe_available'] else 'no'} | /dev/dri: {', '.join(info['dri_devices']) or 'none'}")
+    print(f"Docker CLI: {'yes' if info['docker_available'] else 'no'} | ffprobe: {'yes' if info['ffprobe_available'] else 'no'} | /dev/dri: {', '.join(info['dri_devices']) or 'none'} | Suggested GPU: {suggested_gpu}")
     print("NOTE: This wizard NEVER prompts for API keys, passwords, or tokens.")
     print("")
 
@@ -206,7 +306,13 @@ def run_wizard(args: argparse.Namespace) -> int:
     config_dir = args.config_dir
     transcode_dir = args.transcode_dir
     backup_dir = args.backup_dir
-    separate_dev = "true" if args.separate_device else "false"
+    detected_sep, sep_reason = detect_storage_separation(data_root, media_dir)
+    if args.separate_device is None:
+        separate_dev = "true" if (detected_sep is True or detected_sep is None) else "false"
+        sep_note = f"auto ({sep_reason})"
+    else:
+        separate_dev = "true" if args.separate_device else "false"
+        sep_note = "explicit flag"
     gpu_choice = args.gpu
     selected_profiles = [p.strip() for p in args.profiles.split(",") if p.strip()] if args.profiles else []
 
@@ -217,10 +323,13 @@ def run_wizard(args: argparse.Namespace) -> int:
         media_dir = _prompt("MEDIA_DIR (own/authorized media)", media_dir)
         transcode_dir = _prompt("TRANSCODE_DIR (temporary transcode cache)", transcode_dir)
         backup_dir = _prompt("BACKUP_DIR (local config backups)", backup_dir)
-        sep_ans = _prompt("Require MEDIA_DIR to be a separate mounted device? (true/false)", separate_dev).lower()
+        detected_sep, sep_reason = detect_storage_separation(data_root, media_dir)
+        default_sep = "true" if (detected_sep is True or detected_sep is None) else "false"
+        sep_ans = _prompt(f"Require MEDIA_DIR to be a separate mounted device? ({sep_reason})", default_sep).lower()
         separate_dev = "true" if sep_ans in ("true", "yes", "1", "y") else "false"
-        print("\nGPU overlays: none, intel, vaapi, nvidia")
-        gpu_choice = _prompt("Select GPU overlay", gpu_choice).lower()
+        sep_note = "confirmed"
+        print(f"\nGPU overlays: none, intel, vaapi, nvidia (suggested: {suggested_gpu})")
+        gpu_choice = _prompt("Select GPU overlay", suggested_gpu if gpu_choice == "none" else gpu_choice).lower()
         if gpu_choice not in GPU_OVERLAYS:
             gpu_choice = "none"
         print("\nOptional Compose profiles (core Jellyfin is always enabled):")
@@ -240,9 +349,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         "TRANSCODE_DIR": transcode_dir,
         "BACKUP_DIR": backup_dir,
         "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": separate_dev,
-        "JELLYFIN_MEM_LIMIT": mem_limit,
-        "JELLYFIN_MEM_RESERVATION": mem_res,
-        "JELLYFIN_CPUS": cpus,
+        **limit_overrides,
         "BIND_ADDRESS": "127.0.0.1",
         "MEDIA_SYNC_DRY_RUN": "true",
         "MEDIA_SYNC_RETENTION_DELETE_ENABLED": "false",
@@ -263,7 +370,8 @@ def run_wizard(args: argparse.Namespace) -> int:
     print(f"Bind address:    127.0.0.1 (loopback only)")
     print(f"GPU overlay:     {gpu_choice} ({GPU_OVERLAYS[gpu_choice] or 'software transcoding'})")
     print(f"Profiles:        {', '.join(selected_profiles) if selected_profiles else 'none (Jellyfin core only)'}")
-    print(f"Jellyfin limits: mem={mem_limit} (res {mem_res}), cpus={cpus}")
+    print(f"Resource tier:   {tier} (Jellyfin mem={mem_limit}, res={mem_res}, cpus={cpus})")
+    print(f"Separate device: {separate_dev} [{sep_note}]")
     print("Secrets:         ALL kept empty (enter locally in .env only!)")
 
     if not args.write_env:
@@ -294,7 +402,7 @@ def run_wizard(args: argparse.Namespace) -> int:
     print("  3. Create directories & verify mount canaries (.mount_ok on mounted media disk).")
     print("  4. Run isolated checks:     ./scripts/run_tests.sh && docker compose config >/dev/null")
     print(f"  5. Start selected stack:    {compose_cmd}")
-    print("  6. Wire services locally:   see FIRST_RUN.md (internal URLs, API keys, storage layout)")
+    print("  6. Wire services locally:   python3 scripts/bootstrap_stack.py --dry-run (or see FIRST_RUN.md)")
     print("  7. Check health (read-only): python3 scripts/healthcheck.py --data-dir " + data_root + " --media-dir " + media_dir)
     print("  8. Preview backup:          ./scripts/backup_configs.sh --dry-run")
     if "automation" in selected_profiles:
@@ -316,7 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--media-dir", default="./runtime/media")
     parser.add_argument("--transcode-dir", default="./runtime/transcode")
     parser.add_argument("--backup-dir", default="./runtime/backups")
-    parser.add_argument("--separate-device", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--separate-device", action=argparse.BooleanOptionalAction, default=None, help="Auto-detect DATA_ROOT vs MEDIA_DIR device IDs when omitted.")
+    parser.add_argument("--tier", choices=("auto", "compact", "balanced", "performance"), default="auto", help="Resource limit preset scaled to host RAM/CPU.")
     parser.add_argument("--gpu", choices=tuple(GPU_OVERLAYS.keys()), default="none")
     parser.add_argument("--profiles", default="", help="Comma-separated optional Compose profile names.")
     args = parser.parse_args(argv)

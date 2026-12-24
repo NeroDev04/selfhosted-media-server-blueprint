@@ -1,0 +1,16 @@
+# Optional Caddyfile template for `--profile proxy`
+# Copy locally to `${CONFIG_DIR}/caddy/Caddyfile` and adapt PROXY_DOMAIN in `.env`.
+# By default, docker-compose.yml binds Caddy strictly to 127.0.0.1:8088/8448.
+# Only change port bindings / firewall rules after configuring TLS and verifying
+# that admin tools (Radarr, Sonarr, SABnzbd, Prowlarr, Dozzle, Beszel) stay private.
+
+{$PROXY_DOMAIN:media.example.invalid} {
+	# Reverse proxy Jellyfin (including WebSocket /socket automatically in Caddy)
+	reverse_proxy jellyfin:8096
+
+	# Optional security headers
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}

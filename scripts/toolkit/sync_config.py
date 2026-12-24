@@ -156,6 +156,19 @@ class SyncSettings:
     protected_tags: frozenset[str] = DEFAULT_PROTECTED_TAGS
     service_usernames: frozenset[str] = frozenset()
 
+    # Optional active automation task flags (ALL disabled / proposal-only by default!)
+    enable_auto_import: bool = False
+    enable_queue_healing: bool = False
+    enable_backlog_search: bool = False
+    enable_favorite_sync: bool = False
+    enable_maintainerr_guard: bool = False
+    enable_deletion_sync: bool = False
+    enable_request_healing: bool = False
+    enable_usenet_cleanup: bool = False
+    usenet_cleanup_max_age_hours: float = 72.0
+    backlog_search_cooldown_sec: float = 6 * 3600.0
+    favorite_tag_name: str = "favorite"
+
     @classmethod
     def from_env(cls) -> SyncSettings:
         raw_cidrs = env_str("MEDIA_SYNC_LOCAL_CIDRS")
@@ -223,6 +236,17 @@ class SyncSettings:
             extra_local_cidrs=cidrs,
             protected_tags=env_csv_frozenset("MEDIA_SYNC_PROTECTED_TAGS", DEFAULT_PROTECTED_TAGS),
             service_usernames=env_csv_frozenset("MEDIA_SYNC_SERVICE_USERS", frozenset()),
+            enable_auto_import=env_bool("MEDIA_SYNC_ENABLE_AUTO_IMPORT", False),
+            enable_queue_healing=env_bool("MEDIA_SYNC_ENABLE_QUEUE_HEALING", False),
+            enable_backlog_search=env_bool("MEDIA_SYNC_ENABLE_BACKLOG_SEARCH", False),
+            enable_favorite_sync=env_bool("MEDIA_SYNC_ENABLE_FAVORITE_SYNC", False),
+            enable_maintainerr_guard=env_bool("MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD", False),
+            enable_deletion_sync=env_bool("MEDIA_SYNC_ENABLE_DELETION_SYNC", False),
+            enable_request_healing=env_bool("MEDIA_SYNC_ENABLE_REQUEST_HEALING", False),
+            enable_usenet_cleanup=env_bool("MEDIA_SYNC_ENABLE_USENET_CLEANUP", False),
+            usenet_cleanup_max_age_hours=env_float("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS", 72.0),
+            backlog_search_cooldown_sec=env_float("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC", 6 * 3600.0),
+            favorite_tag_name=env_str("MEDIA_SYNC_FAVORITE_TAG", "favorite").lower(),
         )
 
     def validate(self) -> list[str]:
@@ -247,6 +271,10 @@ class SyncSettings:
             errors.append("CPU throttle thresholds must satisfy low < high <= critical <= 100.")
         if not (0.0 <= self.throttle_iowait_high <= self.throttle_iowait_critical <= 100.0):
             errors.append("I/O wait throttle thresholds must satisfy 0 <= high <= critical <= 100.")
+        if self.usenet_cleanup_max_age_hours < 1.0:
+            errors.append("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS must be >= 1.0.")
+        if self.backlog_search_cooldown_sec < 60.0:
+            errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be >= 60.0.")
         return errors
 
     def configured_services(self) -> list[str]:

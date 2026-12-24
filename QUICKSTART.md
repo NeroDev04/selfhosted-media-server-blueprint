@@ -18,7 +18,7 @@ No AI assistant is required. Use either the guided setup wizard or the manual st
 
 ## 2. Option A: Guided Setup Wizard (Recommended)
 
-The wizard inspects your OS, CPU/RAM, free disk space, UID/GID, Docker socket GID, `video`/`render` GIDs, and `/dev/dri`, then previews a safe `.env` with **all secrets left empty**:
+The wizard inspects your OS, CPU/RAM (selecting `compact`, `balanced`, or `performance` limits via `--tier auto`), free disk space, real `DATA_ROOT` vs. `MEDIA_DIR` filesystem device IDs, UID/GID, Docker socket GID, `video`/`render` GIDs, `/dev/dri`, and NVIDIA device nodes, then previews a safe `.env` with **all secrets left empty**:
 
 ```bash
 # Dry-run preview (makes zero changes)

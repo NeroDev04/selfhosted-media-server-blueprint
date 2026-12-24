@@ -26,6 +26,7 @@
 #   autoheal           autoheal (label opt-in only; mounts docker.sock RW!)
 #   remote-cloudflare  cloudflared outbound tunnel (requires token)
 #   remote-tailscale   tailscale userspace node (no tailnet defaults)
+#   proxy              caddy reverse proxy (loopback default; own domain/TLS)
 #   tools              code-server (loopback only; password mandatory)
 # ==============================================================================
 
@@ -461,6 +462,18 @@ services:
       - SAB_THROTTLE_ENABLED=${SAB_THROTTLE_ENABLED:-false}
       - SAB_THROTTLE_MODERATE_LIMIT=${SAB_THROTTLE_MODERATE_LIMIT:-25M}
       - SAB_THROTTLE_HEAVY_LIMIT=${SAB_THROTTLE_HEAVY_LIMIT:-10M}
+      - MEDIA_SYNC_DOWNLOADS_DIR=${MEDIA_SYNC_DOWNLOADS_DIR:-}
+      - MEDIA_SYNC_ENABLE_AUTO_IMPORT=${MEDIA_SYNC_ENABLE_AUTO_IMPORT:-false}
+      - MEDIA_SYNC_ENABLE_QUEUE_HEALING=${MEDIA_SYNC_ENABLE_QUEUE_HEALING:-false}
+      - MEDIA_SYNC_ENABLE_BACKLOG_SEARCH=${MEDIA_SYNC_ENABLE_BACKLOG_SEARCH:-false}
+      - MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC=${MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC:-21600}
+      - MEDIA_SYNC_ENABLE_FAVORITE_SYNC=${MEDIA_SYNC_ENABLE_FAVORITE_SYNC:-false}
+      - MEDIA_SYNC_FAVORITE_TAG=${MEDIA_SYNC_FAVORITE_TAG:-favorite}
+      - MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD=${MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD:-false}
+      - MEDIA_SYNC_ENABLE_DELETION_SYNC=${MEDIA_SYNC_ENABLE_DELETION_SYNC:-false}
+      - MEDIA_SYNC_ENABLE_REQUEST_HEALING=${MEDIA_SYNC_ENABLE_REQUEST_HEALING:-false}
+      - MEDIA_SYNC_ENABLE_USENET_CLEANUP=${MEDIA_SYNC_ENABLE_USENET_CLEANUP:-false}
+      - MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS=${MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS:-72}
     volumes:
       - ${DATA_ROOT:-./runtime/data}:/data:rslave
       - ${MEDIA_DIR:-./runtime/media}:/data/media:ro,rslave
@@ -789,6 +802,35 @@ services:
           cpus: "${TAILSCALE_CPUS:-0.5}"
         reservations:
           memory: ${TAILSCALE_MEM_RESERVATION:-32m}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: proxy (Caddy Reverse Proxy; Loopback Default)
+  # ============================================================================
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
+    container_name: caddy
+    profiles: ["proxy"]
+    environment:
+      - PROXY_DOMAIN=${PROXY_DOMAIN:-media.example.invalid}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CONFIG_DIR:-./runtime/config}/caddy/data:/data
+      - ${CONFIG_DIR:-./runtime/config}/caddy/config:/config
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROXY_HTTP_PORT:-8088}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROXY_HTTPS_PORT:-8448}:443"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${CADDY_MEM_LIMIT:-192m}
+          cpus: "${CADDY_CPUS:-0.5}"
+        reservations:
+          memory: ${CADDY_MEM_RESERVATION:-48m}
     stop_grace_period: 15s
     restart: unless-stopped
     logging: *default-logging

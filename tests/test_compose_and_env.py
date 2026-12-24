@@ -23,6 +23,7 @@ ALL_PROFILES = (
     "autoheal",
     "remote-cloudflare",
     "remote-tailscale",
+    "proxy",
     "tools",
 )
 
@@ -52,6 +53,18 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(env["MEDIA_SYNC_STAGE3_DELETE_FAVORITES"], "false")
         self.assertEqual(env["MEDIA_SYNC_INSTALL_FFMPEG"], "false")
         self.assertEqual(env["SAB_THROTTLE_ENABLED"], "false")
+        for flag in (
+            "MEDIA_SYNC_ENABLE_AUTO_IMPORT",
+            "MEDIA_SYNC_ENABLE_QUEUE_HEALING",
+            "MEDIA_SYNC_ENABLE_BACKLOG_SEARCH",
+            "MEDIA_SYNC_ENABLE_FAVORITE_SYNC",
+            "MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD",
+            "MEDIA_SYNC_ENABLE_DELETION_SYNC",
+            "MEDIA_SYNC_ENABLE_REQUEST_HEALING",
+            "MEDIA_SYNC_ENABLE_USENET_CLEANUP",
+        ):
+            self.assertEqual(env[flag], "false", f"{flag} must default to false")
+        self.assertEqual(env["PROXY_DOMAIN"], "media.example.invalid")
         for secret_key in (
             "JELLYFIN_URL",
             "JELLYFIN_API_KEY",
@@ -116,7 +129,7 @@ class ComposeAndEnvTests(unittest.TestCase):
         )
         self.assertEqual(cp_all.returncode, 0, cp_all.stderr + cp_all.stdout)
         full = json.loads(cp_all.stdout)
-        self.assertEqual(len(full["services"]), 19)
+        self.assertEqual(len(full["services"]), 20)
         for svc_name, svc in full["services"].items():
             for p in svc.get("ports", []):
                 self.assertEqual(p.get("host_ip"), "127.0.0.1", f"{svc_name} exposed non-loopback port")

@@ -132,10 +132,14 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
     if not token:
         raise RuntimeError("Jellyfin authenticate returned empty token")
 
+    token_hdr = {
+        "Authorization": f'MediaBrowser Client="bp-e2e", Device="ci-vm", DeviceId="ci-e2e-1", Version="1.0", Token="{token}"',
+        "X-Emby-Token": token,
+    }
     st, _ = _http_req(
         "POST",
         f"{base_url}/Auth/Keys?app=blueprint-e2e",
-        headers={**auth_hdr, "X-Emby-Token": token},
+        headers=token_hdr,
     )
     if st not in (200, 204):
         raise RuntimeError(f"Jellyfin POST /Auth/Keys -> HTTP {st}")
@@ -143,7 +147,7 @@ def _provision_jellyfin_apikey(base_url: str) -> str:
     st, keys_body = _http_req(
         "GET",
         f"{base_url}/Auth/Keys",
-        headers={**auth_hdr, "X-Emby-Token": token},
+        headers=token_hdr,
     )
     if st != 200:
         raise RuntimeError(f"Jellyfin GET /Auth/Keys -> HTTP {st}")

@@ -10,7 +10,7 @@ This blueprint intentionally does **not** redistribute private quality profiles 
 1. Copy [recyclarr.yml.example](recyclarr.yml.example) to `${CONFIG_DIR}/recyclarr/recyclarr.yml`.
 2. Add your preferred language, quality definitions, and custom-format `trash_ids` from the official TRaSH-Guides.
 3. Supply API keys locally via environment variables (never commit real keys or filled YAML configs to Git).
-4. Preview before syncing:
+4. Preview before syncing (Recyclarr 9.x requires the explicit `recyclarr` executable in one-off runs):
    ```bash
-   docker compose --profile quality-profiles run --rm recyclarr sync --preview
+   docker compose --profile quality-profiles run --rm recyclarr recyclarr sync --preview
    ```

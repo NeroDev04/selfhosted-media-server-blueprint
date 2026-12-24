@@ -1,0 +1,214 @@
+name: Clean-Host E2E Smoke Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - scripts/require_mount_entrypoint.sh
+      - scripts/backup_configs.sh
+      - scripts/restore_from_backup.sh
+      - scripts/media_sync.py
+      - scripts/setup_wizard.py
+      - scripts/setup_host.sh
+      - scripts/healthcheck.py
+      - .github/workflows/e2e-clean-host.yml
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - scripts/require_mount_entrypoint.sh
+      - scripts/backup_configs.sh
+      - scripts/restore_from_backup.sh
+      - scripts/media_sync.py
+      - scripts/setup_wizard.py
+      - scripts/setup_host.sh
+      - scripts/healthcheck.py
+      - .github/workflows/e2e-clean-host.yml
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-single-tier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      E2E_ROOT: /tmp/blueprint-e2e
+      RESTORE_ROOT: /tmp/blueprint-e2e-restore
+      PROFILES: media-management,usenet,automation
+      SERVICES: jellyfin sabnzbd prowlarr radarr sonarr media-sync
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Generate .env via setup_wizard.py and verify fail-closed mount guard
+        run: |
+          mkdir -p "$E2E_ROOT"
+          python3 scripts/setup_wizard.py \
+            --non-interactive \
+            --yes \
+            --write-env \
+            --env-output "$E2E_ROOT/.env" \
+            --config-dir "$E2E_ROOT/config" \
+            --data-root "$E2E_ROOT/data" \
+            --media-dir "$E2E_ROOT/media" \
+            --transcode-dir "$E2E_ROOT/transcode" \
+            --backup-dir "$E2E_ROOT/backups" \
+            --profiles "$PROFILES" \
+            --separate-device
+
+          MODE="$(stat -c '%a' "$E2E_ROOT/.env")"
+          test "$MODE" = "600"
+          grep -q '^BIND_ADDRESS=127.0.0.1$' "$E2E_ROOT/.env"
+          grep -q '^JELLYFIN_API_KEY=$' "$E2E_ROOT/.env"
+          grep -q '^MEDIA_SYNC_DRY_RUN=true$' "$E2E_ROOT/.env"
+
+          CONFIG_DIR="$E2E_ROOT/config" \
+          DATA_ROOT="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+          TRANSCODE_DIR="$E2E_ROOT/transcode" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+            ./scripts/setup_host.sh --apply --profiles "$PROFILES"
+
+          # Fail-closed check: Jellyfin MUST refuse to start without .mount_ok canary
+          docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" up -d jellyfin
+          sleep 5
+          GUARD_LOGS="$(docker logs jellyfin 2>&1 || true)"
+          echo "$GUARD_LOGS"
+          echo "$GUARD_LOGS" | grep -q '\[mount-guard\] ERROR:'
+          RUNNING="$(docker inspect -f '{{.State.Running}}' jellyfin)"
+          test "$RUNNING" = "false"
+          docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" down -v --remove-orphans
+
+      - name: Start isolated single-tier multi-container stack (synthetic media)
+        run: |
+          # Switch to single-tier runner storage & create canaries + synthetic media file
+          sed -i 's/^MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true$/MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false/' "$E2E_ROOT/.env"
+          touch "$E2E_ROOT/data/.mount_ok" "$E2E_ROOT/media/.mount_ok"
+          mkdir -p "$E2E_ROOT/media/movies/Example.Movie.2025"
+          printf 'synthetic-placeholder-not-media\n' > "$E2E_ROOT/media/movies/Example.Movie.2025/Example.Movie.2025.mkv"
+
+          COMPOSE=(docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile usenet --profile automation)
+          # shellcheck disable=SC2086
+          "${COMPOSE[@]}" up -d --build $SERVICES
+
+          echo "Waiting for all containers to become healthy..."
+          for attempt in $(seq 1 48); do
+            STATUS_OUT="$("${COMPOSE[@]}" ps --format json)"
+            RES="$(python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          expected = set(sys.argv[2].split())
+          by_name = {r.get("Service"): r.get("Health") or r.get("State") for r in rows}
+          missing = sorted(expected - set(by_name))
+          not_ok = {k: by_name[k] for k in sorted(expected & set(by_name)) if by_name[k] != "healthy"}
+          if not missing and not not_ok:
+              print("ALL_HEALTHY")
+          else:
+              print(f"WAITING missing={missing} states={not_ok}")
+          ' "$STATUS_OUT" "$SERVICES")"
+            echo "[${attempt}/48] $RES"
+            if [ "$RES" = "ALL_HEALTHY" ]; then
+              break
+            fi
+            if [ "$attempt" -eq 48 ]; then
+              "${COMPOSE[@]}" ps
+              "${COMPOSE[@]}" logs --tail 50
+              exit 1
+            fi
+            sleep 5
+          done
+          "${COMPOSE[@]}" ps
+
+      - name: Verify loopback-only ports, read-only media mount, media-sync, and healthcheck
+        run: |
+          COMPOSE=(docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile usenet --profile automation)
+          STATUS_OUT="$("${COMPOSE[@]}" ps --format json)"
+          python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          assert rows, "No running services found"
+          for r in rows:
+              for pub in r.get("Publishers") or []:
+                  if pub.get("PublishedPort", 0) > 0:
+                      url = pub.get("URL", "")
+                      svc = r.get("Service")
+                      assert url == "127.0.0.1", f"Non-loopback binding on {svc}: {pub}"
+          print("LOOPBACK_ONLY_OK")
+          ' "$STATUS_OUT"
+
+          # Verify media-sync cannot write to read-only /data/media and stays dry-run with mount_ok=true
+          if docker exec media-sync sh -c 'touch /data/media/.should_fail 2>/dev/null'; then
+            echo "ERROR: media-sync could write to /data/media!" >&2
+            exit 1
+          fi
+          docker exec media-sync python -u /app/media_sync.py --once --lock-file /tmp/e2e_once.lock > "$E2E_ROOT/ms_once.json"
+          python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["dry_run"] is True, d
+          assert d["mount_ok"] is True, d
+          assert d["retention"]["applied_deletions"] == [], d
+          print("MEDIA_SYNC_E2E_OK", {"mount_ok": d["mount_ok"], "dry_run": d["dry_run"], "errors": d["errors"]})
+          ' "$E2E_ROOT/ms_once.json"
+
+          # Read-only healthcheck against all live loopback endpoints
+          python3 scripts/healthcheck.py \
+            --data-dir "$E2E_ROOT/data" \
+            --media-dir "$E2E_ROOT/media" \
+            --allow-same-device \
+            --jellyfin-url http://127.0.0.1:8096 \
+            --check-url http://127.0.0.1:7878/ping \
+            --check-url http://127.0.0.1:8989/ping \
+            --check-url http://127.0.0.1:9696/ping \
+            --check-url "http://127.0.0.1:8080/api?mode=version"
+
+      - name: Verify live SQLite backup and isolated restore round-trip
+        run: |
+          CONFIG_DIR="$E2E_ROOT/config" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+          DATA_DIR="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+            ./scripts/backup_configs.sh --dry-run
+
+          CONFIG_DIR="$E2E_ROOT/config" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+          DATA_DIR="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+          MIN_SQLITE_DBS=1 \
+            ./scripts/backup_configs.sh
+
+          ARCHIVE="$(ls -1t "$E2E_ROOT/backups"/mediaserver_configs_*.tar.gz | head -n 1)"
+          echo "Created archive: $(basename "$ARCHIVE")"
+
+          # Validate dry-run and real restore into separate empty temp directory
+          TARGET_DIR="$RESTORE_ROOT" CONFIG_DIR="$RESTORE_ROOT/config" \
+            ./scripts/restore_from_backup.sh --dry-run "$ARCHIVE"
+
+          mkdir -p "$RESTORE_ROOT"
+          TARGET_DIR="$RESTORE_ROOT" CONFIG_DIR="$RESTORE_ROOT/config" \
+            ./scripts/restore_from_backup.sh --yes "$ARCHIVE"
+
+          test -f "$RESTORE_ROOT/docker-compose.yml"
+          test -d "$RESTORE_ROOT/config/jellyfin"
+          echo "BACKUP_RESTORE_E2E_OK"
+
+      - name: Teardown isolated stack and temp files
+        if: always()
+        run: |
+          if [ -f "$E2E_ROOT/.env" ]; then
+            docker compose -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
+              --profile media-management --profile usenet --profile automation \
+              down -v --remove-orphans || true
+          fi
+          rm -rf "$E2E_ROOT" "$RESTORE_ROOT"

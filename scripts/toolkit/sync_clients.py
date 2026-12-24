@@ -212,6 +212,20 @@ class JellyfinApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def user_watch_items(self, user_id: str, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
+        """Fetch user Movie/Series/Season/Episode watch & favorite states (read-only)."""
+        safe_id = urllib.parse.quote(user_id, safe="")
+        qs = urllib.parse.urlencode(
+            {
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Series,Season,Episode",
+                "Fields": "ProviderIds,SeriesId,SeasonId,Path,Type",
+            }
+        )
+        data = self._get(f"/Users/{safe_id}/Items?{qs}", headers=self._headers(), timeout=timeout)
+        items = data.get("Items") if isinstance(data, dict) else None
+        return items if isinstance(items, list) else None
+
 
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""
@@ -363,6 +377,58 @@ class ArrApiClient(_BaseClient):
     def delete_episode_file(self, episode_file_id: int, *, timeout: float = 8.0) -> bool:
         return self.delete_item(f"/api/v3/episodefile/{int(episode_file_id)}", timeout=timeout)
 
+    def delete_movie(
+        self, movie_id: int, *, delete_files: bool = True, add_exclusion: bool = False, timeout: float = 10.0
+    ) -> bool:
+        qs = urllib.parse.urlencode(
+            {"deleteFiles": str(bool(delete_files)).lower(), "addImportExclusion": str(bool(add_exclusion)).lower()}
+        )
+        return self.delete_item(f"/api/v3/movie/{int(movie_id)}?{qs}", timeout=timeout)
+
+    def delete_series(
+        self, series_id: int, *, delete_files: bool = True, add_exclusion: bool = False, timeout: float = 10.0
+    ) -> bool:
+        qs = urllib.parse.urlencode(
+            {"deleteFiles": str(bool(delete_files)).lower(), "addImportListExclusion": str(bool(add_exclusion)).lower()}
+        )
+        return self.delete_item(f"/api/v3/series/{int(series_id)}?{qs}", timeout=timeout)
+
+    def movie_history(self, movie_id: int, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode({"movieId": str(int(movie_id))})
+        data = self._get(f"/api/v3/history/movie?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def series_import_history(self, series_id: int, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
+        qs_imp = urllib.parse.urlencode({"seriesId": str(int(series_id)), "eventType": "downloadFolderImported"})
+        qs_del = urllib.parse.urlencode({"seriesId": str(int(series_id)), "eventType": "episodeFileDeleted"})
+        imp = self._get(f"/api/v3/history/series?{qs_imp}", headers=self._headers(), timeout=timeout)
+        dl = self._get(f"/api/v3/history/series?{qs_del}", headers=self._headers(), timeout=timeout)
+        if not isinstance(imp, list) or not isinstance(dl, list):
+            return None
+        return [*imp, *dl]
+
+    def unmonitor_season(self, series_id: int, season_number: int, *, timeout: float = 8.0) -> bool:
+        cur = self._get(f"/api/v3/series/{int(series_id)}", headers=self._headers(), timeout=timeout)
+        if not isinstance(cur, dict):
+            return False
+        changed = False
+        seasons = cur.get("seasons")
+        if not isinstance(seasons, list):
+            return False
+        updated_seasons = []
+        for sn in seasons:
+            if isinstance(sn, dict) and sn.get("seasonNumber") == int(season_number):
+                if sn.get("monitored", False):
+                    updated_seasons.append({**sn, "monitored": False})
+                    changed = True
+                else:
+                    updated_seasons.append(sn)
+            else:
+                updated_seasons.append(sn)
+        if not changed:
+            return True
+        return self.update_item(f"/api/v3/series/{int(series_id)}", {**cur, "seasons": updated_seasons}, timeout=timeout)
+
 
 class DownloaderClient(_BaseClient):
     """SABnzbd-compatible API client for authorized Usenet queue monitoring."""
@@ -402,6 +468,25 @@ class DownloaderClient(_BaseClient):
     def resume(self, *, timeout: float = 6.0) -> bool:
         data = self._api({"mode": "resume"}, timeout=timeout)
         return isinstance(data, dict) and bool(data.get("status", False))
+
+    @staticmethod
+    def is_throttled(queue: Optional[dict[str, Any]]) -> bool:
+        if not isinstance(queue, dict):
+            return False
+        raw_abs = str(queue.get("speedlimit_abs") or "").strip()
+        if raw_abs:
+            try:
+                return float(raw_abs) > 0.0
+            except ValueError:
+                pass
+        raw_pct = str(queue.get("speedlimit") or "").strip().rstrip("%")
+        if raw_pct:
+            try:
+                val = int(float(raw_pct))
+                return 0 < val < 100
+            except ValueError:
+                pass
+        return False
 
     def set_misc_config(self, keyword: str, value: str, *, timeout: float = 6.0) -> bool:
         if not keyword.strip():
@@ -486,6 +571,20 @@ class RequestClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def delete_media(self, media_id: int | str, *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        safe_id = urllib.parse.quote(str(media_id), safe="")
+        status, _, err = self.http.request(
+            "DELETE",
+            f"{self.base_url}/api/v1/media/{safe_id}",
+            headers={"X-Api-Key": self.api_key},
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
 
 class MaintainerrClient:
     """Read-only client for Maintainerr app status and exclusion lists."""
@@ -525,6 +624,30 @@ class MaintainerrClient:
         if err is not None or status is None or status >= 400:
             return None
         return payload if isinstance(payload, list) else None
+
+    def execution_status(self, *, timeout: float = 5.0) -> Optional[dict[str, Any]]:
+        if not self.configured:
+            return None
+        status, payload, err = self.http.request(
+            "GET", f"{self.base_url}/api/rules/execute/status", timeout=timeout, service="maintainerr", max_retries=0
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def remove_from_collection(self, collection_id: int | str, media_server_id: int | str, *, timeout: float = 6.0) -> bool:
+        if not self.configured:
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/api/collections/remove",
+            headers={"Content-Type": "application/json"},
+            data={"collectionId": int(collection_id), "media": [{"mediaServerId": str(media_server_id)}]},
+            timeout=timeout,
+            service="maintainerr",
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
 
     def add_exclusion(self, payload: dict[str, Any], *, timeout: float = 8.0) -> bool:
         if not self.configured:

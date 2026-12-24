@@ -411,7 +411,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         print("       - Live Discord progress cards (MEDIA_SYNC_LIVE_CARDS_ENABLED=false)")
         print("       - Explicit access sync (copy templates/media-sync/access-map.example.json)")
         print("       - Collection/BoxSet policy (copy templates/media-sync/collections-policy.example.json)")
-        print("       - Deletion/Seerr sync, unfound alerts, SAB queue control, force/orphan import, season quarantine/restore (scripts/season_quarantine.py), tuning apply")
+        print("       - Deletion/Seerr sync, unfound alerts, SAB queue control, force/orphan import, season quarantine/restore (scripts/season_quarantine.py), opt-in auto-retention (MEDIA_SYNC_ENABLE_AUTO_RETENTION=false), tuning apply")
     print("  10. Optional Jellyfin branding/CSS & dashboard settings (dry-run default):")
     print("      Copy templates/jellyfin/branding-profile.example.json, then run:")
     print("      python3 scripts/jellyfin_config.py --profile <LOCAL_PROFILE.json>")

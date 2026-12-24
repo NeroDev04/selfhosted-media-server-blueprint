@@ -77,6 +77,7 @@ from toolkit.sync_queue import (  # noqa: E402
     plan_throttle_tier,
     read_proc_stat,
 )
+from toolkit.sync_auto_retention import run_auto_retention_task  # noqa: E402
 from toolkit.sync_retention import plan_retention_actions, plan_season_retention_actions  # noqa: E402
 from toolkit.sync_season_quarantine import run_season_quarantine_task  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
@@ -205,6 +206,8 @@ class MediaSyncRuntime:
         self._collection_plan_seen: dict[str, float] = {}
         self._season_quarantine_journal: list[dict[str, Any]] = []
         self._season_quarantine_plan_seen: dict[str, float] = {}
+        self._guardian_state: dict[str, Any] = {"emergency_stage": 0, "emergency_active": False, "sab_paused_by_guardian": False, "failed_cooldowns": {}}
+        self._auto_retention_journal: list[dict[str, Any]] = []
         self._paused_by_daemon: bool = False
         self._recovery_log: list[dict[str, Any]] = []
         self._deletion_plan_seen: dict[str, float] = {}
@@ -239,6 +242,10 @@ class MediaSyncRuntime:
             self._season_quarantine_plan_seen = {
                 str(k): float(v) for k, v in raw["season_quarantine_plan_seen"].items() if isinstance(v, (int, float))
             }
+        if isinstance(raw.get("guardian_state"), dict):
+            self._guardian_state = dict(raw["guardian_state"])
+        if isinstance(raw.get("auto_retention_journal"), list):
+            self._auto_retention_journal = [x for x in raw["auto_retention_journal"] if isinstance(x, dict)]
         self._paused_by_daemon = bool(raw.get("paused_by_daemon", False))
         if isinstance(raw.get("recovery_log"), list):
             self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
@@ -262,6 +269,8 @@ class MediaSyncRuntime:
             "collection_plan_seen": self._collection_plan_seen,
             "season_quarantine_journal": self._season_quarantine_journal,
             "season_quarantine_plan_seen": self._season_quarantine_plan_seen,
+            "guardian_state": self._guardian_state,
+            "auto_retention_journal": self._auto_retention_journal,
             "paused_by_daemon": self._paused_by_daemon,
             "recovery_log": self._recovery_log,
             "deletion_plan_seen": self._deletion_plan_seen,
@@ -367,11 +376,17 @@ class MediaSyncRuntime:
         cpu_pct, io_pct = compute_cpu_iowait(self._prev_cpu, curr_cpu)
         self._prev_cpu = curr_cpu
         if self.s.sab_throttle_enabled:
-            decision = plan_throttle_tier(self._throttle_tier, sess_state, cpu_pct, io_pct, self.s)
-            self._throttle_tier = decision.tier
-            summary["throttle"] = {"tier": decision.tier, "limit": decision.limit, "reason": decision.reason}
-            if self.apply_mode and self.sab.configured:
-                self.sab.set_speedlimit(decision.limit)
+            if not (sab_queue and (sab_queue.get("slots") or [])) and self.sab.is_throttled(sab_queue) and not sess_state.remote_active and not sess_state.video_transcode:
+                self._throttle_tier = TIER_UNLIMITED
+                summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "startup_reconcile_idle"}
+                if self.apply_mode and self.sab.configured:
+                    self.sab.set_speedlimit("0")
+            else:
+                decision = plan_throttle_tier(self._throttle_tier, sess_state, cpu_pct, io_pct, self.s)
+                self._throttle_tier = decision.tier
+                summary["throttle"] = {"tier": decision.tier, "limit": decision.limit, "reason": decision.reason}
+                if self.apply_mode and self.sab.configured:
+                    self.sab.set_speedlimit(decision.limit)
 
         # 3. ARR queue health classification (read-only) & cached queue data
         arr_queues: dict[str, Optional[list[dict[str, Any]]]] = {}
@@ -604,6 +619,49 @@ class MediaSyncRuntime:
                     except Exception as exc:
                         summary["errors"].append(f"season_quarantine: {type(exc).__name__}")
 
+                if self.s.enable_auto_retention:
+                    try:
+                        ar_terms: Optional[set[str]] = set()
+                        ar_ok = True
+                        if self.sab.configured:
+                            if sab_queue is None:
+                                ar_ok = False
+                            else:
+                                for slot in sab_queue.get("slots") or []:
+                                    if isinstance(slot, dict) and slot.get("filename"):
+                                        ar_terms.add(str(slot["filename"]))
+                        for app_n, cli in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                            if not cli.configured:
+                                continue
+                            q_recs = arr_queues.get(app_n)
+                            if q_recs is None:
+                                ar_ok = False
+                            else:
+                                for rec in q_recs:
+                                    if isinstance(rec, dict) and rec.get("title"):
+                                        ar_terms.add(str(rec["title"]))
+                        summary["tasks"]["auto_retention"] = run_auto_retention_task(
+                            radarr=self.radarr,
+                            sonarr=self.sonarr,
+                            jellyfin=self.jellyfin,
+                            maintainerr=self.maintainerr,
+                            seerr=self.seerr,
+                            sab=self.sab,
+                            guard=self.guard,
+                            settings=self.s,
+                            seerr_requests=seerr_reqs,
+                            total_bytes=total_b,
+                            used_bytes=used_b,
+                            active_terms=ar_terms if ar_ok else None,
+                            guardian_state=self._guardian_state,
+                            journal=self._auto_retention_journal,
+                            persist_state_fn=lambda: self._save_state(force=True),
+                            apply_actions=self.apply_mode,
+                            now_ts=now,
+                        )
+                    except Exception as exc:
+                        summary["errors"].append(f"auto_retention: {type(exc).__name__}")
+
         # 7. Optional opt-in task loops (all disabled by default; triple opt-in for mutations!)
         if self.s.enable_auto_import:
             for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
@@ -666,6 +724,7 @@ class MediaSyncRuntime:
                     excluded_usernames=self.s.service_usernames,
                     favorite_tag=self.s.favorite_tag_name,
                     apply_actions=self.apply_mode,
+                    remove_unfavorited=self.s.favorite_sync_remove_unfavorited,
                 )
             except Exception as exc:
                 summary["errors"].append(f"favorite_sync: {type(exc).__name__}")
@@ -834,11 +893,16 @@ class MediaSyncRuntime:
 
         if self.s.enable_unfound_movies and self.radarr.configured:
             try:
+                q_movie_ids = {
+                    int(r["movieId"]) for r in (arr_queues.get("radarr") or [])
+                    if isinstance(r, dict) and r.get("movieId") is not None
+                }
                 unfound_res = run_unfound_movies_task(
                     movies=self.radarr.library("/api/v3/movie"),
                     alerted_ids=self._unfound_alerted,
                     grace_sec=self.s.unfound_grace_sec,
                     now=now,
+                    queued_movie_ids=q_movie_ids,
                 )
                 summary["tasks"]["unfound_movies"] = unfound_res
                 for alert in unfound_res.get("alerts") or []:

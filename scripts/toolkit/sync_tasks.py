@@ -190,8 +190,9 @@ def run_favorite_sync_task(
     excluded_usernames: frozenset[str],
     favorite_tag: str,
     apply_actions: bool,
+    remove_unfavorited: bool = False,
 ) -> dict[str, Any]:
-    """Propagate Jellyfin user favorites as protection tags in Radarr/Sonarr."""
+    """Propagate Jellyfin user favorites as protection tags in Radarr/Sonarr (optionally bidirectional)."""
     result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
     users = jellyfin.users() if jellyfin.configured else None
     if users is None:
@@ -208,7 +209,11 @@ def run_favorite_sync_task(
         uid = str(user.get("Id") or "").strip()
         if not uid or uname in excluded_usernames:
             continue
-        favs = jellyfin.user_favorites(uid) or []
+        favs = jellyfin.user_favorites(uid)
+        if not isinstance(favs, list):
+            result["blocked"] = True
+            result["reason"] = "jellyfin user favorites unavailable"
+            return result
         for fav in favs:
             if not isinstance(fav, dict):
                 continue
@@ -216,7 +221,7 @@ def run_favorite_sync_task(
             if fav.get("Name"):
                 fav_titles.add(normalize_title(str(fav["Name"])))
 
-    if not fav_keys and not fav_titles:
+    if not fav_keys and not fav_titles and not remove_unfavorited:
         return result
 
     for app_name, client, endpoint in (
@@ -236,21 +241,25 @@ def run_favorite_sync_task(
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
             matched = bool(_item_provider_keys(item) & fav_keys) or normalize_title(str(item.get("title") or "")) in fav_titles
-            if not matched:
-                continue
             existing_tags = list(item.get("tags") or [])
-            if fav_tag_id is not None and fav_tag_id in existing_tags:
-                continue
+            has_tag = fav_tag_id is not None and fav_tag_id in existing_tags
             title = _safe_str(item.get("title") or f"item-{item['id']}")
-            result["proposals"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag})
-            if apply_actions:
-                tid = fav_tag_id if fav_tag_id is not None else client.ensure_tag(favorite_tag)
-                if tid is None:
-                    continue
-                fav_tag_id = tid
-                updated = {**item, "tags": sorted(set(existing_tags) | {tid})}
-                if client.update_item(f"{endpoint}/{item['id']}", updated):
-                    result["applied"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag})
+            if matched and not has_tag:
+                result["proposals"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "add"})
+                if apply_actions:
+                    tid = fav_tag_id if fav_tag_id is not None else client.ensure_tag(favorite_tag)
+                    if tid is None:
+                        continue
+                    fav_tag_id = tid
+                    updated = {**item, "tags": sorted(set(existing_tags) | {tid})}
+                    if client.update_item(f"{endpoint}/{item['id']}", updated):
+                        result["applied"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "add"})
+            elif remove_unfavorited and not matched and has_tag:
+                result["proposals"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "remove"})
+                if apply_actions:
+                    updated = {**item, "tags": sorted(t for t in existing_tags if t != fav_tag_id)}
+                    if client.update_item(f"{endpoint}/{item['id']}", updated):
+                        result["applied"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "remove"})
     return result
 
 
@@ -812,8 +821,9 @@ def run_unfound_movies_task(
     alerted_ids: set[str],
     grace_sec: float,
     now: float,
+    queued_movie_ids: Optional[set[int]] = None,
 ) -> dict[str, Any]:
-    """Read-only monitor emitting one-time alerts for monitored missing movies past grace period."""
+    """Read-only monitor emitting one-time alerts for released, unqueued monitored missing movies past grace period."""
     import datetime
 
     result: dict[str, Any] = {"enabled": True, "dry_run": True, "proposals": [], "applied": [], "alerts": [], "blocked": False}
@@ -823,15 +833,20 @@ def run_unfound_movies_task(
         return result
 
     cur_now = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc)
+    queued_ids = queued_movie_ids or set()
     live_missing: set[str] = set()
     for movie in movies:
         if not isinstance(movie, dict) or movie.get("id") is None:
             continue
         mid = str(movie["id"])
-        if not movie.get("monitored", False) or bool(movie.get("hasFile", False)):
+        status = str(movie.get("status", "released")).lower()
+        is_released = bool(movie.get("isAvailable", True)) and status not in ("announced", "tba", "in cinemas")
+        if not movie.get("monitored", False) or bool(movie.get("hasFile", False)) or not is_released:
             alerted_ids.discard(mid)
             continue
         live_missing.add(mid)
+        if int(movie["id"]) in queued_ids:
+            continue
         added_raw = str(movie.get("added") or "")
         added_dt = parse_iso_date(added_raw)
         if added_dt == FAR_FUTURE:

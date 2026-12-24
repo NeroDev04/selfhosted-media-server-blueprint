@@ -210,6 +210,13 @@ class SyncSettings:
     season_quarantine_max_seasons: int = 1
     season_quarantine_purge_enabled: bool = False
     season_quarantine_auto_resume_sab: bool = False
+    enable_auto_retention: bool = False
+    auto_retention_confirm_irreversible: bool = False
+    auto_retention_allow_delete_last_season: bool = False
+    auto_retention_max_per_cycle: int = 1
+    auto_retention_failed_cooldown_sec: float = 21600.0
+    auto_retention_allowed_roots: tuple[str, ...] = ()
+    favorite_sync_remove_unfavorited: bool = False
     enable_sab_tuning_apply: bool = False
 
     @classmethod
@@ -333,6 +340,13 @@ class SyncSettings:
             season_quarantine_max_seasons=env_int("MEDIA_SYNC_SEASON_QUARANTINE_MAX_SEASONS", 1, min_val=1, max_val=20),
             season_quarantine_purge_enabled=env_bool("MEDIA_SYNC_SEASON_QUARANTINE_PURGE_ENABLED", False),
             season_quarantine_auto_resume_sab=env_bool("MEDIA_SYNC_SEASON_QUARANTINE_AUTO_RESUME_SAB", False),
+            enable_auto_retention=env_bool("MEDIA_SYNC_ENABLE_AUTO_RETENTION", False),
+            auto_retention_confirm_irreversible=env_bool("MEDIA_SYNC_AUTO_RETENTION_CONFIRM_IRREVERSIBLE", False),
+            auto_retention_allow_delete_last_season=env_bool("MEDIA_SYNC_AUTO_RETENTION_ALLOW_DELETE_LAST_SEASON", False),
+            auto_retention_max_per_cycle=env_int("MEDIA_SYNC_AUTO_RETENTION_MAX_PER_CYCLE", 1, min_val=1, max_val=5),
+            auto_retention_failed_cooldown_sec=env_float("MEDIA_SYNC_AUTO_RETENTION_FAILED_COOLDOWN_SEC", 21600.0),
+            auto_retention_allowed_roots=tuple(p.strip() for p in env_str("MEDIA_SYNC_AUTO_RETENTION_ALLOWED_ROOTS", "").split(",") if p.strip()),
+            favorite_sync_remove_unfavorited=env_bool("MEDIA_SYNC_FAVORITE_SYNC_REMOVE_UNFAVORITED", False),
             enable_sab_tuning_apply=env_bool("MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY", False),
         )
 
@@ -370,6 +384,10 @@ class SyncSettings:
             errors.append("MEDIA_SYNC_UNFOUND_GRACE_SEC must be >= 60.0.")
         if self.force_import_min_size_mb < 1.0:
             errors.append("MEDIA_SYNC_FORCE_IMPORT_MIN_SIZE_MB must be >= 1.0.")
+        if not (1 <= self.auto_retention_max_per_cycle <= 5):
+            errors.append("MEDIA_SYNC_AUTO_RETENTION_MAX_PER_CYCLE must be between 1 and 5.")
+        if self.auto_retention_failed_cooldown_sec < 60.0:
+            errors.append("MEDIA_SYNC_AUTO_RETENTION_FAILED_COOLDOWN_SEC must be >= 60.0.")
         return errors
 
     def configured_services(self) -> list[str]:

@@ -714,6 +714,27 @@ def main() -> int:
         assert isinstance(r_mi, list), f"Radarr /api/v3/manualimport unexpected response: {type(r_mi).__name__}"
         print(f"RADARR_LIVE_PROFILES_AND_MANUALIMPORT_OK (profiles={len(r_profs)}, candidates={len(r_mi)})")
 
+        # 8b. Live API read-only checks for new parity client helpers (no real media/providers)
+        jf_admin_users = jf_client.users()
+        assert isinstance(jf_admin_users, list) and jf_admin_users, jf_admin_users
+        watch_items_live = jf_client.user_watch_items(str(jf_admin_users[0]["Id"]))
+        assert isinstance(watch_items_live, list), f"Unexpected user_watch_items: {type(watch_items_live).__name__}"
+        assert DownloaderClient.is_throttled(sab.queue()) is False
+        # Confirm auto-retention stays strictly fail-closed / dry-run without confirmation
+        from toolkit.sync_auto_retention import run_auto_retention_task  # noqa: PLC0415
+        from toolkit.sync_clients import MaintainerrClient as _MC, RequestClient as _RC  # noqa: PLC0415
+        from toolkit.sync_config import SyncSettings as _SS_AR  # noqa: PLC0415
+        ar_dry = run_auto_retention_task(
+            radarr=radarr_client, sonarr=ArrApiClient("http://127.0.0.1:8989", sonarr_key, service="sonarr"),
+            jellyfin=jf_client, maintainerr=_MC(""), seerr=_RC("", ""), sab=sab,
+            guard=type("_G", (), {"verify_integrity": lambda _s: (True, []), "jit_write_probe": lambda _s: (True, [])})(),
+            settings=_SS_AR(media_dir=str(media_dir), enable_auto_retention=True),
+            seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+            guardian_state={}, apply_actions=True,
+        )
+        assert ar_dry["dry_run"] is True and ar_dry["deleted"] == [], ar_dry
+        print(f"PARITY_NEW_LIVE_CLIENT_AND_AUTO_RETENTION_DRYRUN_OK (watch_items={len(watch_items_live)})")
+
         # 9. HYBRID E2E: real same-device filesystem quarantine/restore + live Jellyfin users/sessions/refresh
         import datetime as _dt  # noqa: PLC0415
         from toolkit.sync_config import SyncSettings as _SS  # noqa: PLC0415

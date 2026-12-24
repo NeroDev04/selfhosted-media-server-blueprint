@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -46,3 +46,37 @@ jobs:
             scripts/setup_host.sh \
             scripts/run_tests.sh \
             templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Build default media-sync image (stdlib-only)
+        run: docker build -f compose/media-sync.Dockerfile -t media-sync-ci:default .
+
+      - name: Smoke-test default media-sync image (hardened, no mounts, no network)
+        run: |
+          HARDEN=(--rm --read-only --tmpfs /tmp:size=16m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000 --network none)
+          docker run "${HARDEN[@]}" media-sync-ci:default sh -c '! command -v ffprobe >/dev/null'
+          docker run "${HARDEN[@]}" media-sync-ci:default python -u /app/media_sync.py --config-check > /tmp/cfg.json
+          python3 -c 'import json; d=json.load(open("/tmp/cfg.json")); assert d["ok"] and d["dry_run"] and not d["retention_delete_enabled"], d'
+          docker run "${HARDEN[@]}" media-sync-ci:default python -u /app/media_sync.py --mock-demo >/dev/null
+          docker run "${HARDEN[@]}" \
+            -e DATA_ROOT=/data \
+            -e MEDIA_DIR=/data/media \
+            -e MEDIA_SYNC_STATE_FILE=/tmp/state.json \
+            -e MEDIA_SYNC_HEARTBEAT_FILE=/tmp/media_sync_heartbeat \
+            media-sync-ci:default sh -c 'python -u /app/media_sync.py --once --lock-file /tmp/ms.lock && test -s /tmp/media_sync_heartbeat' > /tmp/once.json
+          python3 -c 'import json; d=json.load(open("/tmp/once.json")); assert d["dry_run"] and not d["mount_ok"] and d["retention"]["blocked"], d'
+
+      - name: Build media-sync image with opt-in INSTALL_FFMPEG=true
+        run: docker build -f compose/media-sync.Dockerfile --build-arg INSTALL_FFMPEG=true -t media-sync-ci:ffmpeg .
+
+      - name: Smoke-test media-sync image with ffprobe
+        run: |
+          HARDEN=(--rm --read-only --tmpfs /tmp:size=16m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000 --network none)
+          docker run "${HARDEN[@]}" media-sync-ci:ffmpeg ffprobe -version | head -n 1
+          docker run "${HARDEN[@]}" media-sync-ci:ffmpeg python -u /app/media_sync.py --config-check > /tmp/cfg_ff.json
+          python3 -c 'import json; d=json.load(open("/tmp/cfg_ff.json")); assert d["ok"] and d["dry_run"] and not d["retention_delete_enabled"], d'

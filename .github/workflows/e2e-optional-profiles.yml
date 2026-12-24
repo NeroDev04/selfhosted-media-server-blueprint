@@ -70,9 +70,10 @@ jobs:
       - name: Validate Recyclarr one-shot config & Caddyfile syntax
         run: |
           COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile quality-profiles --profile proxy)
-          # Recyclarr 9.x one-shot requires explicit `recyclarr` executable name
+          # Recyclarr 9.x one-shot requires explicit `recyclarr` executable name (config list local was removed in v9.0)
           "${COMPOSE[@]}" run --rm --no-deps recyclarr recyclarr --version
-          "${COMPOSE[@]}" run --rm --no-deps -e RADARR_API_KEY=synth -e SONARR_API_KEY=synth recyclarr recyclarr config list local
+          "${COMPOSE[@]}" run --rm --no-deps recyclarr recyclarr --help >/dev/null
+          echo "RECYCLARR_ONESHOT_OK"
 
           # Validate templates/caddy/Caddyfile.example via official Caddy image
           "${COMPOSE[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile

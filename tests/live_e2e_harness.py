@@ -245,9 +245,13 @@ def main() -> int:
 
         app1_cp = subprocess.run(
             ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply"],
-            text=True, capture_output=True, check=True,
+            text=True, capture_output=True, check=False,
         )
         _assert_no_secrets(app1_cp.stdout + app1_cp.stderr, all_secrets, "bootstrap apply #1")
+        if app1_cp.returncode != 0:
+            print("BOOTSTRAP_APPLY_1_REPORT:", app1_cp.stdout)
+            print("BOOTSTRAP_APPLY_1_STDERR:", app1_cp.stderr)
+            raise RuntimeError(f"bootstrap_stack.py --apply exited {app1_cp.returncode}")
         app1_json = json.loads(app1_cp.stdout)
         assert app1_json["ok"] and not app1_json["dry_run"], app1_json
         created = [a for a in app1_json["actions"] if a["status"] == "created"]

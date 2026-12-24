@@ -95,7 +95,7 @@ jobs:
           "${COMPOSE[@]}" up -d jellyfin bazarr seerr maintainerr caddy
 
           SERVICES="jellyfin bazarr seerr maintainerr"
-          for attempt in $(seq 1 48); do
+          for attempt in $(seq 1 24); do
             OUT="$("${COMPOSE[@]}" ps --format json)"
             RES="$(python3 -c '
           import json, sys
@@ -107,9 +107,9 @@ jobs:
           not_ok = {k: by[k] for k in sorted(expected & set(by)) if by[k] != "healthy"}
           print("ALL_HEALTHY" if not missing and not not_ok else f"WAITING missing={missing} states={not_ok}")
           ' "$OUT" "$SERVICES")"
-            echo "[${attempt}/48] $RES"
+            echo "[${attempt}/24] $RES"
             if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
-            if [ "$attempt" -eq 48 ]; then
+            if [ "$attempt" -eq 24 ]; then
               "${COMPOSE[@]}" ps
               "${COMPOSE[@]}" logs --tail 50
               exit 1
@@ -174,7 +174,7 @@ jobs:
               --profile media-management --profile requests --profile retention --profile quality-profiles --profile proxy \
               down -v --remove-orphans || true
           fi
-          rm -rf "$E2E_ROOT"
+          sudo rm -rf "$E2E_ROOT"
 
   e2e-optional-ops:
     runs-on: ubuntu-latest
@@ -318,4 +318,4 @@ jobs:
               --profile monitoring --profile updates --profile autoheal --profile tools \
               down -v --remove-orphans || true
           fi
-          rm -rf "$E2E_ROOT"
+          sudo rm -rf "$E2E_ROOT"

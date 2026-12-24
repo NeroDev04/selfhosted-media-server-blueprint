@@ -290,6 +290,7 @@ services:
     image: ${SEERR_IMAGE:-ghcr.io/seerr-team/seerr:v3.5.2}
     container_name: seerr
     profiles: ["requests"]
+    user: "${PUID:-1000}:${PGID:-1000}"
     init: true
     environment:
       - LOG_LEVEL=info
@@ -332,6 +333,7 @@ services:
     image: ${MAINTAINERR_IMAGE:-ghcr.io/maintainerr/maintainerr:3.34.0}
     container_name: maintainerr
     profiles: ["retention"]
+    user: "${PUID:-1000}:${PGID:-1000}"
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/opt/app/start.sh"]
     environment:
       - PUID=${PUID:-1000}

@@ -251,6 +251,24 @@ def main() -> int:
         if app1_cp.returncode != 0:
             print("BOOTSTRAP_APPLY_1_REPORT:", app1_cp.stdout)
             print("BOOTSTRAP_APPLY_1_STDERR:", app1_cp.stderr)
+            # Probe exact Radarr 400 validation message (sanitized; never print keys!)
+            probe_body = {
+                "enable": True, "protocol": "usenet", "priority": 1,
+                "removeCompletedDownloads": False, "removeFailedDownloads": False,
+                "name": "SABnzbd", "implementation": "Sabnzbd", "configContract": "SabnzbdSettings",
+                "fields": [
+                    {"name": "host", "value": "sabnzbd"}, {"name": "port", "value": 8080},
+                    {"name": "useSsl", "value": False}, {"name": "urlBase", "value": ""},
+                    {"name": "apiKey", "value": sab_key}, {"name": "username", "value": ""},
+                    {"name": "password", "value": ""}, {"name": "movieCategory", "value": "movies"},
+                ], "tags": [],
+            }
+            pst, ptxt = _http_req("POST", "http://127.0.0.1:7878/api/v3/downloadclient", headers={"X-Api-Key": radarr_key}, payload=probe_body)
+            safe_ptxt = ptxt
+            for s in all_secrets:
+                if s:
+                    safe_ptxt = safe_ptxt.replace(s, "***")
+            print(f"RADARR_SAB_PROBE HTTP {pst}: {safe_ptxt[:1200]}")
             raise RuntimeError(f"bootstrap_stack.py --apply exited {app1_cp.returncode}")
         app1_json = json.loads(app1_cp.stdout)
         assert app1_json["ok"] and not app1_json["dry_run"], app1_json

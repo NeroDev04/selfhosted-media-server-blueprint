@@ -25,7 +25,9 @@ import xml.etree.ElementTree as ET
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from toolkit.sync_clients import DownloaderClient  # noqa: E402
+from toolkit.sync_access import run_access_sync_task  # noqa: E402
+from toolkit.sync_clients import ArrApiClient, DownloaderClient, JellyfinApiClient  # noqa: E402
+from toolkit.sync_tasks import run_sab_tuning_apply_task, run_unfound_movies_task  # noqa: E402
 
 
 def _http_req(
@@ -410,6 +412,40 @@ def main() -> int:
         print(f"SABNZBD_RESTORED_LIMIT: {restored_val!r}")
         assert restored_val == orig_limit or restored_val in ("0", "", "0.0", "100"), f"Unexpected restored speedlimit: {restored_val!r}"
         print("SABNZBD_LIVE_MUTATION_AND_RESTORE_OK")
+
+        # 5. Live non-destructive parity checks against real Jellyfin 12 / Radarr / SABnzbd 5.2
+        jf_client = JellyfinApiClient("http://127.0.0.1:8096", jf_key)
+        folders = jf_client.media_folders()
+        assert isinstance(folders, list), f"Expected Jellyfin media_folders list, got {type(folders).__name__}"
+        access_map_path = Path(td) / "live_access_map.json"
+        access_map_path.write_text(
+            json.dumps({"users": [{"jellyfin_user": "e2e_admin", "allow_folders": [], "allow_downloads": False}]}),
+            encoding="utf-8",
+        )
+        acc_prev = run_access_sync_task(
+            jellyfin=jf_client,
+            access_map_file=str(access_map_path),
+            confirm_hash="",
+            excluded_usernames=frozenset(),
+            max_changes=5,
+            apply_actions=False,
+        )
+        _assert_no_secrets(json.dumps(acc_prev), all_secrets, "access_sync live preview")
+        assert acc_prev["dry_run"] is True and acc_prev["map_sha256"] and not acc_prev["blocked"], acc_prev
+
+        radarr_client = ArrApiClient("http://127.0.0.1:7878", radarr_key, service="radarr")
+        unf = run_unfound_movies_task(
+            movies=radarr_client.library("/api/v3/movie"),
+            alerted_ids=set(),
+            grace_sec=7200.0,
+            now=time.time(),
+        )
+        assert unf["dry_run"] is True and not unf["blocked"], unf
+
+        sab_misc = sab.get_misc_config()
+        tun_prev = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store={}, apply_actions=False)
+        assert tun_prev["dry_run"] is True and not tun_prev["blocked"], tun_prev
+        print("PARITY_LIVE_PREVIEW_OK (Jellyfin 12 media_folders + access_sync, Radarr unfound, SAB tuning)")
 
     print("ALL_LIVE_E2E_CHECKS_PASSED")
     return 0

@@ -40,6 +40,7 @@ Step A - Local inventory (I run commands myself and reply with anonymized result
 
 Step B - Plan modular profiles and configuration:
 - Recommend suitable values/placeholders for `.env` (PUID, PGID, DOCKER_GID, TIMEZONE, storage paths, `--tier auto|compact|balanced|performance` resource limits, auto-detected MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE).
+- If I want optional `media-sync` parity modules (all OFF by default), explain their dry-run preview first and note required safety confirmations: `MEDIA_SYNC_LIVE_CARDS_ENABLED` (https webhook only, local secret), `MEDIA_SYNC_ENABLE_ACCESS_SYNC` (local JSON copied from `templates/media-sync/access-map.example.json` + `map_sha256` confirmation), `MEDIA_SYNC_ENABLE_DELETION_SYNC` (plan hash confirmation + cap + recovery log), `MEDIA_SYNC_ENABLE_UNFOUND_MOVIES`, `MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL`, `MEDIA_SYNC_ENABLE_FORCE_IMPORT`, and `MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY`. Never ask for real usernames, webhook URLs, or access-map contents in chat.
 - Ask which optional overlays (gpu-intel, gpu-vaapi-generic, gpu-nvidia, thermal-linux-example) and profiles (media-management, usenet, requests, retention, quality-profiles, automation, monitoring, updates, autoheal, remote-cloudflare, remote-tailscale, proxy, tools) I actually need — keep everything else disabled.
 - If I want quality profiles (`quality-profiles`), point me to `templates/recyclarr/` and official Recyclarr / TRaSH-Guides docs instead of inventing bundled profiles.
 

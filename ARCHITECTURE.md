@@ -45,12 +45,14 @@ scripts/
     sync_config.py                SyncSettings + invariant validation
     sync_clients.py               Optional Jellyfin/Sonarr/Radarr/SAB/Seerr/Maintainerr clients
     sync_cards.py                 Neutral event/progress cards, Markdown, dedup tracker
+    sync_live_cards.py            Opt-in live-edited Discord progress cards (429/404 safe, https-only)
+    sync_access.py                Opt-in explicit Jellyfin user policy sync (hash-gated + snapshots)
     sync_media_ops.py             Claims, retry breaker, queue classifier, consistency, debounce
     sync_retention.py             Fail-closed 3-stage hysteresis retention planner
-    sync_tasks.py                 8 opt-in task loops (all default false + triple opt-in) + Markdown summary
+    sync_tasks.py                 12 opt-in task loops (all default false + triple opt-in) + Markdown summary
     sync_queue.py                 Throttle hysteresis, /proc/stat load, tuning diff, access audit
 host/                             Commented OS templates (never auto-installed)
-templates/                        Optional Caddy, Recyclarr starter, and init wrapper examples
+templates/                        Optional Caddy, Recyclarr starter, access-map example, init wrapper
 tests/                            Isolated tests with synthetic fixtures only
 ```
 
@@ -75,20 +77,56 @@ tests/                            Isolated tests with synthetic fixtures only
    - Protects configured tags (`keep`, `favorite`, `protected`, …), favorites (even in stage 3 unless explicitly overridden), active streams, exclusions, and minimum retention/inactivity windows.
    - Emits proposals only unless **both** `MEDIA_SYNC_DRY_RUN=false` + `--apply` **and** `MEDIA_SYNC_RETENTION_DELETE_ENABLED=true` are set **and** `StorageGuard.jit_write_probe()` succeeds.
 
+## Functional Parity Matrix (Neutral Reference Capability vs. Public Blueprint)
+
+| Functional Area (Neutral) | Status | Public Implementation / Notes |
+| :--- | :--- | :--- |
+| Live-updated Discord progress cards | **Implemented (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`): neutral edit-in-place embeds, `429 Retry-After` cooldown, `404` recovery, `https://` poster/webhook check, zero mentions/tokens. |
+| Branded panorama/banner image rendering | **Excluded** | Omitted intentionally (static branded artwork / asset-heavy); neutral text/embed cards replace it. |
+| Explicit user access synchronization | **Implemented (opt-in)** | `sync_access.py` (`MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`): explicit JSON map, rejects wildcards/global grants/unknown folders, requires `map_sha256` confirmation, saves `previous_policy` rollback snapshots. |
+| Read-only least-privilege access audit | **Implemented** | `sync_queue.audit_user_access()` flags `EnableAllFolders` / `IsAdministrator` for non-service accounts. |
+| Client-specific homescreen YAML sync / custom boxset purge | **Excluded** | Client-specific config format & custom collection deletion omitted for safety; users manage homescreens/collections inside Jellyfin. |
+| Cross-service deletion & Seerr request sync | **Implemented (opt-in)** | `run_deletion_sync_task` (`MEDIA_SYNC_ENABLE_DELETION_SYNC=false`, `MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS=false`): triple opt-in + confirmed `plan_sha256` + `max_deletions` cap + active stream/download/tag protection + `recovery_log` written before deletion. |
+| Favorite-to-tag protection sync | **Implemented (opt-in)** | `run_favorite_sync_task` propagates Jellyfin favorites to protected Radarr/Sonarr tags. |
+| Maintainerr exclusion guard (tags, import age, episode favorites) | **Implemented (opt-in)** | `run_maintainerr_guard_task` protects tagged items, recently imported items (`MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS=60`), and series with favorited episodes. |
+| Auto-import scan for completed queue items | **Implemented (opt-in)** | `run_auto_import_task` triggers `DownloadedMoviesScan`/`DownloadedEpisodesScan` when settled and `mount_ok=true`. |
+| Blocked-queue `ManualImport` fallback | **Implemented (opt-in)** | `run_force_import_task` (`MEDIA_SYNC_ENABLE_FORCE_IMPORT=false`): path-containment, symlink, sample, size, and unique-candidate checks before `ManualImport`. |
+| Orphaned download alias-match `ManualImport` | **Partial** | Blocked-queue `ManualImport` fallback is implemented; blind folder-scan alias matching without a queue record is intentionally omitted to avoid false-positive imports. |
+| Queue auto-healing & retry circuit breaker | **Implemented (opt-in)** | `run_queue_healing_task` + `RetryCircuitBreaker` (grace period, cooldown, lockout). |
+| Backlog search (missing monitored items) | **Implemented (opt-in)** | `run_backlog_search_task` with retry budget & per-cycle cap. |
+| Unfound-movie one-time alert monitor | **Implemented (opt-in, read-only)** | `run_unfound_movies_task` (`MEDIA_SYNC_ENABLE_UNFOUND_MOVIES=false`, grace `7200s`), deduplicated in `state.json`, clears when resolved. |
+| Failed request healing (Seerr) | **Implemented (opt-in)** | `run_request_healing_task` retries failed Seerr requests within retry budget. |
+| Dynamic downloader bandwidth throttling | **Implemented (opt-in)** | `sync_queue.plan_throttle_tier` + live `set_speedlimit` hysteresis (`SAB_THROTTLE_ENABLED=false`). |
+| Sequential episode priority & deleted-title slot purge | **Implemented (opt-in)** | `run_sab_queue_control_task` (`MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL=false`, purge additionally requires `MEDIA_SYNC_SAB_PURGE_DELETED=false`->`true` + readable libraries). |
+| Startup downloader misc config tuning | **Implemented (opt-in)** | Read-only `compute_tuning_diff` by default; `run_sab_tuning_apply_task` (`MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY=false`) writes `sab_tuning_backup` before mutating. |
+| Staging cleanup (`complete/` & `incomplete/`) | **Implemented (opt-in)** | `run_usenet_cleanup_task` age-gated, non-symlink, containment-checked, fail-closed on missing queue/mount. Orphaned SABnzbd slot guessing without explicit deletion records is omitted. |
+| 3-stage storage retention safeguards (`80/90/95%`) | **Implemented** | `sync_retention.py` hysteresis planner, favorite/tag/stream/API/mount fail-closed guards, triple opt-in + JIT write probe. |
+| Season-level retention pruning inside one series | **Partial** | Item-level (movie/series) retention is implemented; partial per-season deletion inside active series is omitted to keep recovery simple and predictable. |
+| Backup, SQLite integrity, mirror, optional `rclone`, restore | **Implemented** | `backup_configs.sh`, `restore_from_backup.sh` (tar-slip/symlink/sidecar safe, `.env` excluded by default). |
+| Monitoring, update collector, host maintenance, thermal limiter | **Implemented (opt-in)** | `monitoring`, `updates`, `container_update_report.py`, `host_maintenance.py`, `cpu_thermal_limit.py`. |
+| Custom Jellyfin UI themes, binary patches & private XML presets | **Excluded** | Unlicensed assets / fragile version-coupled patches excluded; install optional themes/plugins only from official Jellyfin docs (`https://jellyfin.org/docs/`). |
+| Language-specific quality-profile YAMLs & indexer/provider presets | **Excluded** | Generic starter skeleton only (`templates/recyclarr/`); configure authorized sources and profiles locally via official docs. |
+
+### Rollback & Recovery Artifacts (`media_sync_state.json`, mode `0600`)
+
+- **`access_snapshots`**: stores up to 20 `previous_policy` objects captured immediately before `access_sync` modifies a Jellyfin user. To roll back, POST the saved `previous_policy` back to `/Users/{user_id}/Policy` (or revert in the Jellyfin Dashboard).
+- **`recovery_log`**: stores up to 100 removed-item records (IDs, title, path, `tmdbId`/`tvdbId`/`imdbId`, quality profile, root folder, timestamp) written **before** `deletion_sync` removes an entry so operators can re-add items cleanly if needed.
+- **`sab_tuning_backup`**: stores original SABnzbd `misc` values before `sab_tuning_apply` updates them; restore via SABnzbd UI or `mode=set_config&section=misc`.
+
 ## Verified vs. Unverified Status
 
 | Area | Layer | Status |
 | :--- | :--- | :--- |
-| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
+| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 72/72 tests, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
 | `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |
 | Optional media apps (`bazarr`, `seerr`, `maintainerr`, `proxy`/`caddy`) | Live Container E2E | **Passed** (`e2e-optional-profiles.yml`; `seerr`/`maintainerr` run as `PUID:PGID`, `maintainerr` `:ro` media, `caddy` `Caddyfile.example` validated + local `:80` proxy header check without external ACME) |
 | `recyclarr:9.1.0` (`quality-profiles`) | CLI Smoke Only | **Passed CLI smoke** (`recyclarr recyclarr --version`/`--help`; **no live profile sync tested**) |
 | Optional ops (`socket-proxy` GET-only, `beszel`, `dozzle`, `diun`, `autoheal`, `code-server`) | Live Container E2E | **Passed** (`e2e-optional-profiles.yml`; `POST /containers/create -> 405`, `code-server` fail-closed + disposable password; `beszel-agent` requires user hub key/token) |
-| `bootstrap_stack.py --dry-run/--apply` + idempotency + live `media-sync` reads & SAB `set_speedlimit` | Live Local API E2E | **Passed** (`e2e-live-api.yml`, `tests/live_e2e_harness.py`; disposable keys, 0 indexers, Jellyfin 12 `MediaBrowser Token` auth, SABnzbd `host_whitelist` + runtime `speedlimit` restore) |
-| `media-sync` active mutations (all 8 tasks, triple opt-in, protections, 500/401 & mount fail-closed) | HTTP Contract Integration | **Passed against local in-process HTTP servers** (`tests/test_media_sync_api_integration.py`, **not** live mutations against real upstream services) |
-| `remote-cloudflare`, `remote-tailscale`, `beszel-agent` hub pairing | External Account | **Not tested** (require external tunnel/tailnet/hub credentials) |
+| `bootstrap_stack.py --dry-run/--apply` + idempotency + live `media-sync` reads, Jellyfin 12 `MediaFolders`/`access_sync` preview, Radarr `unfound_movies` read, SAB tuning preview & runtime `set_speedlimit` | Live Local API E2E | **Passed** (`e2e-live-api.yml`, `tests/live_e2e_harness.py`; disposable keys, 0 indexers, Jellyfin 12 `MediaBrowser Token` auth, SABnzbd `host_whitelist` + runtime `speedlimit` restore) |
+| `media-sync` active mutations (12 task loops, live Discord progress cards, explicit Jellyfin access sync, hash-confirmed deletion/Seerr sync, protections, 429/404/500/401 & mount fail-closed) | HTTP Contract Integration | **Passed against local in-process HTTP servers** (`tests/test_media_sync_api_integration.py`, `tests/test_live_cards.py`, `tests/test_access_sync.py`, `tests/test_parity_tasks.py` — **not** live mutations against real upstream services) |
+| Live Discord webhook delivery, `remote-cloudflare`, `remote-tailscale`, `beszel-agent` hub pairing | External Account | **Not tested** (require external webhook/tunnel/tailnet/hub credentials) |
 | `arm64` / `aarch64`, macOS / Windows / Podman | Platform | **Not tested** (no runner/host runtime test here) |
 | `gpu-intel`, `gpu-vaapi-generic`, `gpu-nvidia` | Hardware | **Syntax checked only** (no physical GPU on standard CI runners) |
 | `cpu_thermal_limit.py` / `host/modprobe/*` / `host_maintenance.py --apply` | Host / Hardware | **Unit/fake-sysfs/fake-apt only** (not applied to live host OS/sensors) |

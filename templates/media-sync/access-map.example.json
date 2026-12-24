@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy outside git (e.g. ./runtime/config/access-map.json, chmod 600). Replace placeholders with local Jellyfin usernames and library folder names.",
+  "users": [
+    {
+      "jellyfin_user": "example-viewer",
+      "allow_folders": [
+        "Movies",
+        "Shows"
+      ],
+      "enable_all_folders": false,
+      "is_administrator": false,
+      "allow_downloads": false,
+      "allow_remote_access": true,
+      "max_parental_rating": null
+    }
+  ]
+}

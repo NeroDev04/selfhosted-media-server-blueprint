@@ -166,8 +166,31 @@ class SyncSettings:
     enable_request_healing: bool = False
     enable_usenet_cleanup: bool = False
     usenet_cleanup_max_age_hours: float = 72.0
+    incomplete_dir: str = ""
+    incomplete_max_age_hours: float = 24.0
     backlog_search_cooldown_sec: float = 6 * 3600.0
     favorite_tag_name: str = "favorite"
+
+    # Extended parity modules (ALL disabled / read-only by default!)
+    live_cards_enabled: bool = False
+    live_cards_min_edit_sec: float = 30.0
+    live_cards_max_active: int = 5
+    live_cards_delete_on_complete: bool = False
+    enable_access_sync: bool = False
+    access_map_file: str = ""
+    access_confirm_hash: str = ""
+    access_max_changes: int = 5
+    deletion_sync_seerr_requests: bool = False
+    deletion_max_per_cycle: int = 3
+    deletion_confirm_hash: str = ""
+    maintainerr_min_age_days: int = 60
+    enable_unfound_movies: bool = False
+    unfound_grace_sec: float = 7200.0
+    enable_sab_queue_control: bool = False
+    sab_purge_deleted: bool = False
+    enable_force_import: bool = False
+    force_import_min_size_mb: float = 50.0
+    enable_sab_tuning_apply: bool = False
 
     @classmethod
     def from_env(cls) -> SyncSettings:
@@ -245,8 +268,29 @@ class SyncSettings:
             enable_request_healing=env_bool("MEDIA_SYNC_ENABLE_REQUEST_HEALING", False),
             enable_usenet_cleanup=env_bool("MEDIA_SYNC_ENABLE_USENET_CLEANUP", False),
             usenet_cleanup_max_age_hours=env_float("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS", 72.0),
+            incomplete_dir=env_str("MEDIA_SYNC_INCOMPLETE_DIR", ""),
+            incomplete_max_age_hours=env_float("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS", 24.0),
             backlog_search_cooldown_sec=env_float("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC", 6 * 3600.0),
             favorite_tag_name=env_str("MEDIA_SYNC_FAVORITE_TAG", "favorite").lower(),
+            live_cards_enabled=env_bool("MEDIA_SYNC_LIVE_CARDS_ENABLED", False),
+            live_cards_min_edit_sec=env_float("MEDIA_SYNC_LIVE_CARDS_MIN_EDIT_SEC", 30.0),
+            live_cards_max_active=env_int("MEDIA_SYNC_LIVE_CARDS_MAX_ACTIVE", 5, min_val=1, max_val=20),
+            live_cards_delete_on_complete=env_bool("MEDIA_SYNC_LIVE_CARDS_DELETE_ON_COMPLETE", False),
+            enable_access_sync=env_bool("MEDIA_SYNC_ENABLE_ACCESS_SYNC", False),
+            access_map_file=env_str("MEDIA_SYNC_ACCESS_MAP_FILE", ""),
+            access_confirm_hash=env_str("MEDIA_SYNC_ACCESS_CONFIRM_HASH", ""),
+            access_max_changes=env_int("MEDIA_SYNC_ACCESS_MAX_CHANGES", 5, min_val=1, max_val=50),
+            deletion_sync_seerr_requests=env_bool("MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS", False),
+            deletion_max_per_cycle=env_int("MEDIA_SYNC_DELETION_MAX_PER_CYCLE", 3, min_val=1, max_val=50),
+            deletion_confirm_hash=env_str("MEDIA_SYNC_DELETION_CONFIRM_HASH", ""),
+            maintainerr_min_age_days=env_int("MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS", 60, min_val=0, max_val=3650),
+            enable_unfound_movies=env_bool("MEDIA_SYNC_ENABLE_UNFOUND_MOVIES", False),
+            unfound_grace_sec=env_float("MEDIA_SYNC_UNFOUND_GRACE_SEC", 7200.0),
+            enable_sab_queue_control=env_bool("MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL", False),
+            sab_purge_deleted=env_bool("MEDIA_SYNC_SAB_PURGE_DELETED", False),
+            enable_force_import=env_bool("MEDIA_SYNC_ENABLE_FORCE_IMPORT", False),
+            force_import_min_size_mb=env_float("MEDIA_SYNC_FORCE_IMPORT_MIN_SIZE_MB", 50.0),
+            enable_sab_tuning_apply=env_bool("MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY", False),
         )
 
     def validate(self) -> list[str]:
@@ -273,8 +317,16 @@ class SyncSettings:
             errors.append("I/O wait throttle thresholds must satisfy 0 <= high <= critical <= 100.")
         if self.usenet_cleanup_max_age_hours < 1.0:
             errors.append("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS must be >= 1.0.")
+        if self.incomplete_max_age_hours < 1.0:
+            errors.append("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS must be >= 1.0.")
         if self.backlog_search_cooldown_sec < 60.0:
             errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be >= 60.0.")
+        if self.live_cards_min_edit_sec < 1.0:
+            errors.append("MEDIA_SYNC_LIVE_CARDS_MIN_EDIT_SEC must be >= 1.0.")
+        if self.unfound_grace_sec < 60.0:
+            errors.append("MEDIA_SYNC_UNFOUND_GRACE_SEC must be >= 60.0.")
+        if self.force_import_min_size_mb < 1.0:
+            errors.append("MEDIA_SYNC_FORCE_IMPORT_MIN_SIZE_MB must be >= 1.0.")
         return errors
 
     def configured_services(self) -> list[str]:

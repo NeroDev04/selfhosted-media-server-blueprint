@@ -102,6 +102,42 @@ class JellyfinApiClient(_BaseClient):
             return data["Items"]
         return None
 
+    def user_episode_favorites(self, user_id: str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode(
+            {
+                "Recursive": "true",
+                "Filters": "IsFavorite",
+                "IncludeItemTypes": "Episode",
+                "Fields": "SeriesId,SeriesName,ProviderIds",
+            }
+        )
+        safe_uid = urllib.parse.quote(user_id, safe="")
+        data = self._get(f"/Users/{safe_uid}/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
+    def media_folders(self, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        data = self._get("/Library/MediaFolders", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
+    def update_user_policy(self, user_id: str, policy: dict[str, Any], *, timeout: float = 8.0) -> bool:
+        if not self.configured or not user_id.strip():
+            return False
+        safe_uid = urllib.parse.quote(user_id, safe="")
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/Users/{safe_uid}/Policy",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=policy,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
 
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""
@@ -229,6 +265,13 @@ class ArrApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def manual_import_candidates(self, folder: str, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
+        if not self.configured or not folder.strip():
+            return None
+        qs = urllib.parse.urlencode({"folder": folder, "filterExistingFiles": "true"})
+        data = self._get(f"/api/v3/manualimport?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
 
 class DownloaderClient(_BaseClient):
     """SABnzbd-compatible API client for authorized Usenet queue monitoring."""
@@ -265,6 +308,33 @@ class DownloaderClient(_BaseClient):
         data = self._api({"mode": "pause"}, timeout=timeout)
         return isinstance(data, dict) and bool(data.get("status", False))
 
+    def set_misc_config(self, keyword: str, value: str, *, timeout: float = 6.0) -> bool:
+        if not keyword.strip():
+            return False
+        data = self._api(
+            {"mode": "set_config", "section": "misc", "keyword": keyword, "value": value},
+            timeout=timeout,
+        )
+        return isinstance(data, dict) and bool(data.get("status", False))
+
+    def queue_priority(self, nzo_id: str, priority: int, *, timeout: float = 6.0) -> bool:
+        if not nzo_id.strip():
+            return False
+        data = self._api(
+            {"mode": "queue", "name": "priority", "value": nzo_id, "value2": str(int(priority))},
+            timeout=timeout,
+        )
+        return isinstance(data, dict) and bool(data.get("status", False))
+
+    def delete_queue_item(self, nzo_id: str, *, del_files: bool = False, timeout: float = 6.0) -> bool:
+        if not nzo_id.strip():
+            return False
+        data = self._api(
+            {"mode": "queue", "name": "delete", "value": nzo_id, "del_files": "1" if del_files else "0"},
+            timeout=timeout,
+        )
+        return isinstance(data, dict) and bool(data.get("status", False))
+
 
 class RequestClient(_BaseClient):
     """Read-only client compatible with Seerr/Jellyseerr API v1."""
@@ -294,6 +364,20 @@ class RequestClient(_BaseClient):
         status, _, err = self.http.request(
             "POST",
             f"{self.base_url}/api/v1/request/{safe_id}/retry",
+            headers={"X-Api-Key": self.api_key},
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
+    def delete_request(self, request_id: int | str, *, timeout: float = 8.0) -> bool:
+        if not self.configured:
+            return False
+        safe_id = urllib.parse.quote(str(request_id), safe="")
+        status, _, err = self.http.request(
+            "DELETE",
+            f"{self.base_url}/api/v1/request/{safe_id}",
             headers={"X-Api-Key": self.api_key},
             timeout=timeout,
             service=self.service,

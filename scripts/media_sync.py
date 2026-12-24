@@ -40,12 +40,18 @@ from toolkit.http_client import HttpClient, ServiceHealth  # noqa: E402
 from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
+from toolkit.sync_access import run_access_sync_task  # noqa: E402
 from toolkit.sync_cards import (  # noqa: E402
     CardTracker,
     build_event_card,
     build_progress_card,
     card_to_webhook_payload,
     extract_quality_label,
+)
+from toolkit.sync_live_cards import (  # noqa: E402
+    DiscordLiveTransport,
+    LiveCardManager,
+    slots_to_card_items,
 )
 from toolkit.sync_clients import (  # noqa: E402
     ArrApiClient,
@@ -77,9 +83,13 @@ from toolkit.sync_tasks import (  # noqa: E402
     run_backlog_search_task,
     run_deletion_sync_task,
     run_favorite_sync_task,
+    run_force_import_task,
     run_maintainerr_guard_task,
     run_queue_healing_task,
     run_request_healing_task,
+    run_sab_queue_control_task,
+    run_sab_tuning_apply_task,
+    run_unfound_movies_task,
     run_usenet_cleanup_task,
 )
 
@@ -177,6 +187,17 @@ class MediaSyncRuntime:
             lockout_sec=settings.retry_lockout_sec,
             long_lockout_sec=settings.retry_long_lockout_sec,
         )
+        self.live_cards = LiveCardManager(
+            DiscordLiveTransport(settings.notify_webhook_url, source="media-sync"),
+            min_edit_sec=settings.live_cards_min_edit_sec,
+            max_active=settings.live_cards_max_active,
+            delete_on_complete=settings.live_cards_delete_on_complete,
+            source="media-sync",
+        )
+        self._access_snapshots: list[dict[str, Any]] = []
+        self._recovery_log: list[dict[str, Any]] = []
+        self._unfound_alerted: set[str] = set()
+        self._sab_tuning_backup: dict[str, Any] = {}
         self._first_seen_queue: dict[str, float] = {}
         self._prev_cpu = read_proc_stat()
         self._throttle_tier = TIER_UNLIMITED
@@ -191,6 +212,15 @@ class MediaSyncRuntime:
             return
         self.cards.load(raw.get("cards_seen"))
         self.breaker.load(raw.get("retry_state"))
+        self.live_cards.load(raw.get("live_cards"))
+        if isinstance(raw.get("access_snapshots"), list):
+            self._access_snapshots = [x for x in raw["access_snapshots"] if isinstance(x, dict)]
+        if isinstance(raw.get("recovery_log"), list):
+            self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
+        if isinstance(raw.get("unfound_alerted"), list):
+            self._unfound_alerted = {str(x) for x in raw["unfound_alerted"]}
+        if isinstance(raw.get("sab_tuning_backup"), dict):
+            self._sab_tuning_backup = dict(raw["sab_tuning_backup"])
         self._storage_stage = int(raw.get("storage_stage", 0) or 0)
         self._throttle_tier = int(raw.get("throttle_tier", TIER_UNLIMITED) or TIER_UNLIMITED)
 
@@ -198,6 +228,11 @@ class MediaSyncRuntime:
         data = {
             "cards_seen": self.cards.export(),
             "retry_state": self.breaker.export(),
+            "live_cards": self.live_cards.export(),
+            "access_snapshots": self._access_snapshots,
+            "recovery_log": self._recovery_log,
+            "unfound_alerted": sorted(self._unfound_alerted),
+            "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
             "throttle_tier": self._throttle_tier,
         }
@@ -265,6 +300,7 @@ class MediaSyncRuntime:
 
         # 2. Download queue monitoring & dynamic throttle planning (isolated)
         sab_queue: Optional[dict[str, Any]] = None
+        sab_misc_cfg: Optional[dict[str, Any]] = None
         if self.sab.configured:
             try:
                 sab_queue = self.sab.queue()
@@ -288,8 +324,8 @@ class MediaSyncRuntime:
                             quality=extract_quality_label(name),
                         )
                         summary["progress_cards"].append(card)
-                misc_cfg = self.sab.get_misc_config()
-                summary["tuning_diff"] = compute_tuning_diff(misc_cfg)
+                sab_misc_cfg = self.sab.get_misc_config()
+                summary["tuning_diff"] = compute_tuning_diff(sab_misc_cfg)
             except Exception as exc:
                 summary["errors"].append(f"sabnzbd: {type(exc).__name__}")
 
@@ -502,12 +538,20 @@ class MediaSyncRuntime:
                     sonarr=self.sonarr,
                     protected_tags=self.s.protected_tags,
                     apply_actions=self.apply_mode,
+                    min_age_days=self.s.maintainerr_min_age_days,
+                    jellyfin=self.jellyfin,
+                    excluded_usernames=self.s.service_usernames,
                 )
             except Exception as exc:
                 summary["errors"].append(f"maintainerr_guard: {type(exc).__name__}")
 
         if self.s.enable_deletion_sync:
             try:
+                del_active_terms: set[str] = set()
+                if sab_queue:
+                    for slot in sab_queue.get("slots") or []:
+                        if isinstance(slot, dict) and slot.get("filename"):
+                            del_active_terms.add(str(slot["filename"]))
                 summary["tasks"]["deletion_sync"] = run_deletion_sync_task(
                     radarr=self.radarr,
                     sonarr=self.sonarr,
@@ -515,6 +559,16 @@ class MediaSyncRuntime:
                     mount_ok=m_ok,
                     retention_delete_enabled=self.s.retention_delete_enabled,
                     apply_actions=self.apply_mode,
+                    seerr=self.seerr,
+                    seerr_requests=seerr_reqs,
+                    sync_seerr_requests=self.s.deletion_sync_seerr_requests,
+                    jellyfin_sessions=jf_sessions,
+                    active_terms=del_active_terms,
+                    max_deletions=self.s.deletion_max_per_cycle,
+                    confirm_hash=self.s.deletion_confirm_hash,
+                    require_confirm_hash=True,
+                    recovery_log=self._recovery_log,
+                    now=now,
                 )
             except Exception as exc:
                 summary["errors"].append(f"deletion_sync: {type(exc).__name__}")
@@ -559,9 +613,113 @@ class MediaSyncRuntime:
                     max_age_hours=self.s.usenet_cleanup_max_age_hours,
                     now=now,
                     apply_actions=self.apply_mode,
+                    incomplete_dir=self.s.incomplete_dir,
+                    incomplete_max_age_hours=self.s.incomplete_max_age_hours,
                 )
             except Exception as exc:
                 summary["errors"].append(f"usenet_cleanup: {type(exc).__name__}")
+
+        if self.s.live_cards_enabled:
+            try:
+                items = slots_to_card_items(sab_queue, max_active=self.s.live_cards_max_active)
+                summary["tasks"]["live_cards"] = self.live_cards.sync(
+                    items,
+                    now=now,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"live_cards: {type(exc).__name__}")
+
+        if self.s.enable_access_sync:
+            try:
+                summary["tasks"]["access_sync"] = run_access_sync_task(
+                    jellyfin=self.jellyfin,
+                    access_map_file=self.s.access_map_file,
+                    confirm_hash=self.s.access_confirm_hash,
+                    excluded_usernames=self.s.service_usernames,
+                    max_changes=self.s.access_max_changes,
+                    apply_actions=self.apply_mode,
+                    snapshots=self._access_snapshots,
+                    now=now,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"access_sync: {type(exc).__name__}")
+
+        if self.s.enable_unfound_movies and self.radarr.configured:
+            try:
+                unfound_res = run_unfound_movies_task(
+                    movies=self.radarr.library("/api/v3/movie"),
+                    alerted_ids=self._unfound_alerted,
+                    grace_sec=self.s.unfound_grace_sec,
+                    now=now,
+                )
+                summary["tasks"]["unfound_movies"] = unfound_res
+                for alert in unfound_res.get("alerts") or []:
+                    ev = self._emit_card(
+                        f"unfound:radarr:{alert['id']}",
+                        build_event_card(
+                            "unfound_movie",
+                            f"No release found: {alert['title']}",
+                            [f"Age: {alert['age_hours']} h", "Action: manual indexer/profile check"],
+                            severity="warn",
+                        ),
+                        now=now,
+                    )
+                    if ev:
+                        summary["events"].append(ev)
+            except Exception as exc:
+                summary["errors"].append(f"unfound_movies: {type(exc).__name__}")
+
+        if self.s.enable_sab_queue_control and self.sab.configured:
+            try:
+                purge_titles = {
+                    str(rec.get("title") or "")
+                    for rec in self._recovery_log
+                    if rec.get("title")
+                }
+                libs_ok = False
+                if self.s.sab_purge_deleted:
+                    r_ok = (not self.radarr.configured) or (self.radarr.library("/api/v3/movie") is not None)
+                    s_ok = (not self.sonarr.configured) or (self.sonarr.library("/api/v3/series") is not None)
+                    libs_ok = r_ok and s_ok
+                summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
+                    sab=self.sab,
+                    sab_queue=sab_queue,
+                    purge_titles=purge_titles,
+                    enable_purge=self.s.sab_purge_deleted,
+                    libraries_ok=libs_ok,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"sab_queue_control: {type(exc).__name__}")
+
+        if self.s.enable_force_import:
+            for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                if not client.configured:
+                    continue
+                try:
+                    summary["tasks"][f"force_import_{app_name}"] = run_force_import_task(
+                        app_name=app_name,
+                        client=client,
+                        queue_records=arr_queues.get(app_name),
+                        downloads_dir=self.s.downloads_dir,
+                        mount_ok=m_ok,
+                        apply_actions=self.apply_mode,
+                        min_size_mb=self.s.force_import_min_size_mb,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"force_import_{app_name}: {type(exc).__name__}")
+
+        if self.s.enable_sab_tuning_apply and self.sab.configured:
+            try:
+                summary["tasks"]["sab_tuning_apply"] = run_sab_tuning_apply_task(
+                    sab=self.sab,
+                    misc_cfg=sab_misc_cfg,
+                    backup_store=self._sab_tuning_backup,
+                    apply_actions=self.apply_mode,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"sab_tuning_apply: {type(exc).__name__}")
 
         self._write_heartbeat()
         self._save_state()

@@ -407,6 +407,10 @@ def run_wizard(args: argparse.Namespace) -> int:
     print("  8. Preview backup:          ./scripts/backup_configs.sh --dry-run")
     if "automation" in selected_profiles:
         print("  9. Preview media-sync:      python3 scripts/media_sync.py --mock-demo")
+        print("     Optional opt-in modules (all default OFF; see .env.example):")
+        print("       - Live Discord progress cards (MEDIA_SYNC_LIVE_CARDS_ENABLED=false)")
+        print("       - Explicit access sync (copy templates/media-sync/access-map.example.json)")
+        print("       - Deletion/Seerr sync, unfound alerts, SAB queue control, force import, tuning apply")
     return 0
 
 

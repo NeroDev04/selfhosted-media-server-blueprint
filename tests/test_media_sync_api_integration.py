@@ -377,9 +377,25 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
             usenet_cleanup_max_age_hours=72.0,
         )
         rt = MediaSyncRuntime(s, apply=True)
-        res1 = rt.run_cycle(force_all=True, now_epoch=500_000.0)
-        self.assertFalse(res1["dry_run"])
-        self.assertEqual(res1["errors"], [])
+        res_unconfirmed = rt.run_cycle(force_all=True, now_epoch=500_000.0)
+        self.assertFalse(res_unconfirmed["dry_run"])
+        self.assertEqual(res_unconfirmed["errors"], [])
+        # deletion_sync must refuse deletion until plan_sha256 is explicitly confirmed
+        self.assertTrue(res_unconfirmed["tasks"]["deletion_sync"]["blocked"])
+        self.assertEqual(res_unconfirmed["tasks"]["deletion_sync"]["reason"], "confirm_hash_mismatch")
+        self.assertEqual(self.world.radarr_deleted_movies, [])
+        del_plan_hash = res_unconfirmed["tasks"]["deletion_sync"]["plan_sha256"]
+        self.assertTrue(del_plan_hash)
+
+        # Re-run with confirmed deletion plan hash (keeps all other assertions active)
+        s_confirmed = self._settings(
+            dry_run=False,
+            retention_delete_enabled=True,
+            enable_deletion_sync=True,
+            deletion_confirm_hash=del_plan_hash,
+        )
+        res_del = MediaSyncRuntime(s_confirmed, apply=True).run_cycle(force_all=True, now_epoch=500_010.0)
+        self.assertFalse(res_del["tasks"]["deletion_sync"]["blocked"])
 
         # auto_import & backlog_search commands sent
         cmd_names = {c["name"] for c in self.world.radarr_commands}

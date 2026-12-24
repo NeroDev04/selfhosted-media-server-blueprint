@@ -53,7 +53,10 @@ class JellyfinApiClient(_BaseClient):
         super().__init__(base_url, api_key, service="jellyfin", http=http)
 
     def _headers(self) -> dict[str, str]:
-        return {"X-Emby-Token": self.api_key}
+        return {
+            "Authorization": f'MediaBrowser Token="{self.api_key}"',
+            "X-Emby-Token": self.api_key,
+        }
 
     def health(self, *, timeout: float = 5.0) -> bool:
         if not self.base_url:

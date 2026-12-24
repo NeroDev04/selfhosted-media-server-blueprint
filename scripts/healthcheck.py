@@ -90,7 +90,11 @@ def run_healthcheck(
         record("jellyfin_health", status == 200, detail)
         if jellyfin_api_key:
             s_status, payload, s_err = client.request(
-                "GET", f"{base}/Sessions", headers={"X-Emby-Token": jellyfin_api_key}, timeout=timeout, max_retries=0
+                "GET",
+                f"{base}/Sessions",
+                headers={"Authorization": f'MediaBrowser Token="{jellyfin_api_key}"', "X-Emby-Token": jellyfin_api_key},
+                timeout=timeout,
+                max_retries=0,
             )
             if s_status == 200 and s_err is None:
                 try:

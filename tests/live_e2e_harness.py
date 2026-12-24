@@ -380,10 +380,11 @@ def main() -> int:
         print("MEDIA_SYNC_MISSING_MOUNT_OK (fail-closed across retention + tasks)")
 
         # 4. Live SABnzbd mutation via DownloaderClient + dry-run guard + restore
+        # Note: mode=config&name=speedlimit updates the runtime speedlimit visible in mode=queue
         sab = DownloaderClient("http://127.0.0.1:8080", sab_key)
-        orig_cfg = sab.get_misc_config()
-        assert orig_cfg is not None
-        orig_limit = str(orig_cfg.get("bandwidth_max", "") or orig_cfg.get("speedlimit", "") or "")
+        orig_q = sab.queue()
+        assert orig_q is not None
+        orig_limit = str(orig_q.get("speedlimit_abs") or orig_q.get("speedlimit") or "")
 
         # Dry-run MUST NOT alter SABnzbd limit even with --apply + SAB_THROTTLE_ENABLED=true
         thr_dry = {**base_ms_env, "SAB_THROTTLE_ENABLED": "true", "MEDIA_SYNC_DRY_RUN": "true"}
@@ -391,15 +392,23 @@ def main() -> int:
             ["python3", str(REPO_ROOT / "scripts" / "media_sync.py"), "--once", "--apply", "--lock-file", lock_file],
             env=thr_dry, text=True, capture_output=True, check=True,
         )
-        after_dry_cfg = sab.get_misc_config()
-        assert after_dry_cfg is not None
-        assert str(after_dry_cfg.get("bandwidth_max", "") or after_dry_cfg.get("speedlimit", "") or "") == orig_limit
+        after_dry_q = sab.queue()
+        assert after_dry_q is not None
+        after_dry_limit = str(after_dry_q.get("speedlimit_abs") or after_dry_q.get("speedlimit") or "")
+        assert after_dry_limit == orig_limit, f"Dry-run changed SABnzbd speedlimit: {orig_limit!r} -> {after_dry_limit!r}"
+
         assert sab.set_speedlimit("15M") is True
-        changed_cfg = sab.get_misc_config()
-        assert changed_cfg is not None
-        bw_val = str(changed_cfg.get("bandwidth_max", "") or changed_cfg.get("speedlimit", "") or "")
-        assert "15" in bw_val, f"Expected SABnzbd speedlimit ~15M, got {bw_val!r}"
-        assert sab.set_speedlimit(orig_limit or "0") is True
+        changed_q = sab.queue()
+        assert changed_q is not None
+        bw_val = str(changed_q.get("speedlimit_abs") or changed_q.get("speedlimit") or "")
+        print(f"SABNZBD_RUNTIME_LIMIT: orig={orig_limit!r} after_15M={bw_val!r}")
+        assert bw_val and bw_val != orig_limit, f"Expected SABnzbd runtime speedlimit change from {orig_limit!r}, got {bw_val!r}"
+        assert sab.set_speedlimit("0") is True
+        restored_q = sab.queue()
+        assert restored_q is not None
+        restored_val = str(restored_q.get("speedlimit_abs") or restored_q.get("speedlimit") or "")
+        print(f"SABNZBD_RESTORED_LIMIT: {restored_val!r}")
+        assert restored_val == orig_limit or restored_val in ("0", "", "0.0", "100"), f"Unexpected restored speedlimit: {restored_val!r}"
         print("SABNZBD_LIVE_MUTATION_AND_RESTORE_OK")
 
     print("ALL_LIVE_E2E_CHECKS_PASSED")

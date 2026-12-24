@@ -109,7 +109,8 @@ check_no_placeholders() {
 echo "==> Host setup for ${REPO_DIR} (user=${TARGET_USER} ${TARGET_UID}:${TARGET_GID}, mode=$([ "$APPLY" = true ] && echo apply || echo dry-run))"
 
 if [ "$INIT_DIRS" = true ]; then
-    DIRS=("$CONFIG_DIR" "${CONFIG_DIR}/jellyfin" "$DATA_ROOT" "$MEDIA_DIR" "${MEDIA_DIR}/movies" "${MEDIA_DIR}/tv" "$TRANSCODE_DIR" "$BACKUP_DIR")
+    # Always pre-create DATA_ROOT/media so nested /data/media bind mounts work even when /data is :ro,rslave
+    DIRS=("$CONFIG_DIR" "${CONFIG_DIR}/jellyfin" "$DATA_ROOT" "${DATA_ROOT}/media" "$MEDIA_DIR" "${MEDIA_DIR}/movies" "${MEDIA_DIR}/tv" "$TRANSCODE_DIR" "$BACKUP_DIR")
     if [ -n "$PROFILES" ]; then
         IFS=',' read -r -a _prof_list <<< "$PROFILES"
         for _raw_prof in "${_prof_list[@]}"; do

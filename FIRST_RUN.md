@@ -27,6 +27,9 @@ DATA_ROOT (/data inside containers)
 | **Single-Tier** | `DATA_ROOT` and `MEDIA_DIR` on the **same** filesystem/mount | Fast hardlinks / atomic moves inside `/data` | `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false` |
 | **Two-Tier** | Fast SSD for `CONFIG_DIR` + `DATA_ROOT/usenet`; separate HDD/NAS for `MEDIA_DIR` | Cross-filesystem copy+move from SSD staging to HDD (prevents filling SSD during imports) | `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true` |
 
+> [!NOTE]
+> Even in **Two-Tier** mode, keep an empty `${DATA_ROOT}/media` mountpoint directory on `DATA_ROOT` (`setup_host.sh` creates it automatically) so Docker can mount `${MEDIA_DIR}` at `/data/media` inside containers where `/data` is read-only (`jellyfin`, `maintainerr`).
+
 > [!TIP]
 > Pre-create profile directories before starting Docker so bind mounts are owned by your user (`PUID:PGID`) instead of `root`:
 > ```bash

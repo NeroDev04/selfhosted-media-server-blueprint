@@ -100,6 +100,7 @@ class ShellAndThermalTests(unittest.TestCase):
                 env=env, text=True, capture_output=True, timeout=15,
             )
             self.assertEqual(cp_prof.returncode, 0, cp_prof.stderr + cp_prof.stdout)
+            self.assertIn("data/media", cp_prof.stdout)
             self.assertIn("radarr", cp_prof.stdout)
             self.assertIn("usenet/complete", cp_prof.stdout)
             self.assertFalse((Path(td) / "cfg").exists())

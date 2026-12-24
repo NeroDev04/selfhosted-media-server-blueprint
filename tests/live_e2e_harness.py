@@ -207,13 +207,16 @@ def main() -> int:
     print("DISPOSABLE_KEYS_READY (4 services, values withheld)")
 
     # Allow internal Docker service hostname `sabnzbd` in SABnzbd 5.x host_whitelist
-    # (otherwise Radarr/Sonarr receive HTTP 403 Forbidden when validating http://sabnzbd:8080)
-    sab_wl_url = "http://127.0.0.1:8080/api?" + urllib.parse.urlencode(
-        {"mode": "set_config", "section": "misc", "keyword": "host_whitelist", "value": "sabnzbd,localhost,127.0.0.1", "apikey": sab_key, "output": "json"}
-    )
-    wl_st, wl_body = _http_req("GET", sab_wl_url)
-    assert wl_st == 200 and json.loads(wl_body).get("status") is not False, f"SABnzbd host_whitelist failed: HTTP {wl_st}"
-    print("SABNZBD_HOST_WHITELIST_UPDATED")
+    # and create `movies`/`tv` categories (required by Radarr/Sonarr validation).
+    for params in (
+        {"mode": "set_config", "section": "misc", "keyword": "host_whitelist", "value": "sabnzbd,localhost,127.0.0.1"},
+        {"mode": "set_config", "section": "categories", "keyword": "movies", "name": "movies", "dir": "movies"},
+        {"mode": "set_config", "section": "categories", "keyword": "tv", "name": "tv", "dir": "tv"},
+    ):
+        sab_url = "http://127.0.0.1:8080/api?" + urllib.parse.urlencode({**params, "apikey": sab_key, "output": "json"})
+        st_s, body_s = _http_req("GET", sab_url)
+        assert st_s == 200 and json.loads(body_s).get("status") is not False, f"SABnzbd config {params['keyword']} failed: HTTP {st_s}"
+    print("SABNZBD_WHITELIST_AND_CATEGORIES_UPDATED")
 
     # Write temporary env file strictly inside runner temp dir (mode 0600)
     with tempfile.TemporaryDirectory() as td:

@@ -1,0 +1,18 @@
+[Unit]
+Description=Optional Post-Boot Verification After Approved Kernel Reboot
+ConditionPathExists=/var/lib/mediaserver-maintenance/postboot-pending
+After=docker.service network-online.target multi-user.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=TZ=<TIMEZONE>
+ExecStart=/usr/bin/python3 /usr/local/sbin/mediaserver-host-maintenance --postboot-verify
+TimeoutStartSec=360
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

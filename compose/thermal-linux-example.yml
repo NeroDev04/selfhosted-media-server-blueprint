@@ -1,0 +1,46 @@
+# Optional Linux CPU thermal limiter example.
+# WARNING: Hardware-dependent template (requires Linux cpufreq sysfs and a
+# matching hwmon temperature sensor). Defaults to dry-run (THERMAL_APPLY=false).
+# Adjust policy paths to match your actual CPU topology:
+#   ls -d /sys/devices/system/cpu/cpufreq/policy*
+#
+# Usage (after adapting policy mounts to your host):
+#   docker compose -f docker-compose.yml -f compose/thermal-linux-example.yml up -d
+
+services:
+  cpu-temperature:
+    image: ${PYTHON_ALPINE_IMAGE:-python:3.12-alpine}
+    container_name: cpu-temperature
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${THERMAL_MEM_LIMIT:-32m}
+    environment:
+      - THERMAL_APPLY=${THERMAL_APPLY:-false}
+      - CPU_TEMP_HIGH_MC=${CPU_TEMP_HIGH_MC:-68000}
+      - CPU_TEMP_SOFT_MC=${CPU_TEMP_SOFT_MC:-66000}
+      - CPU_TEMP_COOL_MC=${CPU_TEMP_COOL_MC:-64000}
+      - CPU_MIN_KHZ=${CPU_MIN_KHZ:-800000}
+      - CPU_MAX_KHZ=${CPU_MAX_KHZ:-2000000}
+      - CPU_GOVERNOR=${CPU_GOVERNOR:-schedutil}
+      - CPU_RESTORE_GOVERNOR=${CPU_RESTORE_GOVERNOR:-powersave}
+      - CPU_REQUIRE_NO_TURBO=${CPU_REQUIRE_NO_TURBO:-false}
+      - CPU_HWMON_NAMES=${CPU_HWMON_NAMES:-coretemp,k10temp,zenpower}
+    command: ["python", "-I", "-B", "-u", "/monitor.py"]
+    volumes:
+      - ./scripts/cpu_thermal_limit.py:/monitor.py:ro
+      - /sys/class/hwmon:/sys/class/hwmon:ro
+      # Example for a CPU exposing policy0 and policy1; copy/adjust for your host:
+      - /sys/devices/system/cpu/cpufreq/policy0/scaling_governor:/control/gov0:rw
+      - /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq:/control/max0:rw
+      - /sys/devices/system/cpu/cpufreq/policy1/scaling_governor:/control/gov1:rw
+      - /sys/devices/system/cpu/cpufreq/policy1/scaling_max_freq:/control/max1:rw
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

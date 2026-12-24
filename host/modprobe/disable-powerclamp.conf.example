@@ -1,0 +1,7 @@
+# Optional Linux kernel module blacklist example.
+# NOT installed automatically by scripts/setup_host.sh unless explicitly requested.
+#
+# On some systems, the intel_powerclamp module can cause thermal throttling or
+# stability issues. Do NOT enable blindly. Inspect your CPU and kernel logs first.
+#
+# blacklist intel_powerclamp

@@ -1,0 +1,13 @@
+# Optional generic VA-API / DRI overlay for Jellyfin (e.g. AMD or Intel auto).
+# Usage:
+#   docker compose -f docker-compose.yml -f compose/gpu-vaapi-generic.yml up -d
+#
+# Verify VIDEO_GID and RENDER_GID locally: `getent group video render`
+
+services:
+  jellyfin:
+    devices:
+      - "${DRI_DEVICE_PATH:-/dev/dri}:/dev/dri"
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-109}"

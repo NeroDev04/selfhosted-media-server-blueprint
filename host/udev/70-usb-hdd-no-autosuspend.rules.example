@@ -1,0 +1,6 @@
+# Optional udev rule example to disable USB autosuspend for a specific external HDD.
+# NOT installed automatically. Replace <VENDOR_ID> and <PRODUCT_ID> with values
+# from `lsusb` on your own host before copying to /etc/udev/rules.d/.
+#
+# Example format (commented out intentionally):
+# ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="<VENDOR_ID>", ATTR{idProduct}=="<PRODUCT_ID>", TEST=="power/control", ATTR{power/control}="on"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Read-Only Container Update Report Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 UTC
+Persistent=false
+RandomizedDelaySec=0
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Optional linuxserver/jellyfin custom-cont-init.d wrapper to cap ffprobe
+# -probesize and -analyzeduration on low-memory systems.
+#
+# To opt in:
+#   1. Copy to <CONFIG_DIR>/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh
+#   2. chmod +x it
+#   3. Mount <CONFIG_DIR>/jellyfin/custom-cont-init.d:/custom-cont-init.d:ro
+#   4. Optionally set FFPROBE_PROBESIZE / FFPROBE_ANALYZEDURATION in .env.
+#
+# NOTE: Modifying binaries inside a container image is container-specific and
+# must be re-tested after every Jellyfin image update.
+
+set -euo pipefail
+
+FFPROBE_BIN="${FFPROBE_BIN:-/usr/lib/jellyfin-ffmpeg/ffprobe}"
+FFPROBE_REAL="${FFPROBE_REAL:-${FFPROBE_BIN}.real}"
+PROBESIZE="${FFPROBE_PROBESIZE:-50M}"
+ANALYZEDURATION="${FFPROBE_ANALYZEDURATION:-10M}"
+
+if [ -f "$FFPROBE_BIN" ] && [ ! -f "$FFPROBE_REAL" ]; then
+    mv "$FFPROBE_BIN" "$FFPROBE_REAL"
+    cat > "$FFPROBE_BIN" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        -probesize)
+            args+=("-probesize" "${PROBESIZE}")
+            shift
+            [ "\$#" -gt 0 ] && shift
+            ;;
+        -analyzeduration)
+            args+=("-analyzeduration" "${ANALYZEDURATION}")
+            shift
+            [ "\$#" -gt 0 ] && shift
+            ;;
+        *)
+            args+=("\$1")
+            shift
+            ;;
+    esac
+done
+exec "${FFPROBE_REAL}" "\${args[@]}"
+EOF
+    chmod 0755 "$FFPROBE_BIN"
+    echo "[ffprobe-guard] Installed wrapper with probesize=${PROBESIZE}, analyzeduration=${ANALYZEDURATION}"
+fi

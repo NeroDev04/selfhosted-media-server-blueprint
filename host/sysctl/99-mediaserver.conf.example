@@ -1,0 +1,20 @@
+# Optional Linux sysctl tuning example for a self-hosted media server.
+# NOT installed automatically. Review each parameter for your OS, kernel, RAM,
+# and storage type (NVMe/SATA/USB-HDD/NAS) before copying to /etc/sysctl.d/.
+
+# Lower swap aggressiveness on RAM-constrained hosts
+# vm.swappiness = 10
+# vm.vfs_cache_pressure = 50
+
+# Increase inotify limits if your media server watches many directories
+# fs.inotify.max_user_instances = 1024
+# fs.inotify.max_user_watches = 262144
+
+# Optional TCP BBR congestion control (verify kernel support: sysctl net.ipv4.tcp_available_congestion_control)
+# net.core.default_qdisc = fq
+# net.ipv4.tcp_congestion_control = bbr
+
+# Optional dirty writeback cap to reduce large write stalls on slow external HDDs
+# (Tune carefully; overly small values can hurt throughput on fast SSDs/RAID.)
+# vm.dirty_bytes = 67108864
+# vm.dirty_background_bytes = 33554432

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Optional Host Maintenance Check Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 04:20:00 UTC
+Persistent=false
+RandomizedDelaySec=0
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

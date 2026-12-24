@@ -1,0 +1,20 @@
+[Unit]
+Description=Optional Host OS Maintenance Helper (Defaults to Dry-Run)
+After=network-online.target docker.service
+Wants=network-online.target
+
+# Install helper binary as root:root 0750 at /usr/local/sbin/mediaserver-host-maintenance
+# and root-owned policy at /etc/mediaserver-maintenance/policy.json (0644) before use.
+# To actually apply APT updates, add --apply explicitly AND set host_updates_enabled=true.
+# Reboots stay disabled unless BOTH policy reboot.enabled=true AND --allow-reboot are set.
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=TZ=<TIMEZONE>
+ExecStart=/usr/bin/python3 /usr/local/sbin/mediaserver-host-maintenance --dry-run
+TimeoutStartSec=1800
+Nice=15
+ProtectHome=true
+PrivateTmp=true

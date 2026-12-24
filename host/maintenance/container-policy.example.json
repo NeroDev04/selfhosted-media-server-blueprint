@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "container_auto_updates": false,
+  "timezone": "UTC",
+  "registry_arch": "auto",
+  "window": {
+    "weekday": 6,
+    "start_hour": 4,
+    "start_minute": 0,
+    "cutoff_hour": 6,
+    "cutoff_minute": 0,
+    "defer_interval_seconds": 600
+  },
+  "paths": {
+    "data_dir": "./runtime/data",
+    "media_dir": "./runtime/media",
+    "canary_name": ".mount_ok",
+    "require_separate_device": true
+  },
+  "preflight": {
+    "min_mem_available_mib": 512,
+    "min_root_free_gib": 5,
+    "min_boot_free_mib": 256,
+    "api_timeout_seconds": 8,
+    "jellyfin_url": "http://127.0.0.1:8096",
+    "require_jellyfin_idle": false
+  },
+  "excluded_update_tokens": [
+    "code-server"
+  ],
+  "services": {
+    "jellyfin": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/jellyfin",
+      "compose_prefix": "lscr.io/linuxserver/jellyfin:",
+      "reason": "Review database migrations, plugin compatibility, and hardware transcoding before upgrading."
+    },
+    "beszel": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "henrygd/beszel",
+      "compose_prefix": "henrygd/beszel:"
+    },
+    "beszel-agent": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "henrygd/beszel-agent",
+      "compose_prefix": "henrygd/beszel-agent:"
+    },
+    "dozzle": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "amir20/dozzle",
+      "compose_prefix": "amir20/dozzle:"
+    },
+    "socket-proxy": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "wollomatic/socket-proxy",
+      "compose_prefix": "wollomatic/socket-proxy:"
+    },
+    "diun": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "crazymax/diun",
+      "compose_prefix": "crazymax/diun:"
+    },
+    "autoheal": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "willfarrell/autoheal",
+      "compose_prefix": "willfarrell/autoheal@",
+      "reason": "Digest-pinned; review upstream image digest manually."
+    },
+    "cloudflared": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "cloudflare/cloudflared",
+      "compose_prefix": "cloudflare/cloudflared:",
+      "reason": "Remote access component; review release notes manually."
+    },
+    "tailscale": {
+      "policy": "notify_only",
+      "registry": "dockerhub",
+      "hub_repo": "tailscale/tailscale",
+      "compose_prefix": "tailscale/tailscale:",
+      "reason": "Remote access component; review release notes manually."
+    },
+    "code-server": {
+      "policy": "tools_stopped",
+      "registry": "dockerhub",
+      "hub_repo": "linuxserver/code-server",
+      "compose_prefix": "lscr.io/linuxserver/code-server:",
+      "reason": "Optional tools profile; never start or update automatically."
+    }
+  }
+}

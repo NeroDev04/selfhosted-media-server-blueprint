@@ -1,0 +1,20 @@
+# Optional Intel VA-API / QuickSync overlay for Jellyfin.
+# Usage:
+#   docker compose -f docker-compose.yml -f compose/gpu-intel.yml up -d
+#
+# Notes:
+# - Set LIBVA_DRIVER_NAME=iHD for most modern Intel GPUs, or i965 for older
+#   Intel generations where iHD is unsupported.
+# - Verify VIDEO_GID and RENDER_GID locally: `getent group video render`
+# - This overlay is validated syntactically only; hardware transcoding must be
+#   tested on the target host.
+
+services:
+  jellyfin:
+    environment:
+      - LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-iHD}
+    devices:
+      - "${DRI_DEVICE_PATH:-/dev/dri}:/dev/dri"
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-109}"

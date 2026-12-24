@@ -1,0 +1,12 @@
+# Optional cron examples (ALL entries commented out by default).
+# Replace <PROJECT_DIR> with the absolute path to your local clone before enabling.
+# Review every command carefully before adding to crontab (`crontab -e`).
+
+# Daily config & SQLite backup (adjust schedule and ensure MIRROR_DIR is mounted)
+# 0 4 * * * <PROJECT_DIR>/scripts/backup_configs.sh >> <PROJECT_DIR>/runtime/backups/backup.log 2>&1
+
+# Weekly read-only Docker disk posture & dry-run maintenance check
+# 0 5 * * 0 <PROJECT_DIR>/scripts/docker_maintenance.sh >> <PROJECT_DIR>/runtime/backups/maintenance.log 2>&1
+
+# Weekly read-only container update report (never modifies containers)
+# 15 5 * * 0 /usr/bin/python3 <PROJECT_DIR>/scripts/container_update_report.py --project-dir <PROJECT_DIR> --policy <PROJECT_DIR>/host/maintenance/container-policy.example.json --dry-run >> <PROJECT_DIR>/runtime/backups/update-report.log 2>&1

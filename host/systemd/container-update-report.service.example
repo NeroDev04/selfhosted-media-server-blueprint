@@ -1,0 +1,17 @@
+[Unit]
+Description=Media Server Read-Only Container Update Report (No Auto-Updates)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=<APP_USER>
+Group=<APP_GROUP>
+WorkingDirectory=<PROJECT_DIR>
+Environment=TZ=<TIMEZONE>
+ExecStart=/usr/bin/python3 <PROJECT_DIR>/scripts/container_update_report.py --project-dir <PROJECT_DIR> --policy <PROJECT_DIR>/host/maintenance/container-policy.example.json --dry-run
+TimeoutStartSec=300
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true

@@ -1,0 +1,18 @@
+# Optional NVIDIA GPU overlay example for Jellyfin.
+# WARNING: Untested example template. Requires NVIDIA drivers and the NVIDIA
+# Container Toolkit configured on the host before enabling.
+# Usage:
+#   docker compose -f docker-compose.yml -f compose/gpu-nvidia.yml up -d
+
+services:
+  jellyfin:
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

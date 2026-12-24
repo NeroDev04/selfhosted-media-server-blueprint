@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Optional Update Digest Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00 UTC
+Persistent=false
+RandomizedDelaySec=0
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

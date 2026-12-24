@@ -1,0 +1,139 @@
+"""Validate docker-compose.yml, overlays, profiles, and .env.example safety defaults."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _parse_env_example(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip()] = v.strip()
+    return values
+
+
+class ComposeAndEnvTests(unittest.TestCase):
+    def test_env_example_has_safe_defaults(self) -> None:
+        env = _parse_env_example(REPO_ROOT / ".env.example")
+        self.assertEqual(env["BIND_ADDRESS"], "127.0.0.1")
+        self.assertEqual(env["MOUNT_GUARD_ENABLED"], "true")
+        self.assertEqual(env["MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE"], "true")
+        self.assertEqual(env["BACKUP_INCLUDE_ENV"], "false")
+        self.assertEqual(env["BACKUP_PRUNE_ENABLED"], "false")
+        self.assertEqual(env["THERMAL_APPLY"], "false")
+        for secret_key in (
+            "JELLYFIN_API_KEY",
+            "NOTIFY_WEBHOOK_URL",
+            "BESZEL_AGENT_KEY",
+            "BESZEL_AGENT_TOKEN",
+            "CLOUDFLARE_TUNNEL_TOKEN",
+            "CODE_SERVER_PASSWORD",
+            "DOCKER_GID",
+        ):
+            self.assertEqual(env[secret_key], "", f"{secret_key} must be empty in .env.example")
+        self.assertEqual(env["JELLYFIN_PUBLIC_URL"], "https://media.example.invalid")
+
+    @unittest.skipUnless(shutil.which("docker"), "docker CLI not available")
+    def test_compose_config_base_and_profiles_loopback_only(self) -> None:
+        # Base config must work with no secrets and expose only loopback ports
+        cp = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "config", "--format", "json"],
+            env={**os.environ, "PATH": os.environ.get("PATH", "")},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        base = json.loads(cp.stdout)
+        self.assertEqual(list(base["services"].keys()), ["jellyfin"])
+        jf_ports = base["services"]["jellyfin"].get("ports", [])
+        self.assertTrue(jf_ports)
+        for p in jf_ports:
+            self.assertEqual(p.get("host_ip"), "127.0.0.1")
+
+        # Profile config with synthetic placeholder env vars must succeed and keep loopback binding
+        synth_env = {
+            **os.environ,
+            "DOCKER_GID": "999",
+            "BESZEL_AGENT_KEY": "synthetic-key",
+            "CLOUDFLARE_TUNNEL_TOKEN": "synthetic-token",
+            "CODE_SERVER_PASSWORD": "synthetic-password",
+        }
+        cp_all = subprocess.run(
+            [
+                "docker", "compose",
+                "-f", str(REPO_ROOT / "docker-compose.yml"),
+                "--profile", "monitoring",
+                "--profile", "updates",
+                "--profile", "autoheal",
+                "--profile", "remote-cloudflare",
+                "--profile", "remote-tailscale",
+                "--profile", "tools",
+                "config", "--format", "json",
+            ],
+            env=synth_env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_all.returncode, 0, cp_all.stderr + cp_all.stdout)
+        full = json.loads(cp_all.stdout)
+        for svc_name, svc in full["services"].items():
+            for p in svc.get("ports", []):
+                self.assertEqual(p.get("host_ip"), "127.0.0.1", f"{svc_name} exposed non-loopback port")
+
+        # Every optional overlay must validate syntactically
+        for overlay in ("gpu-intel.yml", "gpu-vaapi-generic.yml", "gpu-nvidia.yml", "thermal-linux-example.yml"):
+            cp_ov = subprocess.run(
+                [
+                    "docker", "compose",
+                    "-f", str(REPO_ROOT / "docker-compose.yml"),
+                    "-f", str(REPO_ROOT / "compose" / overlay),
+                    "config", "--quiet",
+                ],
+                env=synth_env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_ov.returncode, 0, f"{overlay}: {cp_ov.stderr + cp_ov.stdout}")
+
+        # tools profile keeps fail-closed entrypoint check when PASSWORD is empty
+        cp_no_pw = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "tools", "config", "--format", "json"],
+            env={k: v for k, v in os.environ.items() if k != "CODE_SERVER_PASSWORD"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_no_pw.returncode, 0, cp_no_pw.stderr + cp_no_pw.stdout)
+        tools_cfg = json.loads(cp_no_pw.stdout)
+        cs_entry = " ".join(tools_cfg["services"]["code-server"].get("entrypoint", []))
+        self.assertIn("CODE_SERVER_PASSWORD", cs_entry)
+        self.assertEqual(tools_cfg["services"]["code-server"]["environment"]["PASSWORD"], "")
+        # socket-proxy does not inherit a hardcoded host Docker GID
+        cp_mon = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "monitoring", "config", "--format", "json"],
+            env={k: v for k, v in os.environ.items() if k != "DOCKER_GID"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_mon.returncode, 0, cp_mon.stderr + cp_mon.stdout)
+        mon_cfg = json.loads(cp_mon.stdout)
+        self.assertEqual(mon_cfg["services"]["socket-proxy"]["user"], "65534:65534")
+
+
+if __name__ == "__main__":
+    unittest.main()

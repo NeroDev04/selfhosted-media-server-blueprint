@@ -1,0 +1,208 @@
+"""Secret-safe HTTP client (Python stdlib) with retry/backoff and circuit breaker."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Optional, Union
+
+TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+UNHEALTHY_AFTER_ERRORS = 3
+
+RE_SECRET_QUERY = re.compile(
+    r"((?:^|[\s?&,;'\"]))((?:api_key|apikey|token|password|secret|key|access_token)=)[^&\s'\",;]+",
+    re.IGNORECASE,
+)
+RE_BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+RE_WEBHOOK_TOKEN = re.compile(r"(/api/webhooks/\d+/)[^\s?/'\"#]+")
+
+JsonBody = Optional[Union[dict[str, Any], list[Any]]]
+
+
+def sanitize_text(value: Any) -> str:
+    """Mask query/log secrets, bearer tokens, and webhook tokens before logging."""
+    text = str(value)
+    text = RE_SECRET_QUERY.sub(r"\1\2***", text)
+    text = RE_BEARER.sub(r"\1***", text)
+    text = RE_WEBHOOK_TOKEN.sub(r"\1***", text)
+    return text
+
+
+def sanitize_url(url: str) -> str:
+    """Mask secret parameters and webhook tokens in URLs."""
+    return sanitize_text(url)
+
+
+class ServiceHealth:
+    """Tracks consecutive request errors per service with optional alert callback."""
+
+    def __init__(
+        self,
+        services: tuple[str, ...],
+        alert_threshold: int = 0,
+        on_alert: Optional[Callable[[str, bool, int], None]] = None,
+        recovery_sec: float = 60.0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.alert_threshold = max(0, int(alert_threshold))
+        self.on_alert = on_alert
+        self.recovery_sec = max(0.0, float(recovery_sec))
+        self._state: dict[str, dict[str, Any]] = {
+            name: {
+                "consecutive_errors": 0,
+                "healthy": True,
+                "alerted": False,
+                "unhealthy_at": 0.0,
+            }
+            for name in services
+        }
+
+    def record(self, service: Optional[str], success: bool) -> None:
+        if not service or service not in self._state:
+            return
+        alert_event: Optional[tuple[str, bool, int]] = None
+        with self._lock:
+            entry = self._state[service]
+            if success:
+                if entry["alerted"]:
+                    alert_event = (service, True, 0)
+                    entry["alerted"] = False
+                entry["consecutive_errors"] = 0
+                entry["healthy"] = True
+                entry["unhealthy_at"] = 0.0
+            else:
+                entry["consecutive_errors"] += 1
+                errs = entry["consecutive_errors"]
+                if errs >= UNHEALTHY_AFTER_ERRORS:
+                    entry["healthy"] = False
+                    entry["unhealthy_at"] = time.monotonic()
+                if self.alert_threshold > 0 and errs >= self.alert_threshold and not entry["alerted"]:
+                    entry["alerted"] = True
+                    alert_event = (service, False, errs)
+        if alert_event and self.on_alert is not None:
+            try:
+                self.on_alert(*alert_event)
+            except Exception:
+                pass
+
+    def is_healthy(self, service: Optional[str]) -> bool:
+        if not service or service not in self._state:
+            return True
+        with self._lock:
+            entry = self._state[service]
+            if entry["healthy"]:
+                return True
+            if self.recovery_sec > 0.0 and (time.monotonic() - entry["unhealthy_at"]) >= self.recovery_sec:
+                entry["healthy"] = True
+                entry["consecutive_errors"] = max(0, UNHEALTHY_AFTER_ERRORS - 1)
+                return True
+            return False
+
+    def all_healthy(self, *services: str) -> bool:
+        return all(self.is_healthy(s) for s in services)
+
+
+class HttpClient:
+    """Minimal JSON HTTP client using stdlib urllib with bounded retries."""
+
+    def __init__(
+        self,
+        *,
+        user_agent: str = "mediaserver-template/1.0",
+        health: Optional[ServiceHealth] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.user_agent = user_agent
+        self.health = health or ServiceHealth(())
+        self._sleep = sleep_fn
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[dict[str, str]] = None,
+        data: JsonBody = None,
+        *,
+        timeout: float = 6.0,
+        service: Optional[str] = None,
+        max_retries: int = 2,
+        backoff_base: float = 0.4,
+        backoff_max: float = 4.0,
+    ) -> tuple[Optional[int], Any, Optional[str]]:
+        """Execute an HTTP request and return (status_code, parsed_json_or_none, sanitized_error)."""
+        method_u = method.upper()
+        req_headers = {"User-Agent": self.user_agent}
+        if headers:
+            req_headers.update(headers)
+
+        body: Optional[bytes] = None
+        if method_u in ("POST", "PUT", "PATCH"):
+            req_headers.setdefault("Content-Type", "application/json")
+            body = json.dumps(data if data is not None else {}).encode("utf-8")
+
+        idempotent = method_u in ("GET", "HEAD")
+
+        def backoff(attempt: int) -> float:
+            return min(backoff_max, backoff_base * (2 ** attempt)) + random.uniform(0.05, 0.2)
+
+        for attempt in range(max_retries + 1):
+            req = urllib.request.Request(url, data=body, headers=req_headers, method=method_u)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status = int(resp.status)
+                    raw = resp.read().decode("utf-8", errors="replace") if method_u != "HEAD" else ""
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                retryable = status in TRANSIENT_STATUS_CODES and (idempotent or status == 429)
+                if retryable and attempt < max_retries:
+                    delay = backoff(attempt)
+                    ra = exc.headers.get("Retry-After") if exc.headers else None
+                    if ra:
+                        try:
+                            delay = max(0.0, min(float(ra), 15.0))
+                        except ValueError:
+                            pass
+                    self._sleep(delay)
+                    continue
+                self.health.record(service, False)
+                return status, None, f"HTTP {status} for {sanitize_url(url)}"
+            except Exception as exc:
+                if idempotent and attempt < max_retries:
+                    self._sleep(backoff(attempt))
+                    continue
+                self.health.record(service, False)
+                return None, None, f"{type(exc).__name__}: {sanitize_text(exc)}"
+
+            if method_u == "HEAD" or not raw.strip():
+                self.health.record(service, True)
+                return status, None, None
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self.health.record(service, False)
+                return status, None, f"Invalid JSON ({sanitize_text(exc)})"
+            self.health.record(service, True)
+            return status, parsed, None
+
+        return None, None, f"Request failed for {sanitize_url(url)}"
+
+    def get_json(
+        self,
+        url: str,
+        headers: Optional[dict[str, str]] = None,
+        *,
+        timeout: float = 6.0,
+        service: Optional[str] = None,
+        max_retries: int = 2,
+    ) -> Any:
+        status, payload, err = self.request(
+            "GET", url, headers=headers, timeout=timeout, service=service, max_retries=max_retries
+        )
+        if err is not None or status is None or status >= 400:
+            raise RuntimeError(err or f"HTTP {status}")
+        return payload

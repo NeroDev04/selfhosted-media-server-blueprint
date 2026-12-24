@@ -1,0 +1,16 @@
+[Unit]
+Description=Optional Weekly Deduplicated Update Digest (Dry-Run by Default)
+After=network-online.target
+
+# Add --send-digest only after configuring NOTIFY_WEBHOOK_URL locally.
+
+[Service]
+Type=oneshot
+User=<APP_USER>
+Group=<APP_GROUP>
+WorkingDirectory=<PROJECT_DIR>
+Environment=TZ=<TIMEZONE>
+ExecStart=/usr/bin/python3 <PROJECT_DIR>/scripts/container_update_report.py --project-dir <PROJECT_DIR> --policy <PROJECT_DIR>/host/maintenance/container-policy.example.json --weekly-digest --dry-run
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true

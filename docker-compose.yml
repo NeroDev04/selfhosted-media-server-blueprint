@@ -1,0 +1,393 @@
+# ==============================================================================
+# Self-Hosted Media Server Blueprint - Neutral Docker Compose Stack
+# ==============================================================================
+# Purpose: Self-hosted streaming for own/lawfully obtained media only.
+# Default: Runs ONLY Jellyfin bound to 127.0.0.1 (no external ports exposed,
+#          no GPU device assumed, no auto-updates, no automatic media deletion).
+#
+# Optional overlays (use with `-f docker-compose.yml -f compose/<file>.yml`):
+#   compose/gpu-intel.yml            Intel QuickSync / VA-API transcoding
+#   compose/gpu-vaapi-generic.yml    Generic /dev/dri VA-API transcoding
+#   compose/gpu-nvidia.yml           NVIDIA NVENC example (unverified template)
+#   compose/thermal-linux-example.yml Optional Linux cpufreq thermal watchdog
+#
+# Optional profiles (enable explicitly with `--profile <name>`):
+#   monitoring         socket-proxy + beszel + beszel-agent + dozzle
+#   updates            socket-proxy + diun (read-only update notifications)
+#   autoheal           autoheal (label opt-in only: autoheal=true; mounts docker.sock RW!)
+#   remote-cloudflare  cloudflared tunnel (requires CLOUDFLARE_TUNNEL_TOKEN)
+#   remote-tailscale   tailscale userspace node (no tailnet defaults included)
+#   tools              code-server (loopback-only; requires CODE_SERVER_PASSWORD)
+# ==============================================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ============================================================================
+  # CORE: Media Streaming (Own / Lawfully Obtained Media)
+  # ============================================================================
+  jellyfin:
+    image: ${JELLYFIN_IMAGE:-lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65}
+    container_name: jellyfin
+    entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - UMASK=002
+      - MOUNT_GUARD_ENABLED=${MOUNT_GUARD_ENABLED:-true}
+      - MOUNT_GUARD_PATH=/data/media
+      - MOUNT_GUARD_PARENT=/data
+      - MOUNT_GUARD_CANARY=/data/media/${MOUNT_GUARD_CANARY_NAME:-.mount_ok}
+      - MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-true}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/jellyfin:/config
+      - ${DATA_ROOT:-./runtime/data}:/data:ro,rslave
+      - ${MEDIA_DIR:-./runtime/media}:/data/media:ro,rslave
+      - ${TRANSCODE_DIR:-./runtime/transcode}:/transcode
+      - ./scripts/require_mount_entrypoint.sh:/usr/local/bin/require_mount_entrypoint.sh:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${JELLYFIN_PORT:-8096}:8096"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${JELLYFIN_MEM_LIMIT:-2048m}
+          cpus: "${JELLYFIN_CPUS:-2.0}"
+        reservations:
+          memory: ${JELLYFIN_MEM_RESERVATION:-256m}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/require_mount_entrypoint.sh --check && curl -fsS http://127.0.0.1:8096/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: monitoring / updates (Read-Only Docker Socket Proxy)
+  # ============================================================================
+  socket-proxy:
+    image: ${SOCKET_PROXY_IMAGE:-wollomatic/socket-proxy:1.14.0}
+    container_name: socket-proxy
+    profiles: ["monitoring", "updates"]
+    user: "65534:${DOCKER_GID:-65534}"
+    restart: unless-stopped
+    read_only: true
+    command:
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=${SOCKET_PROXY_ALLOW_FROM:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      - "-allowGET=/(v1\\.[0-9]+/)?(containers/.*|images/.*|events.*|info|version|_ping)"
+      - "-allowHEAD=/_ping"
+      - "-allowhealthcheck"
+      - "-loglevel=WARN"
+      - "-stoponwatchdog"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${SOCKET_PROXY_PORT:-2375}:2375"
+    networks:
+      - socket-proxy-net
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${SOCKET_PROXY_MEM_LIMIT:-64m}
+    mem_reservation: ${SOCKET_PROXY_MEM_RESERVATION:-16m}
+    cpus: ${SOCKET_PROXY_CPUS:-0.25}
+    stop_grace_period: 10s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: monitoring
+  # ============================================================================
+  beszel:
+    image: ${BESZEL_IMAGE:-henrygd/beszel:0.21.2}
+    container_name: beszel
+    profiles: ["monitoring"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/beszel:/beszel_data
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${BESZEL_PORT:-8090}:8090"
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+    healthcheck:
+      test: ["CMD", "/beszel", "health", "--url", "http://127.0.0.1:8090"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${BESZEL_MEM_LIMIT:-64m}
+    mem_reservation: ${BESZEL_MEM_RESERVATION:-24m}
+    cpus: ${BESZEL_CPUS:-0.5}
+    stop_grace_period: 15s
+    logging: *default-logging
+
+  beszel-agent:
+    image: ${BESZEL_AGENT_IMAGE:-henrygd/beszel-agent:0.21.2}
+    container_name: beszel-agent
+    profiles: ["monitoring"]
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/beszel_agent:/var/lib/beszel-agent
+      - ${MEDIA_DIR:-./runtime/media}:/extra-filesystems/media:ro
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+      - DATA_DIR=/var/lib/beszel-agent
+      - LISTEN=${BESZEL_AGENT_LISTEN:-127.0.0.1:45876}
+      - HUB_URL=http://127.0.0.1:${BESZEL_PORT:-8090}
+      - DOCKER_HOST=tcp://127.0.0.1:${SOCKET_PROXY_PORT:-2375}
+      - KEY=${BESZEL_AGENT_KEY:-}
+      - TOKEN=${BESZEL_AGENT_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "/agent", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      beszel:
+        condition: service_healthy
+      socket-proxy:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${BESZEL_AGENT_MEM_LIMIT:-48m}
+    mem_reservation: ${BESZEL_AGENT_MEM_RESERVATION:-16m}
+    cpus: ${BESZEL_AGENT_CPUS:-0.5}
+    logging: *default-logging
+
+  dozzle:
+    image: ${DOZZLE_IMAGE:-amir20/dozzle:v11.6.6}
+    container_name: dozzle
+    profiles: ["monitoring"]
+    read_only: true
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+      - DOCKER_HOST=tcp://socket-proxy:2375
+      - DOZZLE_NO_ANALYTICS=true
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${DOZZLE_PORT:-8888}:8080"
+    networks:
+      - default
+      - socket-proxy-net
+    depends_on:
+      socket-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/dozzle", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${DOZZLE_MEM_LIMIT:-128m}
+    mem_reservation: ${DOZZLE_MEM_RESERVATION:-16m}
+    cpus: ${DOZZLE_CPUS:-0.5}
+    stop_grace_period: 10s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: updates (Notification-Only Update Collector)
+  # ============================================================================
+  diun:
+    image: ${DIUN_IMAGE:-crazymax/diun:4.34.0}
+    container_name: diun
+    profiles: ["updates"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    environment:
+      - TZ=${TIMEZONE:-UTC}
+      - DOCKER_HOST=tcp://socket-proxy:2375
+      - DIUN_WATCH_WORKERS=2
+      - DIUN_WATCH_SCHEDULE=${DIUN_WATCH_SCHEDULE:-30 4 * * 0}
+      - DIUN_WATCH_FIRSTCHECKNOTIF=false
+      - DIUN_PROVIDERS_DOCKER=true
+      - DIUN_PROVIDERS_DOCKER_ENDPOINT=tcp://socket-proxy:2375
+      - DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT=false
+      - DIUN_NOTIF_SCRIPT_CMD=/usr/local/bin/diun_collect.sh
+      - DIUN_EXCLUDE_PATTERN=${DIUN_EXCLUDE_PATTERN:-}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/diun:/data
+      - ./scripts/diun_collect.sh:/usr/local/bin/diun_collect.sh:ro
+    networks:
+      - socket-proxy-net
+    depends_on:
+      socket-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "diun", "--version"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${DIUN_MEM_LIMIT:-128m}
+    mem_reservation: ${DIUN_MEM_RESERVATION:-16m}
+    cpus: ${DIUN_CPUS:-0.25}
+    stop_grace_period: 15s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: autoheal (Opt-In Label Only; Mounts Docker Socket RW)
+  # ============================================================================
+  autoheal:
+    image: ${AUTOHEAL_IMAGE:-willfarrell/autoheal@sha256:a68a939c31a2dc8ed043cfe20c91efd6d06ad685726fc66fcedeaf38cb21c6e2}
+    container_name: autoheal
+    profiles: ["autoheal"]
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # Only restart containers explicitly carrying label `autoheal=true`.
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=30
+      - AUTOHEAL_START_PERIOD=120
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=15
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${AUTOHEAL_MEM_LIMIT:-32m}
+    mem_reservation: ${AUTOHEAL_MEM_RESERVATION:-8m}
+    cpus: ${AUTOHEAL_CPUS:-0.2}
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: remote-cloudflare (Outbound Tunnel Only, No Open Ports)
+  # ============================================================================
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.2}
+    container_name: cloudflared
+    profiles: ["remote-cloudflare"]
+    restart: unless-stopped
+    read_only: true
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate --protocol http2 --metrics 127.0.0.1:20241 run
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${CLOUDFLARED_MEM_LIMIT:-160m}
+    mem_reservation: ${CLOUDFLARED_MEM_RESERVATION:-24m}
+    cpus: ${CLOUDFLARED_CPUS:-0.5}
+    stop_grace_period: 15s
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: remote-tailscale (Private Mesh VPN, Userspace Mode)
+  # ============================================================================
+  tailscale:
+    image: ${TAILSCALE_IMAGE:-tailscale/tailscale:v1.106.6}
+    container_name: tailscale
+    profiles: ["remote-tailscale"]
+    hostname: ${TAILSCALE_HOSTNAME:-mediaserver-node}
+    environment:
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/tailscale:/var/lib/tailscale
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "tailscale", "status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${TAILSCALE_MEM_LIMIT:-96m}
+    mem_reservation: ${TAILSCALE_MEM_RESERVATION:-32m}
+    cpus: ${TAILSCALE_CPUS:-0.5}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ============================================================================
+  # OPTIONAL PROFILE: tools (Loopback-Only Web IDE; Password Mandatory)
+  # ============================================================================
+  code-server:
+    image: ${CODE_SERVER_IMAGE:-lscr.io/linuxserver/code-server:4.151.0-ls386}
+    container_name: code-server
+    profiles: ["tools"]
+    # Fail closed if CODE_SERVER_PASSWORD is empty (never launch an unauthenticated IDE).
+    entrypoint: ["/bin/sh", "-c", "test -n \"$${PASSWORD:-}\" || { echo 'ERROR: Set CODE_SERVER_PASSWORD in .env before starting code-server.' >&2; exit 1; }; exec /init"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TIMEZONE:-UTC}
+      - PASSWORD=${CODE_SERVER_PASSWORD:-}
+      - DEFAULT_WORKSPACE=/config/workspace
+      - PROXY_DOMAIN=${CODE_SERVER_PROXY_DOMAIN:-}
+    volumes:
+      - ${CONFIG_DIR:-./runtime/config}/code-server:/config
+      - ${PROJECT_DIR:-.}:/config/workspace:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${CODE_SERVER_PORT:-8443}:8443"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${CODE_SERVER_MEM_LIMIT:-512m}
+    mem_reservation: ${CODE_SERVER_MEM_RESERVATION:-128m}
+    cpus: ${CODE_SERVER_CPUS:-1.0}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8443/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+networks:
+  default:
+    name: media-net
+  socket-proxy-net:
+    name: socket-proxy-net
+    internal: true

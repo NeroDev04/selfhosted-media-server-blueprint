@@ -16,7 +16,7 @@ Modular, hardware-independent, secure-by-default Docker Compose and operations b
    # After reviewing the summary, write .env (mode 0600, all secrets empty):
    python3 scripts/setup_wizard.py --write-env
    ```
-   Prefer manual setup? See [QUICKSTART.md](QUICKSTART.md). Prefer optional AI-assisted planning without sharing secrets? See [AI_SETUP.md](AI_SETUP.md).
+   Prefer manual setup? See [QUICKSTART.md](QUICKSTART.md). For service wiring, storage layout, LAN/proxy access, and upgrade/rollback steps after startup, see [FIRST_RUN.md](FIRST_RUN.md). Prefer optional AI-assisted planning without sharing secrets? See [AI_SETUP.md](AI_SETUP.md).
 2. **Validate tests and Compose configuration:**
    ```bash
    ./scripts/run_tests.sh
@@ -112,6 +112,7 @@ python3 scripts/container_update_report.py --dry-run
 | File | Contents |
 | :--- | :--- |
 | [QUICKSTART.md](QUICKSTART.md) | Wizard & manual setup, mount guard, enabling all opt-in profiles, upstream links |
+| [FIRST_RUN.md](FIRST_RUN.md) | Service-to-service wiring order, Single- vs. Two-Tier storage, LAN/proxy snippet, upgrade/rollback |
 | [AI_SETUP.md](AI_SETUP.md) | Optional privacy-safe AI setup prompt covering modular profiles & `media-sync` |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Subsystem architecture, `media-sync` modules, storage model, compatibility matrix |
 | [SECURITY.md](SECURITY.md) | Threat model, loopback defaults, opt-in risks (`docker.sock`, downloader/ARR APIs) |

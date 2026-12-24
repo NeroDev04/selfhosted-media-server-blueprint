@@ -19,6 +19,7 @@ INSTALL_UDEV=false
 INSTALL_MODPROBE=false
 INSTALL_SYSTEMD=false
 INSTALL_CRON=false
+PROFILES=""
 
 CONFIG_DIR="${CONFIG_DIR:-${REPO_DIR}/runtime/config}"
 DATA_ROOT="${DATA_ROOT:-${REPO_DIR}/runtime/data}"
@@ -37,6 +38,7 @@ Options:
   --dry-run            Preview planned actions only (default).
   --apply              Execute selected actions (requires root only for /etc installs).
   --no-dirs            Skip local directory creation.
+  --profiles LIST      Comma-separated profiles to pre-create CONFIG_DIR/MEDIA_DIR/DATA_ROOT subdirs.
   --create-canary      Explicitly create DATA_ROOT/${CANARY_NAME} (only after verifying mounts!).
   --install-sysctl     Opt-in: copy host/sysctl/99-mediaserver.conf (if no placeholders remain).
   --install-udev       Opt-in: copy host/udev/70-usb-hdd-no-autosuspend.rules (if customized).
@@ -52,6 +54,11 @@ while [ "$#" -gt 0 ]; do
         --dry-run) APPLY=false ;;
         --apply) APPLY=true ;;
         --no-dirs) INIT_DIRS=false ;;
+        --profiles)
+            shift
+            [ "$#" -gt 0 ] || { echo "ERROR: --profiles requires a comma-separated list." >&2; exit 1; }
+            PROFILES="$1"
+            ;;
         --create-canary) CREATE_CANARY=true ;;
         --install-sysctl) INSTALL_SYSCTL=true ;;
         --install-udev) INSTALL_UDEV=true ;;
@@ -102,7 +109,49 @@ check_no_placeholders() {
 echo "==> Host setup for ${REPO_DIR} (user=${TARGET_USER} ${TARGET_UID}:${TARGET_GID}, mode=$([ "$APPLY" = true ] && echo apply || echo dry-run))"
 
 if [ "$INIT_DIRS" = true ]; then
-    run_cmd mkdir -p "$CONFIG_DIR" "$DATA_ROOT" "$MEDIA_DIR" "$TRANSCODE_DIR" "$BACKUP_DIR"
+    DIRS=("$CONFIG_DIR" "${CONFIG_DIR}/jellyfin" "$DATA_ROOT" "$MEDIA_DIR" "${MEDIA_DIR}/movies" "${MEDIA_DIR}/tv" "$TRANSCODE_DIR" "$BACKUP_DIR")
+    if [ -n "$PROFILES" ]; then
+        IFS=',' read -r -a _prof_list <<< "$PROFILES"
+        for _raw_prof in "${_prof_list[@]}"; do
+            _prof="$(printf '%s' "$_raw_prof" | tr -d '[:space:]')"
+            case "$_prof" in
+                media-management)
+                    DIRS+=("${CONFIG_DIR}/radarr" "${CONFIG_DIR}/sonarr" "${CONFIG_DIR}/bazarr")
+                    ;;
+                usenet)
+                    DIRS+=("${CONFIG_DIR}/sabnzbd" "${CONFIG_DIR}/prowlarr" "${DATA_ROOT}/usenet/incomplete" "${DATA_ROOT}/usenet/complete")
+                    ;;
+                requests)
+                    DIRS+=("${CONFIG_DIR}/seerr")
+                    ;;
+                retention)
+                    DIRS+=("${CONFIG_DIR}/maintainerr")
+                    ;;
+                quality-profiles)
+                    DIRS+=("${CONFIG_DIR}/recyclarr")
+                    ;;
+                monitoring)
+                    DIRS+=("${CONFIG_DIR}/beszel" "${CONFIG_DIR}/beszel_agent")
+                    ;;
+                updates)
+                    DIRS+=("${CONFIG_DIR}/diun")
+                    ;;
+                remote-tailscale)
+                    DIRS+=("${CONFIG_DIR}/tailscale")
+                    ;;
+                tools)
+                    DIRS+=("${CONFIG_DIR}/code-server")
+                    ;;
+                automation|autoheal|remote-cloudflare|"")
+                    ;;
+                *)
+                    echo "ERROR: Unknown profile '${_prof}'." >&2
+                    exit 1
+                    ;;
+            esac
+        done
+    fi
+    run_cmd mkdir -p "${DIRS[@]}"
     if [ "$CREATE_CANARY" = true ]; then
         run_cmd touch "${DATA_ROOT}/${CANARY_NAME}"
     else

@@ -50,6 +50,7 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(env["MEDIA_SYNC_DRY_RUN"], "true")
         self.assertEqual(env["MEDIA_SYNC_RETENTION_DELETE_ENABLED"], "false")
         self.assertEqual(env["MEDIA_SYNC_STAGE3_DELETE_FAVORITES"], "false")
+        self.assertEqual(env["MEDIA_SYNC_INSTALL_FFMPEG"], "false")
         self.assertEqual(env["SAB_THROTTLE_ENABLED"], "false")
         for secret_key in (
             "JELLYFIN_URL",
@@ -75,6 +76,12 @@ class ComposeAndEnvTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("docker"), "docker CLI not available")
     def test_compose_config_base_and_profiles_loopback_only(self) -> None:
+        # Compose files use uniform deploy.resources (no legacy mem_limit/mem_reservation/cpus keys)
+        for cf in (REPO_ROOT / "docker-compose.yml", REPO_ROOT / "compose" / "thermal-linux-example.yml"):
+            text = cf.read_text(encoding="utf-8")
+            self.assertNotIn("mem_limit:", text, f"Legacy mem_limit found in {cf.name}")
+            self.assertNotIn("mem_reservation:", text, f"Legacy mem_reservation found in {cf.name}")
+
         # Base config must work with no secrets and run ONLY Jellyfin on loopback
         cp = subprocess.run(
             ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "config", "--format", "json"],

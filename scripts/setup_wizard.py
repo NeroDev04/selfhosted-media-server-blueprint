@@ -133,6 +133,24 @@ def render_env_content(template_text: str, overrides: dict[str, str]) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def build_internal_url_overrides(profiles: list[str]) -> dict[str, str]:
+    """Return non-secret internal Docker service URLs matching selected profiles."""
+    prof_set = set(profiles)
+    urls: dict[str, str] = {}
+    if "automation" in prof_set or "requests" in prof_set:
+        urls["JELLYFIN_URL"] = "http://jellyfin:8096"
+    if "media-management" in prof_set and "automation" in prof_set:
+        urls["RADARR_URL"] = "http://radarr:7878"
+        urls["SONARR_URL"] = "http://sonarr:8989"
+    if "usenet" in prof_set and "automation" in prof_set:
+        urls["SABNZBD_URL"] = "http://sabnzbd:8080"
+    if "requests" in prof_set and "automation" in prof_set:
+        urls["SEERR_URL"] = "http://seerr:5055"
+    if "retention" in prof_set and "automation" in prof_set:
+        urls["MAINTAINERR_URL"] = "http://maintainerr:6246"
+    return urls
+
+
 def build_compose_command(profiles: list[str], gpu_overlay: str) -> str:
     parts = ["docker compose", "-f docker-compose.yml"]
     if gpu_overlay and gpu_overlay in GPU_OVERLAYS and GPU_OVERLAYS[gpu_overlay]:
@@ -235,6 +253,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         overrides["RENDER_GID"] = info["render_gid"]
     if info["docker_gid"] and any(p in selected_profiles for p in ("monitoring", "updates")):
         overrides["DOCKER_GID"] = info["docker_gid"]
+    overrides.update(build_internal_url_overrides(selected_profiles))
 
     rendered = render_env_content(env_example.read_text(encoding="utf-8"), overrides)
     compose_cmd = build_compose_command(selected_profiles, gpu_choice)
@@ -270,14 +289,16 @@ def run_wizard(args: argparse.Namespace) -> int:
 
     print("\n=== Recommended Next Steps (Run Manually After Review) ===")
     print("  1. Review .env and add any needed API keys/tokens LOCALLY (never share .env).")
-    print("  2. Preview directory setup: ./scripts/setup_host.sh --dry-run")
+    prof_flag = f" --profiles {','.join(selected_profiles)}" if selected_profiles else ""
+    print("  2. Preview directory setup: ./scripts/setup_host.sh --dry-run" + prof_flag)
     print("  3. Create directories & verify mount canaries (.mount_ok on mounted media disk).")
     print("  4. Run isolated checks:     ./scripts/run_tests.sh && docker compose config >/dev/null")
     print(f"  5. Start selected stack:    {compose_cmd}")
-    print("  6. Check health (read-only): python3 scripts/healthcheck.py --data-dir " + data_root + " --media-dir " + media_dir)
-    print("  7. Preview backup:          ./scripts/backup_configs.sh --dry-run")
+    print("  6. Wire services locally:   see FIRST_RUN.md (internal URLs, API keys, storage layout)")
+    print("  7. Check health (read-only): python3 scripts/healthcheck.py --data-dir " + data_root + " --media-dir " + media_dir)
+    print("  8. Preview backup:          ./scripts/backup_configs.sh --dry-run")
     if "automation" in selected_profiles:
-        print("  8. Preview media-sync:      python3 scripts/media_sync.py --mock-demo")
+        print("  9. Preview media-sync:      python3 scripts/media_sync.py --mock-demo")
     return 0
 
 

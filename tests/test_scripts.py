@@ -92,6 +92,18 @@ class ShellAndThermalTests(unittest.TestCase):
         self.assertNotEqual(cp_bad.returncode, 0)
         self.assertIn("PLACEHOLDER", cp_bad.stderr + cp_bad.stdout)
 
+        # --profiles dry-run previews subdirs without creating them
+        with tempfile.TemporaryDirectory() as td:
+            env = {**os.environ, "CONFIG_DIR": str(Path(td) / "cfg"), "DATA_ROOT": str(Path(td) / "data"), "MEDIA_DIR": str(Path(td) / "media")}
+            cp_prof = subprocess.run(
+                [str(script), "--dry-run", "--profiles", "media-management,usenet"],
+                env=env, text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(cp_prof.returncode, 0, cp_prof.stderr + cp_prof.stdout)
+            self.assertIn("radarr", cp_prof.stdout)
+            self.assertIn("usenet/complete", cp_prof.stdout)
+            self.assertFalse((Path(td) / "cfg").exists())
+
     def test_cpu_thermal_limit_with_synthetic_sysfs_dry_run(self) -> None:
         self.assertEqual(
             ctl.compute_limits(68000, 1800000, 5, min_khz=800000, max_khz=2000000, high_mc=68000, soft_mc=66000, cool_mc=64000),

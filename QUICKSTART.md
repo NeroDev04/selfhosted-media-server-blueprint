@@ -77,6 +77,8 @@ docker compose ps
 
 Open `http://127.0.0.1:8096` locally (or forward via SSH: `ssh -L 8096:127.0.0.1:8096 <host>`) and complete Jellyfin setup.
 
+For post-start service wiring (internal URLs, API-key locations, Single-Tier vs. Two-Tier storage paths, reverse-proxy/LAN access, backup→restore smoke test, and upgrade/rollback), continue with [FIRST_RUN.md](FIRST_RUN.md).
+
 ## 6. Enable Optional Modular Profiles
 
 All profiles are disabled by default and bind strictly to `127.0.0.1`:

@@ -42,6 +42,14 @@ class SetupWizardTests(unittest.TestCase):
         cmd = setup_wizard.build_compose_command(["media-management", "automation"], "intel")
         self.assertIn("-f compose/gpu-intel.yml", cmd)
         self.assertIn("--profile media-management --profile automation up -d", cmd)
+        urls = setup_wizard.build_internal_url_overrides(["media-management", "usenet", "automation", "requests", "retention"])
+        self.assertEqual(urls["JELLYFIN_URL"], "http://jellyfin:8096")
+        self.assertEqual(urls["RADARR_URL"], "http://radarr:7878")
+        self.assertEqual(urls["SONARR_URL"], "http://sonarr:8989")
+        self.assertEqual(urls["SABNZBD_URL"], "http://sabnzbd:8080")
+        self.assertEqual(urls["SEERR_URL"], "http://seerr:5055")
+        self.assertEqual(urls["MAINTAINERR_URL"], "http://maintainerr:6246")
+        self.assertEqual(setup_wizard.build_internal_url_overrides(["monitoring"]), {})
 
     def test_wizard_dry_run_write_env_and_no_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as td:

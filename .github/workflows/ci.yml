@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run isolated syntax, unit, integration, and Compose tests
+        run: ./scripts/run_tests.sh
+
+      - name: Validate Compose config with .env.example
+        run: docker compose -f docker-compose.yml --env-file .env.example config --quiet
+
+      - name: Smoke-check media-sync and setup wizard (dry-run only)
+        run: |
+          python3 scripts/media_sync.py --config-check
+          python3 scripts/media_sync.py --mock-demo >/dev/null
+          python3 scripts/setup_wizard.py --non-interactive --profiles media-management,usenet,automation,monitoring >/dev/null
+          ./scripts/setup_host.sh --dry-run --profiles media-management,usenet,automation >/dev/null
+
+      - name: ShellCheck (errors only)
+        if: runner.os == 'Linux'
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck --severity=error \
+            scripts/require_mount_entrypoint.sh \
+            scripts/diun_collect.sh \
+            scripts/backup_configs.sh \
+            scripts/restore_from_backup.sh \
+            scripts/docker_maintenance.sh \
+            scripts/setup_host.sh \
+            scripts/run_tests.sh \
+            templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example

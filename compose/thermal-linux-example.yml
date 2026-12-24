@@ -18,7 +18,10 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: ${THERMAL_MEM_LIMIT:-32m}
+    deploy:
+      resources:
+        limits:
+          memory: ${THERMAL_MEM_LIMIT:-32m}
     environment:
       - THERMAL_APPLY=${THERMAL_APPLY:-false}
       - CPU_TEMP_HIGH_MC=${CPU_TEMP_HIGH_MC:-68000}

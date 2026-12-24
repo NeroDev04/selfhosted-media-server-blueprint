@@ -1,11 +1,12 @@
 # Minimal stdlib-only container image for the optional media-sync daemon.
 # No third-party Python packages are required.
-# Uncomment the `apk add` line below only if you want ffprobe available inside
-# the container for media integrity checks.
+# Pass build-arg INSTALL_FFMPEG=true (or set MEDIA_SYNC_INSTALL_FFMPEG=true in
+# .env) if you want ffprobe available inside the container.
 
 FROM python:3.12-alpine
 
-# RUN apk add --no-cache ffmpeg
+ARG INSTALL_FFMPEG=false
+RUN if [ "$INSTALL_FFMPEG" = "true" ]; then apk add --no-cache ffmpeg; fi
 
 WORKDIR /app
 COPY scripts/media_sync.py /app/media_sync.py

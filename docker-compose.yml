@@ -407,6 +407,8 @@ services:
     build:
       context: .
       dockerfile: compose/media-sync.Dockerfile
+      args:
+        INSTALL_FFMPEG: ${MEDIA_SYNC_INSTALL_FFMPEG:-false}
     image: ${MEDIA_SYNC_IMAGE:-local/media-sync-blueprint:1.0.0}
     container_name: media-sync
     profiles: ["automation"]
@@ -516,9 +518,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${SOCKET_PROXY_MEM_LIMIT:-64m}
-    mem_reservation: ${SOCKET_PROXY_MEM_RESERVATION:-16m}
-    cpus: ${SOCKET_PROXY_CPUS:-0.25}
+    deploy:
+      resources:
+        limits:
+          memory: ${SOCKET_PROXY_MEM_LIMIT:-64m}
+          cpus: "${SOCKET_PROXY_CPUS:-0.25}"
+        reservations:
+          memory: ${SOCKET_PROXY_MEM_RESERVATION:-16m}
     stop_grace_period: 10s
     logging: *default-logging
 
@@ -548,9 +554,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${BESZEL_MEM_LIMIT:-64m}
-    mem_reservation: ${BESZEL_MEM_RESERVATION:-24m}
-    cpus: ${BESZEL_CPUS:-0.5}
+    deploy:
+      resources:
+        limits:
+          memory: ${BESZEL_MEM_LIMIT:-64m}
+          cpus: "${BESZEL_CPUS:-0.5}"
+        reservations:
+          memory: ${BESZEL_MEM_RESERVATION:-24m}
     stop_grace_period: 15s
     logging: *default-logging
 
@@ -587,9 +597,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${BESZEL_AGENT_MEM_LIMIT:-48m}
-    mem_reservation: ${BESZEL_AGENT_MEM_RESERVATION:-16m}
-    cpus: ${BESZEL_AGENT_CPUS:-0.5}
+    deploy:
+      resources:
+        limits:
+          memory: ${BESZEL_AGENT_MEM_LIMIT:-48m}
+          cpus: "${BESZEL_AGENT_CPUS:-0.5}"
+        reservations:
+          memory: ${BESZEL_AGENT_MEM_RESERVATION:-16m}
     logging: *default-logging
 
   dozzle:
@@ -619,9 +633,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${DOZZLE_MEM_LIMIT:-128m}
-    mem_reservation: ${DOZZLE_MEM_RESERVATION:-16m}
-    cpus: ${DOZZLE_CPUS:-0.5}
+    deploy:
+      resources:
+        limits:
+          memory: ${DOZZLE_MEM_LIMIT:-128m}
+          cpus: "${DOZZLE_CPUS:-0.5}"
+        reservations:
+          memory: ${DOZZLE_MEM_RESERVATION:-16m}
     stop_grace_period: 10s
     restart: unless-stopped
     logging: *default-logging
@@ -665,9 +683,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${DIUN_MEM_LIMIT:-128m}
-    mem_reservation: ${DIUN_MEM_RESERVATION:-16m}
-    cpus: ${DIUN_CPUS:-0.25}
+    deploy:
+      resources:
+        limits:
+          memory: ${DIUN_MEM_LIMIT:-128m}
+          cpus: "${DIUN_CPUS:-0.25}"
+        reservations:
+          memory: ${DIUN_MEM_RESERVATION:-16m}
     stop_grace_period: 15s
     logging: *default-logging
 
@@ -694,9 +716,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${AUTOHEAL_MEM_LIMIT:-32m}
-    mem_reservation: ${AUTOHEAL_MEM_RESERVATION:-8m}
-    cpus: ${AUTOHEAL_CPUS:-0.2}
+    deploy:
+      resources:
+        limits:
+          memory: ${AUTOHEAL_MEM_LIMIT:-32m}
+          cpus: "${AUTOHEAL_CPUS:-0.2}"
+        reservations:
+          memory: ${AUTOHEAL_MEM_RESERVATION:-8m}
     logging: *default-logging
 
   # ============================================================================
@@ -722,9 +748,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${CLOUDFLARED_MEM_LIMIT:-160m}
-    mem_reservation: ${CLOUDFLARED_MEM_RESERVATION:-24m}
-    cpus: ${CLOUDFLARED_CPUS:-0.5}
+    deploy:
+      resources:
+        limits:
+          memory: ${CLOUDFLARED_MEM_LIMIT:-160m}
+          cpus: "${CLOUDFLARED_CPUS:-0.5}"
+        reservations:
+          memory: ${CLOUDFLARED_MEM_RESERVATION:-24m}
     stop_grace_period: 15s
     logging: *default-logging
 
@@ -752,9 +782,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: ${TAILSCALE_MEM_LIMIT:-96m}
-    mem_reservation: ${TAILSCALE_MEM_RESERVATION:-32m}
-    cpus: ${TAILSCALE_CPUS:-0.5}
+    deploy:
+      resources:
+        limits:
+          memory: ${TAILSCALE_MEM_LIMIT:-96m}
+          cpus: "${TAILSCALE_CPUS:-0.5}"
+        reservations:
+          memory: ${TAILSCALE_MEM_RESERVATION:-32m}
     stop_grace_period: 15s
     restart: unless-stopped
     logging: *default-logging
@@ -782,9 +816,13 @@ services:
       - "${BIND_ADDRESS:-127.0.0.1}:${CODE_SERVER_PORT:-8443}:8443"
     security_opt:
       - no-new-privileges:true
-    mem_limit: ${CODE_SERVER_MEM_LIMIT:-512m}
-    mem_reservation: ${CODE_SERVER_MEM_RESERVATION:-128m}
-    cpus: ${CODE_SERVER_CPUS:-1.0}
+    deploy:
+      resources:
+        limits:
+          memory: ${CODE_SERVER_MEM_LIMIT:-512m}
+          cpus: "${CODE_SERVER_CPUS:-1.0}"
+        reservations:
+          memory: ${CODE_SERVER_MEM_RESERVATION:-128m}
     stop_grace_period: 15s
     restart: unless-stopped
     healthcheck:

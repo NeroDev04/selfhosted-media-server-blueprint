@@ -1,0 +1,126 @@
+# First-Run Wiring, Storage Layout & Operations Guide (`FIRST_RUN.md`)
+
+> [!WARNING]
+> **Public Beta (`v0.2.0-beta.1`):** All services bind to `127.0.0.1` by default. Follow these steps in an isolated test environment with synthetic media first, keep `MEDIA_SYNC_DRY_RUN=true`, and enter all secrets strictly locally (never committed to Git).
+
+This guide explains how to connect the modular opt-in profiles after `docker compose up -d`, how storage paths behave, how to access Jellyfin from your LAN safely, and how to test backups or roll back upgrades.
+
+## 1. Storage Layout: Single-Tier vs. Two-Tier
+
+Both layouts share the same container paths (`/data` and `/data/media`), so every profile stays consistent:
+
+```text
+DATA_ROOT (/data inside containers)
+├── .mount_ok                    # Canary for DATA_ROOT
+├── media_sync_state.json        # Created by optional media-sync
+├── usenet/                      # Optional staging (when --profile usenet enabled)
+│   ├── incomplete/
+│   └── complete/
+└── media/                       # MEDIA_DIR (/data/media inside containers)
+    ├── .mount_ok                # Canary for MEDIA_DIR (required by mount guard)
+    ├── movies/
+    └── tv/
+```
+
+| Layout | Disk Setup | Move Behavior | Setting in `.env` |
+| :--- | :--- | :--- | :--- |
+| **Single-Tier** | `DATA_ROOT` and `MEDIA_DIR` on the **same** filesystem/mount | Fast hardlinks / atomic moves inside `/data` | `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false` |
+| **Two-Tier** | Fast SSD for `CONFIG_DIR` + `DATA_ROOT/usenet`; separate HDD/NAS for `MEDIA_DIR` | Cross-filesystem copy+move from SSD staging to HDD (prevents filling SSD during imports) | `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true` |
+
+> [!TIP]
+> Pre-create profile directories before starting Docker so bind mounts are owned by your user (`PUID:PGID`) instead of `root`:
+> ```bash
+> ./scripts/setup_host.sh --dry-run --profiles media-management,usenet,automation
+> ./scripts/setup_host.sh --apply --profiles media-management,usenet,automation
+> ```
+> Add `--create-canary` only **after** verifying that your real media disk is mounted.
+
+## 2. Internal Docker URLs vs. Host Loopback URLs
+
+Containers on `media-net` reach each other by **service name**. Your browser reaches them over `127.0.0.1` (or SSH port forwarding):
+
+| Service | Host Loopback URL (Browser) | Internal Compose URL (Service-to-Service) | Where to Find API Key Locally |
+| :--- | :--- | :--- | :--- |
+| `jellyfin` | `http://127.0.0.1:8096` | `http://jellyfin:8096` | Dashboard → API Keys |
+| `sabnzbd` | `http://127.0.0.1:8080` | `http://sabnzbd:8080` | Config → General → API Key |
+| `prowlarr` | `http://127.0.0.1:9696` | `http://prowlarr:9696` | Settings → General → Security |
+| `radarr` | `http://127.0.0.1:7878` | `http://radarr:7878` | Settings → General → Security |
+| `sonarr` | `http://127.0.0.1:8989` | `http://sonarr:8989` | Settings → General → Security |
+| `bazarr` | `http://127.0.0.1:6767` | `http://bazarr:6767` | Settings → General → Security |
+| `seerr` | `http://127.0.0.1:5055` | `http://seerr:5055` | Settings → General → API Key |
+| `maintainerr` | `http://127.0.0.1:6246` | `http://maintainerr:6246` | N/A (status/exclusions need no key here) |
+
+`scripts/setup_wizard.py` can prefill the **non-secret** internal URLs automatically for the profiles you select; **all API keys stay empty** and must be entered locally inside `.env` (`chmod 600 .env`).
+
+## 3. Recommended First-Run Wiring Order
+
+1. **Jellyfin (`default`):** Open `http://127.0.0.1:8096`, complete the wizard, add libraries pointing to `/data/media/movies` and `/data/media/tv` (read-only mount). Create an API key if you enable `seerr`, `healthcheck.py --jellyfin-url`, or `media-sync`.
+2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, and define categories (e.g. `movies`, `tv`).
+3. **Prowlarr (`usenet`, optional):** Open `http://127.0.0.1:9696`, add only authorized indexers locally, then connect Apps:
+   - Radarr URL: `http://radarr:7878` (Prowlarr Server: `http://prowlarr:9696`)
+   - Sonarr URL: `http://sonarr:8989` (Prowlarr Server: `http://prowlarr:9696`)
+4. **Radarr & Sonarr (`media-management`, optional):**
+   - Root folders: `/data/media/movies` (Radarr) and `/data/media/tv` (Sonarr).
+   - Download client: SABnzbd at `sabnzbd:8080` with matching categories.
+   - Connect → Jellyfin (`http://jellyfin:8096`) to trigger library refreshes on import.
+   - Create any protection tag you want `media-sync` to honor (defaults include `keep`, `favorite`, `protected`).
+5. **Bazarr (`media-management`, optional):** Connect to `sonarr:8989` and `radarr:7878`; configure your own subtitle providers locally.
+6. **Seerr (`requests`, optional):** Connect to Jellyfin (`http://jellyfin:8096`), Radarr (`http://radarr:7878`), and Sonarr (`http://sonarr:8989`).
+7. **Maintainerr (`retention`, optional):** Connect to Jellyfin/Radarr/Sonarr and test any rules carefully in preview/dry-run mode first.
+8. **`media-sync` (`automation`, optional):** Copy the non-secret internal URLs (or let `setup_wizard.py` prefill them) and local API keys into `.env`, verify with `python3 scripts/media_sync.py --config-check`, and leave `MEDIA_SYNC_DRY_RUN=true` and `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false` while observing initial logs.
+
+## 4. Safe LAN or Reverse-Proxy Access (Optional)
+
+The default `BIND_ADDRESS=127.0.0.1` prevents unintended exposure. Choose one explicit option if you want playback on other devices:
+
+- **SSH port forward (quick local test):** `ssh -L 8096:127.0.0.1:8096 <user>@<host>`
+- **Private mesh VPN (recommended for remote access):** enable `--profile remote-tailscale` (userspace mode) or your own WireGuard tunnel; keep admin tools (`radarr`, `sonarr`, `sabnzbd`, `dozzle`, `beszel`, `socket-proxy`) off the public internet.
+- **Reverse proxy with TLS (Caddy / Nginx / Traefik):** keep `BIND_ADDRESS=127.0.0.1`, run the proxy locally or via a dedicated Docker network, terminate HTTPS with valid certificates, and forward WebSocket headers for Jellyfin (`/socket`):
+  ```nginx
+  # Minimal Nginx snippet for Jellyfin (adapt domain/TLS locally)
+  location / {
+      proxy_pass http://127.0.0.1:8096;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
+  }
+  location /socket {
+      proxy_pass http://127.0.0.1:8096;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+  }
+  ```
+- **LAN-only Jellyfin:** only change `BIND_ADDRESS` to your host's LAN IP (not `0.0.0.0`) if your firewall restricts access to trusted subnets, and keep management UIs loopback-only via a separate Compose override.
+
+## 5. Optional `ffprobe` Inside `media-sync`
+
+`media-sync` defaults to a minimal stdlib-only Alpine image (`MEDIA_SYNC_INSTALL_FFMPEG=false`). To enable `ffprobe` inside the container, set `MEDIA_SYNC_INSTALL_FFMPEG=true` in `.env` and rebuild:
+
+```bash
+docker compose --profile automation build media-sync
+```
+
+## 6. Backup → Restore Smoke Test Checklist
+
+Before trusting backups on a real library, verify one full round trip in a temporary folder:
+
+```bash
+./scripts/backup_configs.sh --dry-run
+./scripts/backup_configs.sh
+# Inspect latest archive safely without touching live data:
+./scripts/restore_from_backup.sh --dry-run "$(ls -1t ./runtime/backups/mediaserver_configs_*.tar.gz | head -n 1)"
+```
+
+## 7. Upgrade & Rollback Runbook
+
+1. Run a fresh backup (`./scripts/backup_configs.sh`).
+2. Read upstream release notes for every image you plan to bump (breaking DB migrations, plugin compatibility, config schema changes).
+3. Update the pinned image tag in `.env` (never blindly switch to `:latest`).
+4. Validate: `docker compose config >/dev/null` and `./scripts/run_tests.sh`.
+5. Pull and recreate only the affected service: `docker compose up -d <service>` (add matching `--profile` flag if optional).
+6. Verify health: `docker compose ps` and `python3 scripts/healthcheck.py ...`.
+7. **Rollback:** restore the previous pinned image tag in `.env`, stop the service, restore the pre-upgrade SQLite snapshot with `scripts/restore_from_backup.sh` if a DB migration ran, and restart.

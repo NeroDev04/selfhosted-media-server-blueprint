@@ -109,7 +109,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Failed request healing (Seerr) | **Complete (opt-in)** | `sync_tasks.run_request_healing_task` | `test_sync_tasks.py`, `test_media_sync_api_integration.py` (HTTP contract only) |
 | Dynamic SABnzbd throttling + shutdown restore | **Complete (opt-in)** | `sync_queue.plan_throttle_tier`, `media_sync.MediaSyncRuntime.shutdown()` | `test_media_sync.py`, `test_season_quarantine.py`, `live_e2e_harness.py` (live `speedlimit` + restore) |
 | Sequential episode priority & safe slot purge | **Complete (opt-in)** | `sync_tasks.run_sab_queue_control_task` | `test_parity_tasks.py`, `live_e2e_harness.py` (live dry-run + `pause`/`resume`) |
-| Startup SABnzbd misc tuning apply + backup | **Complete (opt-in)** | `sync_tasks.run_sab_tuning_apply_task` | `test_parity_tasks.py`, `live_e2e_harness.py` (live apply/toggle + restore) |
+| Startup SABnzbd misc tuning apply + backup | **Complete (opt-in)** | `sync_tasks.run_sab_tuning_apply_task`, `sync_clients.DownloaderClient.set_misc_config()` (SABnzbd 5.x response fix) | `test_parity_tasks.py`, `test_season_quarantine.py`, `live_e2e_harness.py` (live 5.2.0 apply/restore of 4 keys) |
 | Staging cleanup (`complete/` & `incomplete/`) | **Complete (opt-in)** | `sync_tasks.run_usenet_cleanup_task` | `test_sync_tasks.py`, `test_parity_tasks.py` |
 | Emergency blind download wipe (`emergency()`) | **Excluded** | Omitted intentionally | Unsafe blind deletion without confirmation/quarantine |
 | 3-stage storage retention safeguards (`80/90/95%`) | **Complete (opt-in)** | `sync_retention.plan_retention_actions` | `test_media_sync.py` (triple opt-in + JIT write probe) |
@@ -119,7 +119,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Linux CPU thermal limiter + systemd unit template | **Complete (opt-in)** | `scripts/cpu_thermal_limit.py`, `compose/thermal-linux-example.yml`, `host/systemd/cpu-thermal-limit.service.example` | `test_maintenance.py` (fake sysfs/cpufreq only) |
 | Jellyfin branding/CSS/dashboard configurator | **Complete (opt-in)** | `scripts/jellyfin_config.py`, `templates/jellyfin/` | `test_jellyfin_config_and_collections.py`, `live_e2e_harness.py` (live apply/rollback) |
 | Private themes, binary patches, `ScheduledTasks/*.js` | **Excluded** | Omitted intentionally | Unlicensed / version-coupled private assets |
-| Recyclarr starter skeletons | **Partial (neutral skeletons)** | `templates/recyclarr/*.yml.example` | `e2e-optional-profiles.yml` (CLI smoke) + `e2e-live-api.yml` (`sync --preview` probe); language/TRaSH IDs excluded |
+| Recyclarr starter skeletons | **Partial (neutral skeletons)** | `templates/recyclarr/*.yml.example` | `e2e-optional-profiles.yml` (CLI smoke) + `e2e-live-api.yml` (`sync --preview` `exit 0`); language/TRaSH IDs excluded |
 | Real providers, indexers, credentials, downloads | **Excluded** | Empty placeholders only | Legal/privacy boundary; configure locally |
 
 ### Rollback & Recovery Artifacts (`media_sync_state.json`, mode `0600`)
@@ -139,7 +139,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |
 | Optional media apps (`bazarr`, `seerr`, `maintainerr`, `proxy`/`caddy`) | Live Container E2E | **Passed** (`e2e-optional-profiles.yml`; `seerr`/`maintainerr` run as `PUID:PGID`, `maintainerr` `:ro` media, `caddy` `Caddyfile.example` validated + local `:80` proxy header check without external ACME) |
-| `recyclarr:9.1.0` (`quality-profiles`) | CLI Smoke & Preview Probe | **CLI smoke passed** (`--version`/`--help`); `sync --preview` probed against disposable Radarr in `e2e-live-api.yml` |
+| `recyclarr:9.1.0` (`quality-profiles`) | CLI Smoke & Preview Sync | **Passed** (`--version`/`--help` CLI smoke + `sync --preview` `exit 0` against disposable Radarr; **no live profile apply/TRaSH IDs**) |
 | Optional ops (`socket-proxy` GET-only, `beszel`, `dozzle`, `diun`, `autoheal`, `code-server`) | Live Container E2E | **Passed** (`e2e-optional-profiles.yml`; `POST /containers/create -> 405`, `code-server` fail-closed + disposable password; `beszel-agent` requires user hub key/token) |
 | `bootstrap_stack.py`, `media-sync` reads, **Jellyfin 12 `access_sync` + `/Branding/Configuration` + live `BoxSet` removal preserving synthetic Movie & `.mp4`**, **SABnzbd `speedlimit` + `misc` toggle/apply + restore + `pause`/`resume` + `queue_control` dry-run**, **Radarr `qualityprofile` + `manualimport` + `unfound_movies` reads** | Live Local API E2E | **Passed** (`e2e-live-api.yml`, `tests/live_e2e_harness.py`; disposable keys, 0 indexers, Jellyfin 12 auth, zero secret echo) |
 | Reversible season quarantine/restore on real same-device filesystem + live Jellyfin users/sessions/refresh | Hybrid E2E | **Passed** (`e2e-live-api.yml`; Sonarr episode/file endpoints stubbed because no external TVDB/provider configured) |

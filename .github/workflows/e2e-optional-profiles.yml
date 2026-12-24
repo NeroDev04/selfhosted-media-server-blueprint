@@ -1,0 +1,320 @@
+name: Optional Profiles E2E
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - templates/**
+      - scripts/require_mount_entrypoint.sh
+      - scripts/diun_collect.sh
+      - scripts/setup_host.sh
+      - .github/workflows/e2e-optional-profiles.yml
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - templates/**
+      - scripts/require_mount_entrypoint.sh
+      - scripts/diun_collect.sh
+      - scripts/setup_host.sh
+      - .github/workflows/e2e-optional-profiles.yml
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-optional-media-apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      E2E_ROOT: /tmp/bp-opt-media
+      PROFILES: media-management,requests,retention,quality-profiles,proxy
+      PROJECT: bp-opt-media
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Prepare isolated .env, directories, templates, and synthetic media
+        run: |
+          mkdir -p "$E2E_ROOT"
+          python3 scripts/setup_wizard.py \
+            --non-interactive --yes --write-env \
+            --no-separate-device \
+            --env-output "$E2E_ROOT/.env" \
+            --config-dir "$E2E_ROOT/config" \
+            --data-root "$E2E_ROOT/data" \
+            --media-dir "$E2E_ROOT/media" \
+            --transcode-dir "$E2E_ROOT/transcode" \
+            --backup-dir "$E2E_ROOT/backups" \
+            --profiles "$PROFILES"
+
+          CONFIG_DIR="$E2E_ROOT/config" \
+          DATA_ROOT="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+          TRANSCODE_DIR="$E2E_ROOT/transcode" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+            ./scripts/setup_host.sh --apply --profiles "$PROFILES"
+
+          touch "$E2E_ROOT/data/.mount_ok" "$E2E_ROOT/media/.mount_ok"
+          cp templates/caddy/Caddyfile.example "$E2E_ROOT/config/caddy/Caddyfile"
+          cp templates/recyclarr/recyclarr.yml.example "$E2E_ROOT/config/recyclarr/recyclarr.yml"
+
+      - name: Validate Recyclarr one-shot config & Caddyfile syntax
+        run: |
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile quality-profiles --profile proxy)
+          # Recyclarr one-shot: verify image starts under cap_drop ALL + non-root and parses starter YAML
+          "${COMPOSE[@]}" run --rm --no-deps recyclarr --version
+          "${COMPOSE[@]}" run --rm --no-deps -e RADARR_API_KEY=synth -e SONARR_API_KEY=synth recyclarr config list local
+
+          # Validate templates/caddy/Caddyfile.example via official Caddy image
+          "${COMPOSE[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Start Bazarr, Seerr, Maintainerr, and Caddy (with Jellyfin prerequisite)
+        run: |
+          # Replace Caddyfile with a loopback-only HTTP test block (no external ACME/Let's Encrypt calls)
+          cat > "$E2E_ROOT/config/caddy/Caddyfile" <<'EOF'
+          :80 {
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              Referrer-Policy "strict-origin-when-cross-origin"
+            }
+          }
+          EOF
+
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile requests --profile retention --profile proxy)
+          "${COMPOSE[@]}" up -d jellyfin bazarr seerr maintainerr caddy
+
+          SERVICES="jellyfin bazarr seerr maintainerr"
+          for attempt in $(seq 1 48); do
+            OUT="$("${COMPOSE[@]}" ps --format json)"
+            RES="$(python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          expected = set(sys.argv[2].split())
+          by = {r.get("Service"): r.get("Health") or r.get("State") for r in rows}
+          missing = sorted(expected - set(by))
+          not_ok = {k: by[k] for k in sorted(expected & set(by)) if by[k] != "healthy"}
+          print("ALL_HEALTHY" if not missing and not not_ok else f"WAITING missing={missing} states={not_ok}")
+          ' "$OUT" "$SERVICES")"
+            echo "[${attempt}/48] $RES"
+            if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
+            if [ "$attempt" -eq 48 ]; then
+              "${COMPOSE[@]}" ps
+              "${COMPOSE[@]}" logs --tail 50
+              exit 1
+            fi
+            sleep 5
+          done
+          "${COMPOSE[@]}" ps
+
+      - name: Verify loopback-only bindings, APIs, read-only mounts, and Caddy proxy
+        run: |
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile requests --profile retention --profile proxy)
+          STATUS_OUT="$("${COMPOSE[@]}" ps --format json)"
+          python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          for r in rows:
+              for pub in r.get("Publishers") or []:
+                  if pub.get("PublishedPort", 0) > 0:
+                      url = pub.get("URL", "")
+                      svc = r.get("Service")
+                      assert url == "127.0.0.1", f"Non-loopback binding on {svc}: {pub}"
+          print("LOOPBACK_ONLY_OK")
+          ' "$STATUS_OUT"
+
+          # Bounded readiness polling for Jellyfin (HTTP 200) and Caddy proxying Jellyfin /health
+          for url in \
+            "http://127.0.0.1:8096/health" \
+            "http://127.0.0.1:8088/health" \
+            "http://127.0.0.1:6767/api/" \
+            "http://127.0.0.1:5055/api/v1/status" \
+            "http://127.0.0.1:6246/api/app/status"; do
+            READY=false
+            for i in $(seq 1 20); do
+              CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$url" || echo 000)"
+              if [ "$CODE" = "200" ]; then
+                echo "OK ${url} -> HTTP ${CODE}"
+                READY=true
+                break
+              fi
+              sleep 2
+            done
+            test "$READY" = "true" || { echo "FAIL ${url} did not return HTTP 200"; exit 1; }
+          done
+
+          # Confirm Caddy sets security header on proxied response
+          curl -fsSI http://127.0.0.1:8088/health | grep -qi 'x-content-type-options: nosniff'
+          echo "CADDY_PROXY_OK"
+
+          # Confirm Maintainerr mounts /data/media read-only
+          if docker exec maintainerr sh -c 'touch /data/media/.should_fail 2>/dev/null'; then
+            echo "ERROR: maintainerr could write to /data/media!" >&2
+            exit 1
+          fi
+          echo "MAINTAINERR_RO_OK"
+
+      - name: Teardown isolated optional media stack
+        if: always()
+        run: |
+          if [ -f "$E2E_ROOT/.env" ]; then
+            docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
+              --profile media-management --profile requests --profile retention --profile quality-profiles --profile proxy \
+              down -v --remove-orphans || true
+          fi
+          rm -rf "$E2E_ROOT"
+
+  e2e-optional-ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      E2E_ROOT: /tmp/bp-opt-ops
+      PROFILES: monitoring,updates,autoheal,tools
+      PROJECT: bp-opt-ops
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Prepare isolated .env and directories
+        run: |
+          mkdir -p "$E2E_ROOT"
+          python3 scripts/setup_wizard.py \
+            --non-interactive --yes --write-env \
+            --no-separate-device \
+            --env-output "$E2E_ROOT/.env" \
+            --config-dir "$E2E_ROOT/config" \
+            --data-root "$E2E_ROOT/data" \
+            --media-dir "$E2E_ROOT/media" \
+            --transcode-dir "$E2E_ROOT/transcode" \
+            --backup-dir "$E2E_ROOT/backups" \
+            --profiles "$PROFILES"
+
+          CONFIG_DIR="$E2E_ROOT/config" \
+          DATA_ROOT="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+          TRANSCODE_DIR="$E2E_ROOT/transcode" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+            ./scripts/setup_host.sh --apply --profiles "$PROFILES"
+
+          touch "$E2E_ROOT/data/.mount_ok" "$E2E_ROOT/media/.mount_ok"
+
+      - name: Verify code-server fails closed without CODE_SERVER_PASSWORD
+        run: |
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile tools)
+          "${COMPOSE[@]}" up -d code-server
+          sleep 4
+          LOGS="$(docker logs code-server 2>&1 || true)"
+          echo "$LOGS"
+          echo "$LOGS" | grep -q 'CODE_SERVER_PASSWORD'
+          STATUS="$(docker inspect -f '{{.State.Status}}' code-server)"
+          RESTARTS="$(docker inspect -f '{{.RestartCount}}' code-server)"
+          test "$RESTARTS" -ge 1 -o "$STATUS" = "restarting" -o "$STATUS" = "exited"
+          "${COMPOSE[@]}" down -v --remove-orphans
+          echo "CODE_SERVER_FAIL_CLOSED_OK"
+
+      - name: Start monitoring, diun, autoheal, and code-server (disposable runtime password)
+        run: |
+          # Set disposable runtime password strictly inside ephemeral runner .env (masked, never printed)
+          RAND_PW="$(openssl rand -hex 16)"
+          echo "::add-mask::${RAND_PW}"
+          sed -i "s/^CODE_SERVER_PASSWORD=$/CODE_SERVER_PASSWORD=${RAND_PW}/" "$E2E_ROOT/.env"
+          unset RAND_PW
+
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile monitoring --profile updates --profile autoheal --profile tools)
+          # Start all ops services (note: beszel-agent requires user-created hub key/token to stay connected; verified separately)
+          "${COMPOSE[@]}" up -d socket-proxy beszel dozzle diun autoheal code-server
+
+          SERVICES="socket-proxy beszel dozzle diun code-server"
+          for attempt in $(seq 1 36); do
+            OUT="$("${COMPOSE[@]}" ps --format json)"
+            RES="$(python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          expected = set(sys.argv[2].split())
+          by = {r.get("Service"): r.get("Health") or r.get("State") for r in rows}
+          missing = sorted(expected - set(by))
+          not_ok = {k: by[k] for k in sorted(expected & set(by)) if by[k] != "healthy"}
+          print("ALL_HEALTHY" if not missing and not not_ok else f"WAITING missing={missing} states={not_ok}")
+          ' "$OUT" "$SERVICES")"
+            echo "[${attempt}/36] $RES"
+            if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
+            if [ "$attempt" -eq 36 ]; then
+              "${COMPOSE[@]}" ps
+              "${COMPOSE[@]}" logs --tail 50
+              exit 1
+            fi
+            sleep 5
+          done
+          "${COMPOSE[@]}" ps
+
+          # Verify autoheal is running (label opt-in container with no healthcheck)
+          test "$(docker inspect -f '{{.State.Running}}' autoheal)" = "true"
+          echo "AUTOHEAL_RUNNING_OK"
+
+      - name: Verify loopback-only bindings, socket-proxy GET-only enforcement, and endpoints
+        run: |
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile monitoring --profile updates --profile autoheal --profile tools)
+          STATUS_OUT="$("${COMPOSE[@]}" ps --format json)"
+          python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          for r in rows:
+              for pub in r.get("Publishers") or []:
+                  if pub.get("PublishedPort", 0) > 0:
+                      url = pub.get("URL", "")
+                      svc = r.get("Service")
+                      assert url == "127.0.0.1", f"Non-loopback binding on {svc}: {pub}"
+          print("LOOPBACK_ONLY_OK")
+          ' "$STATUS_OUT"
+
+          # Verify socket-proxy allows GET /_ping and blocks mutating POST /containers/create inside socket-proxy-net
+          docker run --rm --network socket-proxy-net python:3.12-alpine python -c '
+          import urllib.error, urllib.request
+          body = urllib.request.urlopen("http://socket-proxy:2375/_ping", timeout=5).read().decode()
+          assert body.strip() == "OK", body
+          req = urllib.request.Request("http://socket-proxy:2375/containers/create", method="POST", data=b"{}", headers={"Content-Type": "application/json"})
+          try:
+              st = urllib.request.urlopen(req, timeout=5).status
+          except urllib.error.HTTPError as exc:
+              st = exc.code
+          print(f"socket-proxy POST /containers/create -> HTTP {st}")
+          assert st in (403, 405), f"Expected 403/405 from GET-only socket-proxy, got {st}"
+          print("SOCKET_PROXY_RO_OK")
+          '
+
+          # Check Beszel, Dozzle, and code-server loopback endpoints
+          for url in \
+            "http://127.0.0.1:8090/api/health" \
+            "http://127.0.0.1:8888/healthcheck" \
+            "http://127.0.0.1:8443/healthz"; do
+            curl -fsS --max-time 5 "$url" >/dev/null
+            echo "OK ${url}"
+          done
+
+      - name: Teardown isolated optional ops stack
+        if: always()
+        run: |
+          if [ -f "$E2E_ROOT/.env" ]; then
+            docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
+              --profile monitoring --profile updates --profile autoheal --profile tools \
+              down -v --remove-orphans || true
+          fi
+          rm -rf "$E2E_ROOT"

@@ -1,0 +1,104 @@
+name: Live API Bootstrap & media-sync E2E
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - scripts/bootstrap_stack.py
+      - scripts/media_sync.py
+      - scripts/toolkit/**
+      - tests/live_e2e_harness.py
+      - .github/workflows/e2e-live-api.yml
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - compose/**
+      - scripts/bootstrap_stack.py
+      - scripts/media_sync.py
+      - scripts/toolkit/**
+      - tests/live_e2e_harness.py
+      - .github/workflows/e2e-live-api.yml
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-live-bootstrap-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      E2E_ROOT: /tmp/bp-live-api
+      PROJECT: bp-live-api
+      PROFILES: media-management,usenet,automation
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Prepare isolated stack (single-tier, loopback-only, zero providers)
+        run: |
+          mkdir -p "$E2E_ROOT"
+          python3 scripts/setup_wizard.py \
+            --non-interactive --yes --write-env \
+            --no-separate-device \
+            --env-output "$E2E_ROOT/.env" \
+            --config-dir "$E2E_ROOT/config" \
+            --data-root "$E2E_ROOT/data" \
+            --media-dir "$E2E_ROOT/media" \
+            --transcode-dir "$E2E_ROOT/transcode" \
+            --backup-dir "$E2E_ROOT/backups" \
+            --profiles "$PROFILES"
+
+          CONFIG_DIR="$E2E_ROOT/config" \
+          DATA_ROOT="$E2E_ROOT/data" \
+          MEDIA_DIR="$E2E_ROOT/media" \
+          TRANSCODE_DIR="$E2E_ROOT/transcode" \
+          BACKUP_DIR="$E2E_ROOT/backups" \
+            ./scripts/setup_host.sh --apply --profiles "$PROFILES"
+
+          touch "$E2E_ROOT/data/.mount_ok" "$E2E_ROOT/media/.mount_ok"
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile usenet --profile automation)
+          "${COMPOSE[@]}" up -d jellyfin sabnzbd radarr sonarr
+
+          SERVICES="jellyfin sabnzbd radarr sonarr"
+          for attempt in $(seq 1 48); do
+            OUT="$("${COMPOSE[@]}" ps --format json)"
+            RES="$(python3 -c '
+          import json, sys
+          raw = sys.argv[1].strip()
+          rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
+          expected = set(sys.argv[2].split())
+          by = {r.get("Service"): r.get("Health") or r.get("State") for r in rows}
+          missing = sorted(expected - set(by))
+          not_ok = {k: by[k] for k in sorted(expected & set(by)) if by[k] != "healthy"}
+          print("ALL_HEALTHY" if not missing and not not_ok else f"WAITING missing={missing} states={not_ok}")
+          ' "$OUT" "$SERVICES")"
+            echo "[${attempt}/48] $RES"
+            if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
+            if [ "$attempt" -eq 48 ]; then
+              "${COMPOSE[@]}" ps
+              "${COMPOSE[@]}" logs --tail 50
+              exit 1
+            fi
+            sleep 5
+          done
+
+      - name: Run live bootstrap_stack.py and media-sync harness (no secret echo)
+        run: python3 tests/live_e2e_harness.py
+
+      - name: Teardown isolated live API stack
+        if: always()
+        run: |
+          if [ -f "$E2E_ROOT/.env" ]; then
+            docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
+              --profile media-management --profile usenet --profile automation \
+              down -v --remove-orphans || true
+          fi
+          rm -rf "$E2E_ROOT"

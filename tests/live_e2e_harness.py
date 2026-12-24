@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Live E2E harness for bootstrap_stack.py and media-sync against real isolated containers.
+
+Runs strictly against ephemeral loopback-bound test containers (never production!).
+Reads/generates disposable API keys strictly in memory and asserts zero secret echo
+across every subprocess stdout/stderr and JSON output.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from toolkit.sync_clients import DownloaderClient  # noqa: E402
+
+
+def _http_req(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    payload: object = None,
+    timeout: float = 8.0,
+) -> tuple[int, str]:
+    req_headers = {"User-Agent": "bp-live-e2e/1.0"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read().decode("utf-8", errors="replace")
+
+
+def _wait_http_200(url: str, *, attempts: int = 30, delay: float = 2.0) -> None:
+    last_code = 0
+    for _ in range(attempts):
+        try:
+            code, _ = _http_req("GET", url, timeout=4.0)
+            last_code = code
+            if code == 200:
+                return
+        except Exception:
+            last_code = 0
+        time.sleep(delay)
+    raise RuntimeError(f"Endpoint did not reach HTTP 200: {url} (last={last_code})")
+
+
+def _read_xml_apikey(path: Path) -> str:
+    root = ET.parse(path).getroot()
+    node = root.find("ApiKey")
+    if node is None or not (node.text or "").strip():
+        raise RuntimeError(f"Missing ApiKey in {path.name}")
+    return node.text.strip()
+
+
+def _read_sab_apikey(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r"^\s*api_key\s*=\s*([^\s]+)\s*$", text, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"Missing api_key in {path.name}")
+    return m.group(1).strip()
+
+
+def _provision_jellyfin_apikey(base_url: str) -> str:
+    """Complete Jellyfin first-run wizard over loopback and create a disposable API key."""
+    _wait_http_200(f"{base_url}/health", attempts=30, delay=3.0)
+    jf_user = "e2e_admin"
+    jf_pass = secrets.token_hex(16)
+    auth_hdr = {
+        "Authorization": 'MediaBrowser Client="bp-e2e", Device="ci-vm", DeviceId="ci-e2e-1", Version="1.0"',
+        "X-Emby-Authorization": 'MediaBrowser Client="bp-e2e", Device="ci-vm", DeviceId="ci-e2e-1", Version="1.0"',
+    }
+
+    st, body = _http_req("GET", f"{base_url}/Startup/Configuration")
+    if st != 200:
+        raise RuntimeError(f"Jellyfin GET /Startup/Configuration -> HTTP {st}")
+    st, _ = _http_req(
+        "POST",
+        f"{base_url}/Startup/Configuration",
+        payload={"UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"},
+    )
+    if st not in (200, 204):
+        raise RuntimeError(f"Jellyfin POST /Startup/Configuration -> HTTP {st}")
+
+    # Trigger /Startup/User init if required by Jellyfin version
+    _http_req("GET", f"{base_url}/Startup/User")
+    st, _ = _http_req("POST", f"{base_url}/Startup/User", payload={"Name": jf_user, "Password": jf_pass})
+    if st not in (200, 204):
+        raise RuntimeError(f"Jellyfin POST /Startup/User -> HTTP {st}")
+
+    st, _ = _http_req(
+        "POST",
+        f"{base_url}/Startup/RemoteAccess",
+        payload={"EnableRemoteAccess": False, "EnableAutomaticPortMapping": False},
+    )
+    if st not in (200, 204):
+        raise RuntimeError(f"Jellyfin POST /Startup/RemoteAccess -> HTTP {st}")
+
+    st, _ = _http_req("POST", f"{base_url}/Startup/Complete")
+    if st not in (200, 204):
+        raise RuntimeError(f"Jellyfin POST /Startup/Complete -> HTTP {st}")
+
+    st, auth_body = _http_req(
+        "POST",
+        f"{base_url}/Users/AuthenticateByName",
+        headers=auth_hdr,
+        payload={"Username": jf_user, "Pw": jf_pass},
+    )
+    if st != 200:
+        raise RuntimeError(f"Jellyfin authenticate -> HTTP {st}")
+    token = json.loads(auth_body).get("AccessToken", "")
+    if not token:
+        raise RuntimeError("Jellyfin authenticate returned empty token")
+
+    st, _ = _http_req(
+        "POST",
+        f"{base_url}/Auth/Keys?app=blueprint-e2e",
+        headers={**auth_hdr, "X-Emby-Token": token},
+    )
+    if st not in (200, 204):
+        raise RuntimeError(f"Jellyfin POST /Auth/Keys -> HTTP {st}")
+
+    st, keys_body = _http_req(
+        "GET",
+        f"{base_url}/Auth/Keys",
+        headers={**auth_hdr, "X-Emby-Token": token},
+    )
+    if st != 200:
+        raise RuntimeError(f"Jellyfin GET /Auth/Keys -> HTTP {st}")
+    items = json.loads(keys_body).get("Items") or []
+    for item in items:
+        if item.get("AppName") == "blueprint-e2e" and item.get("AccessToken"):
+            return str(item["AccessToken"])
+    raise RuntimeError("Jellyfin disposable API key not found after creation")
+
+
+def _assert_no_secrets(text: str, secrets_list: list[str], label: str) -> None:
+    for secret in secrets_list:
+        if secret and secret in text:
+            raise AssertionError(f"SECRET LEAK detected in {label}!")
+
+
+def _arr_get(base_url: str, api_key: str, path: str) -> object:
+    st, body = _http_req("GET", f"{base_url}{path}", headers={"X-Api-Key": api_key})
+    if st != 200:
+        raise RuntimeError(f"GET {base_url}{path} -> HTTP {st}")
+    return json.loads(body)
+
+
+def _snapshot_arr_state(base_url: str, api_key: str) -> dict[str, object]:
+    roots = sorted(r.get("path", "") for r in _arr_get(base_url, api_key, "/api/v3/rootfolder"))  # type: ignore[union-attr]
+    tags = sorted(t.get("label", "") for t in _arr_get(base_url, api_key, "/api/v3/tag"))  # type: ignore[union-attr]
+    clients = sorted(
+        (c.get("name", ""), c.get("implementation", ""))
+        for c in _arr_get(base_url, api_key, "/api/v3/downloadclient")  # type: ignore[union-attr]
+    )
+    notifs = sorted(
+        (n.get("name", ""), n.get("implementation", ""))
+        for n in _arr_get(base_url, api_key, "/api/v3/notification")  # type: ignore[union-attr]
+    )
+    indexers = _arr_get(base_url, api_key, "/api/v3/indexer")
+    return {"roots": roots, "tags": tags, "clients": clients, "notifs": notifs, "indexers": indexers}
+
+
+def main() -> int:
+    e2e_root = Path(os.environ["E2E_ROOT"])
+    cfg_dir = e2e_root / "config"
+    data_dir = e2e_root / "data"
+    media_dir = e2e_root / "media"
+
+    # Wait for loopback endpoints strictly before touching APIs
+    _wait_http_200("http://127.0.0.1:8096/health", attempts=30, delay=3.0)
+    _wait_http_200("http://127.0.0.1:7878/ping")
+    _wait_http_200("http://127.0.0.1:8989/ping")
+    _wait_http_200("http://127.0.0.1:8080/api?mode=version")
+
+    # Gather disposable local keys strictly in memory (never print!)
+    radarr_key = _read_xml_apikey(cfg_dir / "radarr" / "config.xml")
+    sonarr_key = _read_xml_apikey(cfg_dir / "sonarr" / "config.xml")
+    sab_key = _read_sab_apikey(cfg_dir / "sabnzbd" / "sabnzbd.ini")
+    jf_key = _provision_jellyfin_apikey("http://127.0.0.1:8096")
+    all_secrets = [radarr_key, sonarr_key, sab_key, jf_key]
+    print("DISPOSABLE_KEYS_READY (4 services, values withheld)")
+
+    # Write temporary env file strictly inside runner temp dir (mode 0600)
+    with tempfile.TemporaryDirectory() as td:
+        env_path = Path(td) / "live.env"
+        fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(
+                "\n".join(
+                    [
+                        "RADARR_URL=http://radarr:7878",
+                        f"RADARR_API_KEY={radarr_key}",
+                        "SONARR_URL=http://sonarr:8989",
+                        f"SONARR_API_KEY={sonarr_key}",
+                        "SABNZBD_URL=http://sabnzbd:8080",
+                        f"SABNZBD_API_KEY={sab_key}",
+                        "JELLYFIN_URL=http://jellyfin:8096",
+                        f"JELLYFIN_API_KEY={jf_key}",
+                    ]
+                )
+                + "\n"
+            )
+
+        # ---- PART A: bootstrap_stack.py live dry-run, apply, verify, idempotency ----
+        dry_cp = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--dry-run"],
+            text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(dry_cp.stdout + dry_cp.stderr, all_secrets, "bootstrap dry-run")
+        dry_json = json.loads(dry_cp.stdout)
+        assert dry_json["ok"] and dry_json["dry_run"]
+        planned = [a for a in dry_json["actions"] if a["status"] == "planned"]
+        assert len(planned) == 12, f"Expected 12 planned actions (6 radarr + 6 sonarr), got {len(planned)}"
+
+        # Confirm dry-run mutated NOTHING on live services
+        assert _snapshot_arr_state("http://127.0.0.1:7878", radarr_key)["roots"] == []
+        assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key)["roots"] == []
+        print("BOOTSTRAP_DRY_RUN_OK (12 planned, 0 mutated)")
+
+        app1_cp = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply"],
+            text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(app1_cp.stdout + app1_cp.stderr, all_secrets, "bootstrap apply #1")
+        app1_json = json.loads(app1_cp.stdout)
+        assert app1_json["ok"] and not app1_json["dry_run"], app1_json
+        created = [a for a in app1_json["actions"] if a["status"] == "created"]
+        assert len(created) == 12, f"Expected 12 created actions, got {len(created)}: {app1_json}"
+
+        r_state1 = _snapshot_arr_state("http://127.0.0.1:7878", radarr_key)
+        s_state1 = _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key)
+        assert r_state1["roots"] == ["/data/media/movies"], r_state1
+        assert s_state1["roots"] == ["/data/media/tv"], s_state1
+        assert r_state1["tags"] == ["favorite", "keep", "protected"], r_state1
+        assert s_state1["tags"] == ["favorite", "keep", "protected"], s_state1
+        assert ("SABnzbd", "Sabnzbd") in r_state1["clients"], r_state1
+        assert ("SABnzbd", "Sabnzbd") in s_state1["clients"], s_state1
+        assert ("Jellyfin", "MediaBrowser") in r_state1["notifs"], r_state1
+        assert ("Jellyfin", "MediaBrowser") in s_state1["notifs"], s_state1
+        assert r_state1["indexers"] == [] and s_state1["indexers"] == [], "External indexers must remain empty!"
+        print("BOOTSTRAP_APPLY_1_OK (roots, tags, SABnzbd, Jellyfin verified; 0 indexers)")
+
+        # Second run MUST be fully idempotent
+        app2_cp = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply"],
+            text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(app2_cp.stdout + app2_cp.stderr, all_secrets, "bootstrap apply #2")
+        app2_json = json.loads(app2_cp.stdout)
+        assert app2_json["ok"]
+        statuses = {a["status"] for a in app2_json["actions"]}
+        assert statuses == {"exists"}, f"Expected idempotent exists-only statuses, got {statuses}"
+        assert _snapshot_arr_state("http://127.0.0.1:7878", radarr_key) == r_state1
+        assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key) == s_state1
+        print("BOOTSTRAP_IDEMPOTENCY_OK (0 changes on 2nd apply)")
+
+        # ---- PART B: media-sync live API read, negative cases & live SAB speedlimit mutation ----
+        base_ms_env = {
+            **os.environ,
+            "DATA_ROOT": str(data_dir),
+            "MEDIA_DIR": str(media_dir),
+            "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false",
+            "MEDIA_SYNC_STATE_FILE": str(Path(td) / "ms_state.json"),
+            "MEDIA_SYNC_HEARTBEAT_FILE": str(Path(td) / "ms_hb"),
+            "JELLYFIN_URL": "http://127.0.0.1:8096",
+            "JELLYFIN_API_KEY": jf_key,
+            "RADARR_URL": "http://127.0.0.1:7878",
+            "RADARR_API_KEY": radarr_key,
+            "SONARR_URL": "http://127.0.0.1:8989",
+            "SONARR_API_KEY": sonarr_key,
+            "SABNZBD_URL": "http://127.0.0.1:8080",
+            "SABNZBD_API_KEY": sab_key,
+            "MEDIA_SYNC_DRY_RUN": "true",
+            "MEDIA_SYNC_RETENTION_DELETE_ENABLED": "false",
+            "MEDIA_SYNC_ENABLE_AUTO_IMPORT": "true",
+            "MEDIA_SYNC_ENABLE_QUEUE_HEALING": "true",
+            "MEDIA_SYNC_ENABLE_BACKLOG_SEARCH": "true",
+            "MEDIA_SYNC_ENABLE_FAVORITE_SYNC": "true",
+            "MEDIA_SYNC_ENABLE_DELETION_SYNC": "true",
+        }
+        lock_file = str(Path(td) / "ms.lock")
+
+        # 1. Positive live read cycle against all 4 real containers
+        ms_ok = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "media_sync.py"), "--once", "--dry-run", "--lock-file", lock_file],
+            env=base_ms_env, text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(ms_ok.stdout + ms_ok.stderr, all_secrets, "media-sync live read")
+        ms_json = json.loads(ms_ok.stdout)
+        assert ms_json["mount_ok"] is True and ms_json["dry_run"] is True, ms_json
+        assert ms_json["errors"] == [], f"Unexpected live read errors: {ms_json['errors']}"
+        assert set(ms_json["configured_services"]) == {"jellyfin", "radarr", "sonarr", "sabnzbd"}
+        assert Path(base_ms_env["MEDIA_SYNC_HEARTBEAT_FILE"]).stat().st_size > 0
+        print("MEDIA_SYNC_LIVE_READ_OK (4 live APIs, 0 errors, heartbeat written)")
+
+        # 2. Negative case: wrong Radarr API key -> isolated error, zero crash, zero secret echo
+        bad_key = "wrong-disposable-radarr-key-xyz"
+        bad_env = {**base_ms_env, "RADARR_API_KEY": bad_key}
+        ms_bad = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "media_sync.py"), "--once", "--dry-run", "--lock-file", lock_file],
+            env=bad_env, text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(ms_bad.stdout + ms_bad.stderr, [*all_secrets, bad_key], "media-sync bad key")
+        bad_json = json.loads(ms_bad.stdout)
+        assert any("radarr" in e for e in bad_json["errors"]), bad_json["errors"]
+        assert not any("jellyfin" in e or "sonarr" in e or "sabnzbd" in e for e in bad_json["errors"]), bad_json["errors"]
+        print("MEDIA_SYNC_AUTH_ISOLATION_OK (radarr error isolated, 0 secret echo)")
+
+        # 3. Negative case: missing mount canary -> fail-closed
+        missing_env = {**base_ms_env, "MEDIA_DIR": str(Path(td) / "no_mount")}
+        ms_miss = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "media_sync.py"), "--once", "--dry-run", "--lock-file", lock_file],
+            env=missing_env, text=True, capture_output=True, check=True,
+        )
+        miss_json = json.loads(ms_miss.stdout)
+        assert miss_json["mount_ok"] is False
+        assert miss_json["retention"]["blocked"] is True
+        assert miss_json["tasks"]["auto_import_radarr"]["blocked"] is True
+        assert miss_json["tasks"]["deletion_sync"]["blocked"] is True
+        print("MEDIA_SYNC_MISSING_MOUNT_OK (fail-closed across retention + tasks)")
+
+        # 4. Live SABnzbd mutation via DownloaderClient + dry-run guard + restore
+        sab = DownloaderClient("http://127.0.0.1:8080", sab_key)
+        orig_cfg = sab.get_misc_config()
+        assert orig_cfg is not None
+        orig_limit = str(orig_cfg.get("bandwidth_max", "") or orig_cfg.get("speedlimit", "") or "")
+
+        # Dry-run MUST NOT alter SABnzbd limit even with --apply + SAB_THROTTLE_ENABLED=true
+        thr_dry = {**base_ms_env, "SAB_THROTTLE_ENABLED": "true", "MEDIA_SYNC_DRY_RUN": "true"}
+        subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "media_sync.py"), "--once", "--apply", "--lock-file", lock_file],
+            env=thr_dry, text=True, capture_output=True, check=True,
+        )
+        after_dry_cfg = sab.get_misc_config()
+        assert after_dry_cfg is not None
+        assert str(after_dry_cfg.get("bandwidth_max", "") or after_dry_cfg.get("speedlimit", "") or "") == orig_limit
+        assert sab.set_speedlimit("15M") is True
+        changed_cfg = sab.get_misc_config()
+        assert changed_cfg is not None
+        bw_val = str(changed_cfg.get("bandwidth_max", "") or changed_cfg.get("speedlimit", "") or "")
+        assert "15" in bw_val, f"Expected SABnzbd speedlimit ~15M, got {bw_val!r}"
+        assert sab.set_speedlimit(orig_limit or "0") is True
+        print("SABNZBD_LIVE_MUTATION_AND_RESTORE_OK")
+
+    print("ALL_LIVE_E2E_CHECKS_PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

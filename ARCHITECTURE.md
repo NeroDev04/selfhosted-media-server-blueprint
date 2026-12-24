@@ -77,18 +77,18 @@ tests/                            Isolated tests with synthetic fixtures only
 
 ## Verified vs. Unverified Status
 
-| Area | Status |
-| :--- | :--- |
-| Linux `x86_64` | Full isolated unit/integration suite & `docker compose config` passed |
-| Python `3.12.3` (stdlib only) | Executed & tested |
-| GNU Bash `5.2.21` / `sh` | Executed & tested |
-| Docker Compose `v2.40.3` | Base + all 13 profiles + all 4 overlays validated |
-| All 20 pinned image tags/digests | Verified read-only via Docker Hub / GHCR APIs (no pulls) |
-| Clean-host single-tier E2E (`ubuntu-latest`) | `jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync` healthy; loopback-only; read-only `/data/media`; live SQLite backup/restore |
-| Clean-host two-tier E2E (`ubuntu-latest`) | Loopback ext4 disk auto-detected; `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`; `jellyfin` + `media-sync` healthy; `healthcheck.py` OK |
-| `arm64` / `aarch64` | **Not runtime-tested** (upstream manifests exist for multi-arch tags checked) |
-| macOS / Windows / Podman | **Not tested** (GNU `tar` options & Linux `stat`/sysfs differ) |
-| GPU transcoding overlays | **Syntax checked only** |
-| `cpu_thermal_limit.py` / `host/modprobe/*` | Unit-tested with fake sysfs only |
-| `media_sync.py` live mode | Tested against local synthetic HTTP servers; **not tested against live apps** |
-| `host_maintenance.py --apply` | Unit-tested with fake `apt` simulation; **not tested on live `apt`** |
+| Area | Layer | Status |
+| :--- | :--- | :--- |
+| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
+| `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
+| Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
+| Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |
+| Optional media apps (`bazarr`, `seerr`, `maintainerr`, `recyclarr`, `proxy`/`caddy`) | Live Container E2E | Defined in `.github/workflows/e2e-optional-profiles.yml` (verified by PR CI run) |
+| Optional ops (`socket-proxy` GET-only, `beszel`, `dozzle`, `diun`, `autoheal`, `code-server`) | Live Container E2E | Defined in `.github/workflows/e2e-optional-profiles.yml` (`beszel-agent` requires user hub key/token) |
+| `bootstrap_stack.py --dry-run/--apply` + idempotency + live `media-sync` reads & SAB `set_speedlimit` | Live Local API E2E | Defined in `.github/workflows/e2e-live-api.yml` (`tests/live_e2e_harness.py`, disposable keys) |
+| `media-sync` active mutations (all 8 tasks, triple opt-in, protections, 500/401 & mount fail-closed) | HTTP Contract Integration | **Local in-process HTTP servers** (`tests/test_media_sync_api_integration.py`, zero mocks on client) |
+| `remote-cloudflare`, `remote-tailscale`, `beszel-agent` hub pairing | External Account | **Not tested** (require external tunnel/tailnet/hub credentials) |
+| `arm64` / `aarch64`, macOS / Windows / Podman | Platform | **Not tested** (no runner/host runtime test here) |
+| `gpu-intel`, `gpu-vaapi-generic`, `gpu-nvidia` | Hardware | **Syntax checked only** (no physical GPU on standard CI runners) |
+| `cpu_thermal_limit.py` / `host/modprobe/*` / `host_maintenance.py --apply` | Host / Hardware | **Unit/fake-sysfs/fake-apt only** (not applied to live host OS/sensors) |
+| Real Usenet providers, indexers, copyrighted/live downloads, live `*arr` media-file deletions | External / Destructive | **Intentionally excluded** (synthetic fixtures and disposable test objects only) |

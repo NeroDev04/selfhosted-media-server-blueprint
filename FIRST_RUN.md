@@ -128,13 +128,25 @@ Before trusting backups on a real library, verify one full round trip in a tempo
 
 ## 7. Upgrade & Rollback Runbook
 
+For a guided, digest-pinned, backup-gated CLI workflow (dry-run default, `--no-deps --pull never`, zero `:latest`, zero prune, zero Web Panel update route):
+
+```bash
+# 1. Read-only dry-run plan (shows exact plan_sha256, risks, active stream/queue checks)
+python3 scripts/update_stack.py --services radarr --target radarr=lscr.io/linuxserver/radarr:<TAG>@sha256:<DIGEST> --lang en
+
+# 2. Apply ONLY the exact reviewed plan (pass --lang de for German; add --allow-major for major bumps)
+python3 scripts/update_stack.py --services radarr --target radarr=lscr.io/linuxserver/radarr:<TAG>@sha256:<DIGEST> --apply --confirm-plan <PLAN_SHA256>
+```
+
+Manual equivalent:
+
 1. Run a fresh backup (`./scripts/backup_configs.sh`).
 2. Read upstream release notes for every image you plan to bump (breaking DB migrations, plugin compatibility, config schema changes).
 3. Update the pinned image tag in `.env` (never blindly switch to `:latest`).
 4. Validate: `docker compose config >/dev/null` and `./scripts/run_tests.sh`.
-5. Pull and recreate only the affected service: `docker compose up -d <service>` (add matching `--profile` flag if optional).
-6. Verify health: `docker compose ps` and `python3 scripts/healthcheck.py ...`.
-7. **Rollback:** restore the previous pinned image tag in `.env`, stop the service, restore the pre-upgrade SQLite snapshot with `scripts/restore_from_backup.sh` if a DB migration ran, and restart.
+5. Pull and recreate only the affected service: `docker compose up -d --no-deps <service>` (add matching `--profile` flag if optional).
+6. Verify health: `docker compose ps` and `python3 scripts/install.py --doctor`.
+7. **Rollback:** inspect container logs and DB migration notes first — never blindly restore SQLite if the new image already migrated schema. Restore the previous pinned image reference in `.env`, recreate only that service (`--no-deps --pull never`), and test any SQLite restore into an isolated folder with `scripts/restore_from_backup.sh`.
 
 ## 8. Optional EBML Media Integrity Guard & Hooks (Opt-In, Non-Destructive)
 

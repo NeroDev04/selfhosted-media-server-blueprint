@@ -1,0 +1,547 @@
+"""Isolated unit & integration tests for scripts/update_stack.py (Roadmap #5)."""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import container_update_report as cur  # noqa: E402
+import update_stack  # noqa: E402
+from toolkit import installer_core as ic  # noqa: E402
+
+DIG_A = "sha256:" + "a" * 64
+DIG_B = "sha256:" + "b" * 64
+DIG_C = "sha256:" + "c" * 64
+IMG_A_ID = "sha256:" + "1" * 64
+IMG_B_ID = "sha256:" + "2" * 64
+
+
+class _FakeCp:
+    def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = rc
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class _FakeHttp:
+    def __init__(self, routes: dict[str, tuple[int | None, str, str | None]]) -> None:
+        self.routes = routes
+        self.calls: list[str] = []
+
+    def request_raw(self, method: str, url: str, headers=None, timeout=5.0, allow_redirects=False, disable_proxy=True):
+        self.calls.append(url)
+        assert allow_redirects is False
+        assert disable_proxy is True
+        for prefix, resp in self.routes.items():
+            if url.startswith(prefix):
+                st, body, err = resp
+                return st, "application/json", body, err
+        return 404, "application/json", "{}", None
+
+
+def _make_fake_backup_archive(backup_dir: Path, *, include_sqlite: bool = True) -> tuple[bool, str, str, int, str]:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    arc = backup_dir / "mediaserver_configs_test.tar.gz"
+    with tarfile.open(arc, "w:gz") as tf:
+        comp_b = b"services:\n  jellyfin:\n    image: x\n"
+        ti = tarfile.TarInfo("docker-compose.yml")
+        ti.size = len(comp_b)
+        tf.addfile(ti, io.BytesIO(comp_b))
+        if include_sqlite:
+            db_b = b"SQLite format 3\x00test"
+            td = tarfile.TarInfo("sqlite_snapshots/config/jellyfin/data/jellyfin.db")
+            td.size = len(db_b)
+            tf.addfile(td, io.BytesIO(db_b))
+    os.chmod(arc, 0o600)
+    ok, sha, cnt, err = update_stack.verify_backup_archive(arc, min_sqlite_dbs=1 if include_sqlite else 0)
+    return ok, str(arc), sha, cnt, err
+
+
+def _setup_workspace(root: Path, *, env_extra: str = "", state_incomplete: bool = False) -> dict[str, Path]:
+    (root / "runtime" / "config" / "jellyfin").mkdir(parents=True)
+    (root / "runtime" / "data").mkdir(parents=True)
+    (root / "runtime" / "media").mkdir(parents=True)
+    (root / "runtime" / "backups").mkdir(parents=True)
+    (root / "runtime" / "data" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+    (root / "runtime" / "media" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+    compose = root / "docker-compose.yml"
+    compose.write_text(
+        "services:\n"
+        "  jellyfin:\n"
+        "    image: ${JELLYFIN_IMAGE:-lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65}\n"
+        "  radarr:\n"
+        "    image: ${RADARR_IMAGE:-lscr.io/linuxserver/radarr:7.1.2.11103-ls332}\n"
+        "  media-sync:\n"
+        "    image: ${MEDIA_SYNC_IMAGE:-local/media-sync-blueprint:1.0.0}\n"
+        "  code-server:\n"
+        "    image: ${CODE_SERVER_IMAGE:-lscr.io/linuxserver/code-server:4.151.0-ls386}\n",
+        encoding="utf-8",
+    )
+    env = root / ".env"
+    env.write_text(
+        "BIND_ADDRESS=127.0.0.1\n"
+        "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false\n"
+        "JELLYFIN_API_KEY=SYNTH_JF_KEY_999\n"
+        "RADARR_API_KEY=SYNTH_RAD_KEY_888\n"
+        "JELLYFIN_IMAGE=lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65\n"
+        "RADARR_IMAGE=lscr.io/linuxserver/radarr:7.1.2.11103-ls332\n"
+        + env_extra,
+        encoding="utf-8",
+    )
+    os.chmod(env, 0o600)
+    state = root / "runtime" / "installer-state.json"
+    schema = ic.load_schema()
+    cfg = ic.default_config(schema)
+    cfg["profiles"] = ["media-management"]
+    state.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.chmod(state, 0o600)
+    (root / "scripts" / "toolkit").mkdir(parents=True)
+    (root / "scripts" / "toolkit" / "installer_schema.json").write_bytes(
+        (REPO_ROOT / "scripts" / "toolkit" / "installer_schema.json").read_bytes()
+    )
+    (root / ".env.example").write_bytes((REPO_ROOT / ".env.example").read_bytes())
+    (root / "host" / "maintenance").mkdir(parents=True)
+    (root / "host" / "maintenance" / "container-policy.example.json").write_bytes(
+        (REPO_ROOT / "host" / "maintenance" / "container-policy.example.json").read_bytes()
+    )
+    if state_incomplete:
+        rec = ic.recovery_path_for(state)
+        rec.write_text(json.dumps({"install_in_progress": True, "phase": "env_written"}), encoding="utf-8")
+        os.chmod(rec, 0o600)
+    return {"env": env, "state": state, "compose": compose, "backups": root / "runtime" / "backups"}
+
+
+class UpdateStackUnitTests(unittest.TestCase):
+    def test_candidate_validation_rejects_latest_downgrade_repo_swap_missing_digest_and_policies(self) -> None:
+        # Missing immutable digest
+        r_nodig = update_stack.evaluate_service_candidate(
+            service="jellyfin",
+            env_var="JELLYFIN_IMAGE",
+            current_image="lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65",
+            target_ref="lscr.io/linuxserver/jellyfin:12.5ubu2604-ls66",
+            current_repo_digests=[],
+            policy_entry={"policy": "notify_only", "reason": "DB migration"},
+        )
+        self.assertEqual(r_nodig["action"], "blocked")
+        self.assertTrue(any("digest" in b for b in r_nodig["blockers"]))
+
+        # Floating :latest tag even with digest
+        r_lat = update_stack.evaluate_service_candidate(
+            service="jellyfin",
+            env_var="JELLYFIN_IMAGE",
+            current_image="lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65",
+            target_ref=f"lscr.io/linuxserver/jellyfin:latest@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "notify_only"},
+        )
+        self.assertEqual(r_lat["action"], "blocked")
+
+        # Downgrade refused
+        r_down = update_stack.evaluate_service_candidate(
+            service="radarr",
+            env_var="RADARR_IMAGE",
+            current_image="lscr.io/linuxserver/radarr:7.1.2.11103-ls332",
+            target_ref=f"lscr.io/linuxserver/radarr:7.0.1.10000-ls300@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "notify_only"},
+        )
+        self.assertEqual(r_down["action"], "blocked")
+        self.assertTrue(any("downgrade" in b for b in r_down["blockers"]))
+
+        # Repo substitution refused
+        r_swap = update_stack.evaluate_service_candidate(
+            service="radarr",
+            env_var="RADARR_IMAGE",
+            current_image="lscr.io/linuxserver/radarr:7.1.2.11103-ls332",
+            target_ref=f"evil.example/linuxserver/radarr:7.2.0.11200-ls333@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "notify_only"},
+        )
+        self.assertEqual(r_swap["action"], "blocked")
+        self.assertTrue(any("repository" in b for b in r_swap["blockers"]))
+
+        # local_build and tools_stopped excluded
+        r_lb = update_stack.evaluate_service_candidate(
+            service="media-sync",
+            env_var="MEDIA_SYNC_IMAGE",
+            current_image="local/media-sync-blueprint:1.0.0",
+            target_ref=f"local/media-sync-blueprint:1.0.1@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "local_build"},
+        )
+        self.assertEqual(r_lb["action"], "blocked")
+        r_ts = update_stack.evaluate_service_candidate(
+            service="code-server",
+            env_var="CODE_SERVER_IMAGE",
+            current_image="lscr.io/linuxserver/code-server:4.151.0-ls386",
+            target_ref=f"lscr.io/linuxserver/code-server:4.152.0-ls387@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "tools_stopped"},
+        )
+        self.assertEqual(r_ts["action"], "blocked")
+
+        # Major upgrade flagged high + migration_risk
+        r_maj = update_stack.evaluate_service_candidate(
+            service="radarr",
+            env_var="RADARR_IMAGE",
+            current_image="lscr.io/linuxserver/radarr:7.1.2.11103-ls332",
+            target_ref=f"lscr.io/linuxserver/radarr:8.0.0.12000-ls400@{DIG_B}",
+            current_repo_digests=[],
+            policy_entry={"policy": "notify_only"},
+        )
+        self.assertEqual(r_maj["action"], "update")
+        self.assertEqual(r_maj["upgrade_kind"], "major")
+        self.assertEqual(r_maj["risk_level"], "high")
+        self.assertTrue(r_maj["migration_risk"])
+
+        # Same tag + same RepoDigest => noop
+        r_same = update_stack.evaluate_service_candidate(
+            service="radarr",
+            env_var="RADARR_IMAGE",
+            current_image="lscr.io/linuxserver/radarr:7.1.2.11103-ls332",
+            target_ref=f"lscr.io/linuxserver/radarr:7.1.2.11103-ls332@{DIG_A}",
+            current_repo_digests=[f"lscr.io/linuxserver/radarr@{DIG_A}"],
+            policy_entry={"policy": "notify_only"},
+        )
+        self.assertEqual(r_same["action"], "noop")
+        self.assertEqual(r_same["upgrade_kind"], "up_to_date")
+
+        # Digest-only service (autoheal) change allowed cleanly
+        r_dig = update_stack.evaluate_service_candidate(
+            service="autoheal",
+            env_var="AUTOHEAL_IMAGE",
+            current_image=f"willfarrell/autoheal@{DIG_A}",
+            target_ref=f"willfarrell/autoheal@{DIG_B}",
+            current_repo_digests=[f"willfarrell/autoheal@{DIG_A}"],
+            policy_entry={"policy": "notify_only", "reason": "Digest-pinned"},
+        )
+        self.assertEqual(r_dig["action"], "update")
+        self.assertEqual(r_dig["upgrade_kind"], "digest_change")
+
+    def test_dry_run_no_mutation_and_fail_closed_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            orig_env = paths["env"].read_bytes()
+            calls: list[list[str]] = []
+
+            def fake_runner(argv, **kwargs):
+                calls.append(list(argv))
+                if "ps" in argv:
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": "cid-jf-1", "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": "cid-rad-1", "State": "running", "Health": "healthy"},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    img = IMG_A_ID if "cid-jf-1" in argv else IMG_A_ID
+                    return _FakeCp(0, json.dumps([{"Image": img, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    return _FakeCp(0, json.dumps([{
+                        "Id": IMG_A_ID,
+                        "Os": "linux",
+                        "Architecture": "amd64",
+                        "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"],
+                    }]))
+                raise AssertionError(f"Dry-run must not execute mutating command: {argv}")
+
+            http_idle = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, "[]", None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+            })
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            plan = update_stack.build_update_plan(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=fake_runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_idle,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            self.assertTrue(plan["ready_to_apply"], plan)
+            self.assertEqual(paths["env"].read_bytes(), orig_env)
+            self.assertFalse(update_stack.update_journal_path_for(paths["state"]).exists())
+            self.assertFalse(ic.lock_path_for(paths["state"]).exists())
+            self.assertNotIn("SYNTH_JF_KEY_999", json.dumps(plan))
+            self.assertNotIn("SYNTH_RAD_KEY_888", json.dumps(plan))
+            self.assertFalse(any(c[:2] == ["docker", "pull"] or "up" in c for c in calls))
+
+            # Active stream blocks update (fail-closed)
+            http_busy = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, json.dumps([{"NowPlayingItem": {"Id": "1"}}]), None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 2}), None),
+            })
+            plan_busy = update_stack.build_update_plan(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=fake_runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_busy,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            self.assertFalse(plan_busy["ready_to_apply"])
+            self.assertTrue(any("playback stream" in b for b in plan_busy["blockers"]))
+            self.assertTrue(any("download/import" in b for b in plan_busy["blockers"]))
+
+            # Incomplete recovery journal blocks update
+            rec = ic.recovery_path_for(paths["state"])
+            rec.write_text(json.dumps({"install_in_progress": True, "phase": "env_written"}), encoding="utf-8")
+            plan_inc = update_stack.build_update_plan(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=fake_runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_idle,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            self.assertFalse(plan_inc["ready_to_apply"])
+            self.assertTrue(any("install_in_progress" in b for b in plan_inc["blockers"]))
+            rec.unlink()
+
+            # Symlinked .env refused
+            real_env = root / ".env.real"
+            paths["env"].rename(real_env)
+            paths["env"].symlink_to(real_env)
+            plan_sym = update_stack.build_update_plan(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=fake_runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_idle,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            self.assertFalse(plan_sym["ready_to_apply"])
+            self.assertTrue(any("symlink" in b.lower() for b in plan_sym["blockers"]))
+            paths["env"].unlink()
+            real_env.rename(paths["env"])
+
+            # SABnzbd API key never leaked on HTTP failure
+            sab_secret = "SAB_SUPER_SECRET_777"
+            _, sab_blk = update_stack.check_active_streams_and_imports(
+                {"BIND_ADDRESS": "127.0.0.1", "SABNZBD_API_KEY": sab_secret},
+                {"sabnzbd"},
+                http_client=_FakeHttp({"http://127.0.0.1:8080/api": (None, "", f"connect failed apikey={sab_secret}")}),
+            )
+            self.assertTrue(sab_blk)
+            self.assertNotIn(sab_secret, " ".join(sab_blk))
+
+    def test_apply_drift_lock_backup_failure_major_gate_and_health_failure_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            target_maj = f"lscr.io/linuxserver/radarr:8.0.0.12000-ls400@{DIG_C}"
+            state_box = {"rad_img": IMG_A_ID, "rad_cid": "cid-rad-1", "rad_health": "healthy", "jf_cid": "cid-jf-1"}
+            commands: list[list[str]] = []
+
+            def fake_runner(argv, **kwargs):
+                commands.append(list(argv))
+                if "ps" in argv:
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": state_box["jf_cid"], "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": state_box["rad_cid"], "State": "running", "Health": state_box["rad_health"]},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    cid = argv[2]
+                    img = state_box["rad_img"] if cid == state_box["rad_cid"] else IMG_A_ID
+                    return _FakeCp(0, json.dumps([{"Image": img, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    ref = argv[3]
+                    if ref == target_rad or ref == IMG_B_ID:
+                        return _FakeCp(0, json.dumps([{"Id": IMG_B_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_B}"]}]))
+                    return _FakeCp(0, json.dumps([{"Id": IMG_A_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"]}]))
+                if argv[:2] == ["docker", "pull"]:
+                    return _FakeCp(0, "pulled")
+                if "up" in argv:
+                    self.assertIn("--no-deps", argv)
+                    self.assertIn("--pull", argv)
+                    self.assertIn("never", argv)
+                    self.assertEqual(argv[-1], "radarr")
+                    state_box["rad_cid"] = "cid-rad-2"
+                    state_box["rad_img"] = IMG_B_ID
+                    return _FakeCp(0, "recreated")
+                return _FakeCp(1, "", f"unexpected cmd {argv}")
+
+            http_ok = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, "[]", None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+                "http://127.0.0.1:7878/ping": (200, json.dumps({"status": "OK"}), None),
+            })
+
+            common = dict(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=fake_runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_ok,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            plan = update_stack.build_update_plan(**common)
+            self.assertTrue(plan["ready_to_apply"])
+
+            # 1. Wrong confirm hash blocks apply
+            bad_hash = update_stack.apply_update_plan(confirm_plan="0" * 64, **common)
+            self.assertEqual(bad_hash["exit_code"], update_stack.EXIT_BLOCKED)
+
+            # 2. Shared lock contention blocks apply
+            lp = ic.lock_path_for(paths["state"])
+            with lp.open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res_lk = update_stack.apply_update_plan(confirm_plan=plan["plan_sha256"], **common)
+                self.assertEqual(res_lk["exit_code"], update_stack.EXIT_BLOCKED)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 3. Backup failure aborts BEFORE any pull/.env mutation
+            commands.clear()
+            res_bk = update_stack.apply_update_plan(
+                confirm_plan=plan["plan_sha256"],
+                backup_fn=lambda p: (False, "", "", 0, "sqlite corrupt"),
+                **common,
+            )
+            self.assertEqual(res_bk["exit_code"], update_stack.EXIT_FAILED)
+            self.assertFalse(any(c[:2] == ["docker", "pull"] for c in commands))
+
+            # 4. Major upgrade blocked without --allow-major
+            maj_kwargs = {**common, "target_args": [f"radarr={target_maj}"]}
+            plan_maj = update_stack.build_update_plan(**maj_kwargs)
+            res_maj = update_stack.apply_update_plan(confirm_plan=plan_maj["plan_sha256"], allow_major=False, **maj_kwargs)
+            self.assertEqual(res_maj["exit_code"], update_stack.EXIT_BLOCKED)
+
+            # 5. Simulated post-update health failure stops immediately, keeps prev image, prints DE rollback
+            state_box["rad_health"] = "unhealthy"
+            # Wait — build_update_plan requires healthy BEFORE update, so switch health to unhealthy right when 'up' runs!
+            state_box["rad_health"] = "healthy"
+            orig_fake_runner = fake_runner
+
+            def failing_up_runner(argv, **kwargs):
+                out = orig_fake_runner(argv, **kwargs)
+                if "up" in argv:
+                    state_box["rad_health"] = "unhealthy"
+                return out
+
+            fail_kwargs = {**common, "runner": failing_up_runner}
+            res_fail = update_stack.apply_update_plan(
+                confirm_plan=plan["plan_sha256"],
+                backup_fn=lambda p: _make_fake_backup_archive(paths["backups"]),
+                health_timeout=5.0,
+                poll_interval=0.05,
+                lang="de",
+                **fail_kwargs,
+            )
+            self.assertEqual(res_fail["exit_code"], update_stack.EXIT_FAILED)
+            self.assertTrue(res_fail["previous_image_preserved"])
+            self.assertEqual(res_fail["failed_service"], "radarr")
+            self.assertTrue(any("DB-MIGRATIONS-HINWEIS" in s for s in res_fail["rollback_steps"]))
+            self.assertTrue(any(f"RADARR_IMAGE=lscr.io/linuxserver/radarr:7.1.2.11103-ls332@{DIG_A}" in s for s in res_fail["rollback_steps"]))
+            self.assertEqual(stat.S_IMODE(Path(res_fail["env_backup_path"]).stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(update_stack.update_journal_path_for(paths["state"]).stat().st_mode), 0o600)
+            self.assertNotIn("SYNTH_JF_KEY_999", json.dumps(res_fail))
+            self.assertNotIn("SYNTH_RAD_KEY_888", json.dumps(res_fail))
+
+            # 6. Follow-up dry-run blocks until --ack-previous-failure is explicitly passed
+            state_box["rad_health"] = "healthy"
+            state_box["rad_cid"] = "cid-rad-1"
+            state_box["rad_img"] = IMG_A_ID
+            plan_after_fail = update_stack.build_update_plan(**common)
+            self.assertFalse(plan_after_fail["ready_to_apply"])
+            self.assertTrue(any("--ack-previous-failure" in b for b in plan_after_fail["blockers"]))
+
+            # 7. DE human output & CLI non-interactive --apply without --yes refused
+            human_de = update_stack._format_human_plan(plan, lang="de")
+            self.assertIn("Kontrollierter Container-Update-Plan", human_de)
+            self.assertIn("DRY-RUN", human_de)
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stdin.isatty", return_value=False):
+                rc_noyes = update_stack.main([
+                    "--project-dir", str(root),
+                    "--services", "radarr",
+                    "--target", f"radarr={target_rad}",
+                    "--apply",
+                    "--confirm-plan", plan["plan_sha256"],
+                ])
+            self.assertEqual(rc_noyes, update_stack.EXIT_BLOCKED)
+
+    def test_diun_pending_and_sibling_recreate_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            diun_file = root / "pending.jsonl"
+            diun_file.write_text(
+                json.dumps({"image": "lscr.io/linuxserver/radarr:7.1.3.11104-ls333", "digest": DIG_B, "status": "update"}) + "\n",
+                encoding="utf-8",
+            )
+            state_box = {"rad_cid": "cid-rad-1", "rad_img": IMG_A_ID, "jf_cid": "cid-jf-1"}
+
+            def runner_sibling_recreated(argv, **kwargs):
+                if "ps" in argv:
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": state_box["jf_cid"], "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": state_box["rad_cid"], "State": "running", "Health": "healthy"},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    img = state_box["rad_img"] if argv[2] == state_box["rad_cid"] else IMG_A_ID
+                    return _FakeCp(0, json.dumps([{"Image": img, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    ref = argv[3]
+                    if DIG_B in ref or ref == IMG_B_ID:
+                        return _FakeCp(0, json.dumps([{"Id": IMG_B_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_B}"]}]))
+                    return _FakeCp(0, json.dumps([{"Id": IMG_A_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"]}]))
+                if argv[:2] == ["docker", "pull"]:
+                    return _FakeCp(0, "pulled")
+                if "up" in argv:
+                    state_box["rad_cid"] = "cid-rad-2"
+                    state_box["rad_img"] = IMG_B_ID
+                    state_box["jf_cid"] = "cid-jf-recreated"  # Simulate unexpected sibling recreate!
+                    return _FakeCp(0, "ok")
+                return _FakeCp(1, "", "unexpected")
+
+            http_ok = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, "[]", None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+                "http://127.0.0.1:7878/ping": (200, json.dumps({"status": "OK"}), None),
+            })
+            kwargs = dict(
+                repo_root=root,
+                services=["radarr"],
+                diun_pending=diun_file,
+                runner=runner_sibling_recreated,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_ok,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            plan = update_stack.build_update_plan(**kwargs)
+            self.assertTrue(plan["ready_to_apply"], plan)
+            self.assertEqual(plan["services"][0]["target_digest"], DIG_B)
+
+            res = update_stack.apply_update_plan(
+                confirm_plan=plan["plan_sha256"],
+                backup_fn=lambda p: _make_fake_backup_archive(paths["backups"]),
+                health_timeout=5.0,
+                poll_interval=0.05,
+                **kwargs,
+            )
+            self.assertEqual(res["exit_code"], update_stack.EXIT_FAILED)
+            self.assertIn("unexpected recreate of sibling service 'jellyfin'", res["error"])
+            self.assertTrue(res["previous_image_preserved"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -118,39 +118,77 @@ jobs:
       - name: Run live bootstrap_stack.py and media-sync harness (no secret echo)
         run: python3 tests/live_e2e_harness.py
 
-      - name: Probe Recyclarr v9.1.0 generated TRaSH reference preview against live Radarr & Sonarr
+      - name: Probe Recyclarr v9.1.0 real Compose startup (missing key fails closed + valid key + restart reload)
         run: |
           RADARR_KEY="$(python3 -c 'import xml.etree.ElementTree as ET, sys; print(ET.parse(sys.argv[1]).getroot().find("ApiKey").text.strip())' "$E2E_ROOT/config/radarr/config.xml")"
           SONARR_KEY="$(python3 -c 'import xml.etree.ElementTree as ET, sys; print(ET.parse(sys.argv[1]).getroot().find("ApiKey").text.strip())' "$E2E_ROOT/config/sonarr/config.xml")"
+          REC_KEY="$(openssl rand -hex 32)"
           echo "::add-mask::${RADARR_KEY}"
           echo "::add-mask::${SONARR_KEY}"
+          echo "::add-mask::${REC_KEY}"
           mkdir -p "$E2E_ROOT/config/recyclarr"
           OUT_YML="$E2E_ROOT/config/recyclarr/recyclarr.yml"
           PLAN_SHA="$(python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 1080p --storage-tier balanced --output "$OUT_YML" --dry-run --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_sha256"])')"
           python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 1080p --storage-tier balanced --output "$OUT_YML" --apply --confirm-plan "$PLAN_SHA" --json >/dev/null
           test "$(stat -c '%a' "$OUT_YML")" = "600"
+
+          COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile usenet --profile automation --profile quality-profiles)
+
+          # 1. Missing RECYCLARR_API_KEY / _FILE MUST fail closed cleanly
           set +e
-          OUT="$(docker run --rm --user "$(id -u):$(id -g)" \
-            --network "$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' radarr)" \
-            -v "$E2E_ROOT/config/recyclarr:/config" \
-            -e "RADARR_API_KEY=${RADARR_KEY}" \
-            -e "SONARR_API_KEY=${SONARR_KEY}" \
-            ghcr.io/recyclarr/recyclarr:9.1.0 \
-            sh -c 'recyclarr serve --log warn >/tmp/srv.log 2>&1 & P=$!; i=0; while [ "$i" -lt 30 ]; do if recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 1; done; recyclarr sync --preview; RC=$?; kill $P 2>/dev/null; wait $P 2>/dev/null || true; exit $RC' 2>&1)"
-          RC=$?
+          MISS_OUT="$("${COMPOSE[@]}" run --rm --no-deps recyclarr 2>&1)"
+          MISS_RC=$?
           set -e
-          SAFE_OUT="${OUT//${RADARR_KEY}/***}"
-          SAFE_OUT="${SAFE_OUT//${SONARR_KEY}/***}"
-          echo "RECYCLARR_SYNC_PREVIEW_EXIT=${RC}"
-          echo "$SAFE_OUT" | tail -n 35
-          test "$RC" -eq 0
+          echo "RECYCLARR_MISSING_KEY_EXIT=${MISS_RC}"
+          test "$MISS_RC" -ne 0
+          echo "$MISS_OUT" | grep -q "RECYCLARR_API_KEY"
+
+          # 2. Populate synthetic keys in isolated 0600 E2E .env and start via REAL Compose (no published port!)
+          {
+            echo "RADARR_API_KEY=${RADARR_KEY}"
+            echo "SONARR_API_KEY=${SONARR_KEY}"
+            echo "RECYCLARR_API_KEY=${REC_KEY}"
+          } >> "$E2E_ROOT/.env"
+          chmod 600 "$E2E_ROOT/.env"
+          "${COMPOSE[@]}" up -d --no-deps recyclarr
+          test -z "$(docker port recyclarr 2>/dev/null || true)"
+          for i in $(seq 1 30); do
+            if "${COMPOSE[@]}" exec -T recyclarr recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          set +e
+          OUT1="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync --preview 2>&1)"
+          RC1=$?
+          set -e
+          SAFE1="${OUT1//${RADARR_KEY}/***}"; SAFE1="${SAFE1//${SONARR_KEY}/***}"; SAFE1="${SAFE1//${REC_KEY}/***}"
+          echo "RECYCLARR_DE_PREVIEW_EXIT=${RC1}"
+          echo "$SAFE1" | tail -n 25
+          test "$RC1" -eq 0
+
+          # 3. Rewrite YAML (en/1080p/compact) + explicit Compose restart + preview again
+          PLAN_EN="$(python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang en --resolution 1080p --storage-tier compact --output "$OUT_YML" --dry-run --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_sha256"])')"
+          python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang en --resolution 1080p --storage-tier compact --output "$OUT_YML" --allow-overwrite --apply --confirm-plan "$PLAN_EN" --json >/dev/null
+          test "$(stat -c '%a' "${OUT_YML}.bak")" = "600"
+          "${COMPOSE[@]}" restart recyclarr
+          for i in $(seq 1 30); do
+            if "${COMPOSE[@]}" exec -T recyclarr recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          set +e
+          OUT2="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync --preview 2>&1)"
+          RC2=$?
+          set -e
+          SAFE2="${OUT2//${RADARR_KEY}/***}"; SAFE2="${SAFE2//${SONARR_KEY}/***}"; SAFE2="${SAFE2//${REC_KEY}/***}"
+          echo "RECYCLARR_EN_RESTART_PREVIEW_EXIT=${RC2}"
+          echo "$SAFE2" | tail -n 25
+          test "$RC2" -eq 0
 
       - name: Teardown isolated live API stack
         if: always()
         run: |
           if [ -f "$E2E_ROOT/.env" ]; then
             docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
-              --profile media-management --profile usenet --profile automation \
+              --profile media-management --profile usenet --profile automation --profile quality-profiles \
               down -v --remove-orphans || true
           fi
           rm -rf "$E2E_ROOT"

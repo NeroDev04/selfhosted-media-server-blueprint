@@ -264,6 +264,9 @@ def run_doctor(
         if prof in selected_profiles:
             for key in keys:
                 secret_presence[key] = "present" if env_map.get(key, "").strip() else "missing"
+    if "quality-profiles" in selected_profiles:
+        has_rec_key = bool(env_map.get("RECYCLARR_API_KEY", "").strip() or env_map.get("RECYCLARR_API_KEY_FILE", "").strip())
+        secret_presence["RECYCLARR_API_KEY"] = "present" if has_rec_key else "missing"
     if "automation" in selected_profiles:
         for key in ic._AUTOMATION_KEY_NAMES:
             secret_presence[key] = "present" if env_map.get(key, "").strip() else "missing"
@@ -541,7 +544,8 @@ def run_doctor(
                 if "Docker CLI" not in b and "Docker daemon" not in b and "Docker Compose plugin" not in b
             ]
             for b in non_docker_blockers:
-                issues.append(b)
+                if b not in issues:
+                    issues.append(b)
             if non_docker_blockers:
                 install_state = "unhealthy"
             elif compose_ps_error:

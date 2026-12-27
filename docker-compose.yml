@@ -376,7 +376,7 @@ services:
     logging: *default-logging
 
   # ============================================================================
-  # OPTIONAL PROFILE: quality-profiles (One-Shot Recyclarr; Empty Config Dir)
+  # OPTIONAL PROFILE: quality-profiles (Recyclarr v9 Server/Sync; Empty Config)
   # ============================================================================
   recyclarr:
     image: ${RECYCLARR_IMAGE:-ghcr.io/recyclarr/recyclarr:9.1.0}
@@ -386,6 +386,8 @@ services:
     restart: "no"
     environment:
       - TZ=${TIMEZONE:-UTC}
+      - RECYCLARR_API_KEY=${RECYCLARR_API_KEY:-}
+      - RECYCLARR_API_KEY_FILE=${RECYCLARR_API_KEY_FILE:-}
       - RADARR_API_KEY=${RADARR_API_KEY:-}
       - SONARR_API_KEY=${SONARR_API_KEY:-}
     volumes:

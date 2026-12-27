@@ -674,6 +674,7 @@ def _plan_and_apply_arr(
     apply: bool,
     client: HttpClient,
     timeout: float = 8.0,
+    sab_prereq_error: str = "",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -757,6 +758,8 @@ def _plan_and_apply_arr(
             _record("download_client", "SABnzbd", "exists")
         elif not sab_key:
             _record("download_client", "SABnzbd", "skipped", "SABNZBD_API_KEY not set")
+        elif sab_prereq_error and apply:
+            _record("download_client", "SABnzbd", "skipped", f"blocked by failed SABnzbd preset prerequisite ({sab_prereq_error})")
         else:
             host, port, use_ssl = _parse_host_port(sab_url, "sabnzbd", 8080)
             payload = _build_sab_payload(
@@ -1020,7 +1023,68 @@ def run_bootstrap(
         if profiles is not None:
             next_steps.append(_msg("jellyfin_manual", "en"))
 
-    # 1. Radarr & Sonarr (existing v1 contract preserved)
+    # 1. Optional SABnzbd safe first-run presets (runs BEFORE dependent *arr download-client links!)
+    #    Zero Usenet servers; additive host_whitelist ('sabnzbd') and missing categories must precede
+    #    Radarr/Sonarr POST /api/v3/downloadclient on fresh stacks.
+    sab_prereq_error = ""
+    if clean_preset != "none" and _svc_enabled("sabnzbd"):
+        sab_explicit = bool(sab_key or (not force_internal_urls and _val("SABNZBD_URL")) or (profiles is not None and "usenet" in profiles))
+        if sab_explicit:
+            if not sab_key:
+                actions.append(
+                    {
+                        "service": "sabnzbd",
+                        "kind": "preset",
+                        "target": "sabnzbd",
+                        "status": "skipped",
+                        "detail": "SABNZBD_API_KEY not set",
+                    }
+                )
+            else:
+                raw_s_url = _app_url("SABNZBD", "sabnzbd", ports["sabnzbd"], DEFAULT_SERVICE_PORTS["sabnzbd"])
+                try:
+                    s_url = _validate_service_url(raw_s_url, use_loopback=use_loopback, label="sabnzbd")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    if apply:
+                        sab_prereq_error = "invalid SABnzbd URL"
+                else:
+                    if "sabnzbd" not in configured:
+                        configured.append("sabnzbd")
+                    try:
+                        sa, se, s_bk = bp.plan_and_apply_sabnzbd_presets(
+                            base_url=s_url,
+                            api_key=sab_key,
+                            preset_lang=clean_preset_lang,
+                            movies_category=movies_category,
+                            tv_category=tv_category,
+                            apply=apply,
+                            client=client,
+                            timeout=timeout_val,
+                            backup_file=preset_backup_file if apply else None,
+                        )
+                        actions.extend(sa)
+                        errors.extend(se)
+                        if s_bk and preset_backup_file is not None:
+                            preset_backup_saved = True
+                        if apply and se:
+                            prereq_targets = {
+                                "version_check",
+                                "misc",
+                                "categories",
+                                "misc.host_whitelist",
+                                f"category.{movies_category}",
+                                f"category.{tv_category}",
+                            }
+                            if any(a.get("status") == "error" and a.get("target") in prereq_targets for a in sa):
+                                sab_prereq_error = "SABnzbd host_whitelist/category/backup prerequisite failed"
+                    except Exception as exc:
+                        err_name = type(exc).__name__
+                        errors.append(f"sabnzbd: {err_name}")
+                        if apply:
+                            sab_prereq_error = f"SABnzbd preset exception ({err_name})"
+
+    # 2. Radarr & Sonarr (existing v1 contract preserved)
     radarr_key = _key("RADARR_API_KEY") if _svc_enabled("radarr") else ""
     sonarr_key = _key("SONARR_API_KEY") if _svc_enabled("sonarr") else ""
 
@@ -1063,6 +1127,7 @@ def run_bootstrap(
                 apply=apply,
                 client=client,
                 timeout=timeout_val,
+                sab_prereq_error=sab_prereq_error,
             )
             actions.extend(a)
             errors.extend(e)
@@ -1084,49 +1149,7 @@ def run_bootstrap(
         except Exception as exc:  # isolate unexpected failure per app
             errors.append(f"{app}: {type(exc).__name__}")
 
-    # 1b. Optional SABnzbd safe first-run presets (zero Usenet servers, additive host_whitelist)
-    if clean_preset != "none" and _svc_enabled("sabnzbd"):
-        sab_explicit = bool(sab_key or (not force_internal_urls and _val("SABNZBD_URL")) or (profiles is not None and "usenet" in profiles))
-        if sab_explicit:
-            if not sab_key:
-                actions.append(
-                    {
-                        "service": "sabnzbd",
-                        "kind": "preset",
-                        "target": "sabnzbd",
-                        "status": "skipped",
-                        "detail": "SABNZBD_API_KEY not set",
-                    }
-                )
-            else:
-                raw_s_url = _app_url("SABNZBD", "sabnzbd", ports["sabnzbd"], DEFAULT_SERVICE_PORTS["sabnzbd"])
-                try:
-                    s_url = _validate_service_url(raw_s_url, use_loopback=use_loopback, label="sabnzbd")
-                except ValueError as exc:
-                    errors.append(str(exc))
-                else:
-                    if "sabnzbd" not in configured:
-                        configured.append("sabnzbd")
-                    try:
-                        sa, se, s_bk = bp.plan_and_apply_sabnzbd_presets(
-                            base_url=s_url,
-                            api_key=sab_key,
-                            preset_lang=clean_preset_lang,
-                            movies_category=movies_category,
-                            tv_category=tv_category,
-                            apply=apply,
-                            client=client,
-                            timeout=timeout_val,
-                            backup_file=preset_backup_file if apply else None,
-                        )
-                        actions.extend(sa)
-                        errors.extend(se)
-                        if s_bk and preset_backup_file is not None:
-                            preset_backup_saved = True
-                    except Exception as exc:
-                        errors.append(f"sabnzbd: {type(exc).__name__}")
-
-    # 2. Prowlarr -> Radarr / Sonarr app connections ONLY (ZERO indexers!)
+    # 3. Prowlarr -> Radarr / Sonarr app connections ONLY (ZERO indexers!)
     prowlarr_key = _key("PROWLARR_API_KEY") if _svc_enabled("prowlarr") else ""
     prowlarr_explicit = bool(prowlarr_key or (not force_internal_urls and _val("PROWLARR_URL")) or (profiles is not None and "usenet" in profiles))
     if _svc_enabled("prowlarr") and prowlarr_explicit:
@@ -1239,6 +1262,9 @@ def _localize_note(text: str, lang: str) -> str:
         ("preset backup failed (", "Preset-Backup fehlgeschlagen ("),
         ("); refusing mutations", "); Änderungen verweigert"),
         ("unexpected misc config response", "unerwartete Antwort für misc-Konfiguration"),
+        ("blocked by failed SABnzbd preset prerequisite (", "blockiert wegen fehlgeschlagener SABnzbd-Preset-Voraussetzung ("),
+        ("SABnzbd host_whitelist/category/backup prerequisite failed", "SABnzbd-Voraussetzung (host_whitelist/Kategorie/Backup) fehlgeschlagen"),
+        ("invalid SABnzbd URL", "ungültige SABnzbd-URL"),
     )
     for src, dst in replacements:
         out = out.replace(src, dst)

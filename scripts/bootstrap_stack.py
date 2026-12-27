@@ -414,20 +414,15 @@ def save_discovered_keys_to_env(
     return sorted(to_add)
 
 
-def resolve_service_ports(env: dict[str, str]) -> dict[str, int]:
-    """Resolve and strictly validate local loopback service ports from server-side .env."""
-    ports: dict[str, int] = dict(DEFAULT_SERVICE_PORTS)
-    for svc, env_key in PORT_ENV_KEYS.items():
-        raw = str(env.get(env_key) or "").strip()
-        if not raw:
-            continue
-        if not raw.isdigit():
-            raise ValueError(f"Invalid port value for {env_key}.")
-        port = int(raw)
-        if not (1 <= port <= 65535):
-            raise ValueError(f"Port out of range for {env_key} (must be 1..65535).")
-        ports[svc] = port
-    return ports
+def resolve_service_ports(env: dict[str, str], *, use_os_env: bool = False) -> dict[str, int]:
+    """Resolve and strictly validate local loopback service ports.
+
+    Priority:
+      - When ``use_os_env=True`` (CLI default): non-empty ``os.environ`` > ``env`` (.env file) > defaults.
+      - When ``use_os_env=False`` (Web Panel): strictly ``env`` (.env file) > defaults (no shell widening).
+    """
+    specs = {svc: (env_key, DEFAULT_SERVICE_PORTS[svc]) for svc, env_key in PORT_ENV_KEYS.items()}
+    return ic.resolve_ports_map(env, specs, os_env=dict(os.environ) if use_os_env else None)
 
 
 def classify_bootstrap_hint(text: str) -> str:
@@ -902,7 +897,16 @@ def run_bootstrap(
     client = http_client or HttpClient(user_agent="mediaserver-bootstrap/2.0")
     tag_list = tags if tags is not None else ["keep", "favorite", "protected"]
     selected_services = _selected_services_from_profiles(profiles)
-    ports = {**DEFAULT_SERVICE_PORTS, **(service_ports or {})}
+    if service_ports is None:
+        ports = resolve_service_ports(env, use_os_env=use_os_env)
+    else:
+        ports = dict(DEFAULT_SERVICE_PORTS)
+        for svc_k, port_v in service_ports.items():
+            if svc_k not in DEFAULT_SERVICE_PORTS:
+                continue
+            if isinstance(port_v, bool) or not isinstance(port_v, int) or not (1 <= port_v <= 65535):
+                raise ValueError(f"Invalid port value for {svc_k}.")
+            ports[svc_k] = port_v
     timeout_val = max(1.0, min(float(http_timeout), 15.0))
 
     def _val(key: str) -> str:
@@ -940,10 +944,13 @@ def run_bootstrap(
     def _key(key_name: str) -> str:
         return _val(key_name) or discovered_values.get(key_name, "")
 
-    def _app_url(key_prefix: str, default_host: str, port: int) -> str:
+    def _app_url(key_prefix: str, default_host: str, port: int, internal_port: int) -> str:
+        # With --loopback, host-side connections ALWAYS target 127.0.0.1:<configured host port>
+        # (never leaking container-only hostnames or non-loopback URLs). Without --loopback,
+        # explicit *_URL wins over the default in-container service port (never host-remapped port).
         if use_loopback:
             return f"http://127.0.0.1:{port}"
-        return _val(f"{key_prefix}_URL") or f"http://{default_host}:{port}"
+        return _val(f"{key_prefix}_URL") or f"http://{default_host}:{internal_port}"
 
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -969,7 +976,7 @@ def run_bootstrap(
     ):
         if not _svc_enabled(app):
             continue
-        raw_url = _app_url(key_prefix, app, default_port) if (use_loopback or _val(f"{key_prefix}_URL") or (profiles is not None and api_key)) else ""
+        raw_url = _app_url(key_prefix, app, default_port, DEFAULT_SERVICE_PORTS[app]) if (use_loopback or _val(f"{key_prefix}_URL") or (profiles is not None and api_key)) else ""
         if not (raw_url and api_key):
             actions.append(
                 {
@@ -1012,7 +1019,7 @@ def run_bootstrap(
     prowlarr_key = _key("PROWLARR_API_KEY") if _svc_enabled("prowlarr") else ""
     prowlarr_explicit = bool(prowlarr_key or (not force_internal_urls and _val("PROWLARR_URL")) or (profiles is not None and "usenet" in profiles))
     if _svc_enabled("prowlarr") and prowlarr_explicit:
-        raw_p_url = _app_url("PROWLARR", "prowlarr", ports["prowlarr"])
+        raw_p_url = _app_url("PROWLARR", "prowlarr", ports["prowlarr"], DEFAULT_SERVICE_PORTS["prowlarr"])
         if not prowlarr_key:
             actions.append(
                 {
@@ -1181,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Inspect and print planned changes only (default).")
     parser.add_argument("--apply", action="store_true", help="Apply missing local links (non-interactive requires --yes).")
     parser.add_argument("--yes", "-y", action="store_true", help="Confirm non-interactive --apply.")
-    parser.add_argument("--loopback", action="store_true", help="Connect to services strictly on http://127.0.0.1:<port>.")
+    parser.add_argument("--loopback", action="store_true", help="Connect to services strictly on http://127.0.0.1:<port> (port priority: env var > --env-file > default; in-container URLs stay internal).")
     parser.add_argument("--discover-keys", action="store_true", help="Opt-in: safely read service-generated API keys under --config-dir (manual .env keys always win).")
     parser.add_argument("--config-dir", type=Path, default=None, help="Explicit CONFIG_DIR for --discover-keys.")
     parser.add_argument("--authorized-config-root", type=Path, default=None, help="Optional parent root boundary that --config-dir must reside within.")
@@ -1252,22 +1259,30 @@ def main(argv: list[str] | None = None) -> int:
 
     env_vals = load_env_file(args.env_file)
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
-    report = run_bootstrap(
-        env_vals,
-        apply=apply_mode,
-        movies_root=args.movies_root,
-        tv_root=args.tv_root,
-        movies_category=args.movies_category,
-        tv_category=args.tv_category,
-        tags=tags,
-        use_loopback=args.loopback,
-        profiles=profile_scope,
-        discover_keys=bool(args.discover_keys),
-        config_dir=args.config_dir,
-        authorized_config_root=args.authorized_config_root,
-        save_discovered_env=bool(args.save_discovered_env),
-        env_file_path=args.env_file,
-    )
+    try:
+        report = run_bootstrap(
+            env_vals,
+            apply=apply_mode,
+            movies_root=args.movies_root,
+            tv_root=args.tv_root,
+            movies_category=args.movies_category,
+            tv_category=args.tv_category,
+            tags=tags,
+            use_loopback=args.loopback,
+            profiles=profile_scope,
+            discover_keys=bool(args.discover_keys),
+            config_dir=args.config_dir,
+            authorized_config_root=args.authorized_config_root,
+            save_discovered_env=bool(args.save_discovered_env),
+            env_file_path=args.env_file,
+        )
+    except ValueError as exc:
+        err = sanitize_text(str(exc))
+        if args.human and not args.json:
+            print(err, file=sys.stderr)
+        else:
+            print(json.dumps({"ok": False, "dry_run": not apply_mode, "error": err}, indent=2))
+        return 2
     if args.human and not args.json:
         _print_human_report(report, lang=lang)
     else:

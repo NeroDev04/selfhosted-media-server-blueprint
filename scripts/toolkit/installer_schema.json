@@ -307,15 +307,15 @@
         "Set DOCKER_GID locally (`stat -c '%g' /var/run/docker.sock`) if socket-proxy needs group access.",
         "Configure BESZEL_AGENT_KEY and BESZEL_AGENT_TOKEN locally inside .env for beszel-agent."
       ],
-      "impact": "socket-proxy exposes read-only GET Docker metadata on an internal network (port 2375 bound to loopback on host).",
+      "impact": "socket-proxy exposes read-only GET Docker metadata strictly on the internal socket-proxy-net bridge (no host port published). beszel-agent connects internally to http://beszel:8090 and tcp://socket-proxy:2375.",
       "default": false,
       "risk_level": "medium",
       "security_sensitive": true,
       "destructive": false,
       "services": ["socket-proxy", "beszel", "beszel-agent", "dozzle"],
-      "ports": ["2375", "8090", "8888", "45876"],
+      "ports": ["8090", "8888", "45876"],
       "manual_steps": [
-        "Verify DOCKER_GID in .env and keep socket-proxy port 2375 bound to 127.0.0.1."
+        "Verify DOCKER_GID in .env; socket-proxy stays strictly internal without publishing port 2375 on the host."
       ]
     },
     {
@@ -332,7 +332,7 @@
       "security_sensitive": true,
       "destructive": false,
       "services": ["socket-proxy", "diun"],
-      "ports": ["2375"],
+      "ports": [],
       "manual_steps": [
         "Review update digests with `python3 scripts/container_update_report.py --dry-run`."
       ]
@@ -343,7 +343,8 @@
       "title": "Container Autoheal (Docker Socket RW)",
       "description": "Optional digest-pinned container that restarts only containers explicitly labeled `autoheal=true` when unhealthy.",
       "prerequisites": [
-        "Read SECURITY.md before enabling."
+        "Read SECURITY.md before enabling.",
+        "Set DOCKER_GID locally (`stat -c '%g' /var/run/docker.sock`) so autoheal can access /var/run/docker.sock as non-root 65534:DOCKER_GID."
       ],
       "impact": "HIGH PRIVILEGE: mounts /var/run/docker.sock read-write. Compromise of this container grants Docker host control.",
       "default": false,

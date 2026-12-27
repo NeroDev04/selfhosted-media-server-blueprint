@@ -137,8 +137,23 @@ class BackupRestoreTests(unittest.TestCase):
             mirror_base = t / "media"
             mirror_base.mkdir()
             (mirror_base / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            # Deterministically simulate identical device IDs for / and mirror_base even when /tmp is tmpfs.
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            real_stat = "/usr/bin/stat" if Path("/usr/bin/stat").exists() else "stat"
+            fake_stat = fake_bin / "stat"
+            fake_stat.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-c" ] && [ "$2" = "%d" ]; then\n'
+                f'  if [ "$3" = "/" ] || [ "$3" = "{mirror_base}" ]; then echo 4242; exit 0; fi\n'
+                "fi\n"
+                f'exec {real_stat} "$@"\n',
+                encoding="utf-8",
+            )
+            fake_stat.chmod(0o755)
             env = {
                 **self._base_env(t),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
                 "MEDIA_DIR": str(mirror_base),
                 "MIRROR_DIR": str(mirror_base / "backups"),
                 "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",

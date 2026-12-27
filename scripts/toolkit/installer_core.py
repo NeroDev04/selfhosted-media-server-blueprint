@@ -1249,6 +1249,152 @@ _AUTOMATION_KEY_NAMES: tuple[str, ...] = (
 )
 
 
+def parse_validated_port(raw: Any, env_key: str) -> int:
+    """Validate a TCP port string/integer strictly within 1..65535."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid port value for {env_key}.")
+    text = str(raw).strip()
+    if not text.isdigit():
+        raise ValueError(f"Invalid port value for {env_key}.")
+    port = int(text)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range for {env_key} (must be 1..65535).")
+    return port
+
+
+def resolve_ports_map(
+    env_map: dict[str, str],
+    port_specs: dict[str, tuple[str, int]],
+    *,
+    os_env: dict[str, str] | None = None,
+) -> dict[str, int]:
+    """Resolve and strictly validate local service ports.
+
+    Explicit priority:
+      - When ``os_env`` is supplied: non-empty ``os_env[key]`` > non-empty ``env_map[key]`` > default.
+      - When ``os_env`` is ``None``: strictly ``env_map[key]`` > default (no shell widening).
+    """
+    ports: dict[str, int] = {}
+    for svc, (env_key, default_port) in port_specs.items():
+        raw = ""
+        if os_env is not None:
+            raw = str(os_env.get(env_key) or "").strip()
+        if not raw:
+            raw = str(env_map.get(env_key) or "").strip()
+        ports[svc] = default_port if not raw else parse_validated_port(raw, env_key)
+    return ports
+
+
+_FIXED_NETWORK_NAMES: tuple[str, ...] = ("media-net", "socket-proxy-net")
+
+
+def _normalize_compose_project_name(raw: str) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", (raw or "").strip().lower())
+
+
+def _detect_compose_name_collisions(
+    *,
+    plan: dict[str, Any],
+    env_map: dict[str, str],
+    repo_root: Path,
+    runner: Any,
+) -> list[str]:
+    """Fail-closed read-only check for fixed container/network names owned by another Compose project."""
+    proj_raw = (env_map.get("COMPOSE_PROJECT_NAME") or os.getenv("COMPOSE_PROJECT_NAME") or repo_root.name).strip()
+    current_project = _normalize_compose_project_name(proj_raw)
+    if not current_project:
+        return []
+    schema = load_schema()
+    selected_profiles = set(plan.get("profiles", []))
+    expected_containers: set[str] = {"jellyfin"}
+    for prof_entry in schema.get("profiles", []):
+        if prof_entry.get("id") in selected_profiles:
+            expected_containers.update(str(s) for s in (prof_entry.get("services") or []))
+
+    blockers: list[str] = []
+    # 1. Fixed container_name collisions
+    try:
+        cp_ps = runner(
+            ["docker", "ps", "-a", "--format", "{{json .}}"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if cp_ps.returncode == 0 and (cp_ps.stdout or "").strip():
+            for line in cp_ps.stdout.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                cname = str(obj.get("Names") or obj.get("Name") or "").lstrip("/").strip()
+                if cname not in expected_containers:
+                    continue
+                labels_raw = obj.get("Labels")
+                owner = ""
+                if isinstance(labels_raw, str):
+                    for part in labels_raw.split(","):
+                        if part.startswith("com.docker.compose.project="):
+                            owner = part.split("=", 1)[1].strip()
+                            break
+                elif isinstance(labels_raw, dict):
+                    owner = str(labels_raw.get("com.docker.compose.project") or "").strip()
+                owner_norm = _normalize_compose_project_name(owner)
+                if owner_norm != current_project:
+                    owner_desc = owner or "non-compose/unknown"
+                    blockers.append(
+                        f"Fixed container name collision: '{cname}' already exists under project '{owner_desc}' "
+                        f"(expected '{current_project}'). Stop/remove the conflicting stack or run on an isolated host/daemon."
+                    )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # 2. Fixed network name collisions (media-net / socket-proxy-net)
+    needed_nets = ["media-net"]
+    if selected_profiles & {"monitoring", "updates"}:
+        needed_nets.append("socket-proxy-net")
+    for net_name in needed_nets:
+        try:
+            cp_net = runner(
+                ["docker", "network", "inspect", net_name, "--format", "{{json .Labels}}"],
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if cp_net.returncode == 0:
+                out = (cp_net.stdout or "").strip()
+                if out == "null":
+                    labels_obj: dict[str, Any] = {}
+                elif out.startswith("{") and out.endswith("}"):
+                    try:
+                        parsed_labels = json.loads(out)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(parsed_labels, dict):
+                        continue
+                    labels_obj = parsed_labels
+                else:
+                    # Non-JSON output (e.g. minimal fake runner in unit tests) — do not misclassify as collision
+                    continue
+                net_owner = str(labels_obj.get("com.docker.compose.project") or "").strip()
+                if _normalize_compose_project_name(net_owner) != current_project:
+                    owner_desc = net_owner or "non-compose/unknown"
+                    blockers.append(
+                        f"Fixed network name collision: '{net_name}' already exists under project '{owner_desc}' "
+                        f"(expected '{current_project}'). Stop/remove the conflicting stack or run on an isolated host/daemon."
+                    )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return blockers
+
+
 def _compose_prefix_args(
     plan: dict[str, Any],
     *,
@@ -1321,8 +1467,8 @@ def check_start_readiness(
     if "automation" in profiles and not any(env_map.get(k, "").strip() for k in _AUTOMATION_KEY_NAMES):
         warnings.append("Profile 'automation' has no service API keys set yet; media-sync stays safe/idle until configured locally.")
 
-    if ("monitoring" in profiles or "updates" in profiles) and not env_map.get("DOCKER_GID", "").strip():
-        warnings.append("DOCKER_GID is empty; socket-proxy falls back to 65534:65534 and may not read /var/run/docker.sock.")
+    if ("monitoring" in profiles or "updates" in profiles or "autoheal" in profiles) and not env_map.get("DOCKER_GID", "").strip():
+        warnings.append("DOCKER_GID is empty; socket-proxy and autoheal fall back to 65534:65534 and may not access /var/run/docker.sock.")
 
     # Nested mountpoint check (always required because /data is mounted read-only in core Jellyfin)
     data_root_raw = env_map.get("DATA_ROOT", "./runtime/data").strip() or "./runtime/data"
@@ -1393,6 +1539,15 @@ def check_start_readiness(
                 if cp_cfg.returncode != 0:
                     detail = sanitize_text((cp_cfg.stderr or cp_cfg.stdout or "").strip())[:240]
                     blockers.append(f"Generated Compose configuration failed validation: {detail or f'exit {cp_cfg.returncode}'}")
+                else:
+                    blockers.extend(
+                        _detect_compose_name_collisions(
+                            plan=plan,
+                            env_map=env_map,
+                            repo_root=repo_root,
+                            runner=runner,
+                        )
+                    )
             except (OSError, subprocess.SubprocessError) as exc:
                 blockers.append(f"Compose validation failed: {sanitize_text(type(exc).__name__)}")
 

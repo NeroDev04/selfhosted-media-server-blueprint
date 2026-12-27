@@ -222,6 +222,27 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(cp_mon.returncode, 0, cp_mon.stderr + cp_mon.stdout)
         mon_cfg = json.loads(cp_mon.stdout)
         self.assertEqual(mon_cfg["services"]["socket-proxy"]["user"], "65534:65534")
+        # socket-proxy must NEVER publish host ports (internal socket-proxy-net only)
+        self.assertEqual(mon_cfg["services"]["socket-proxy"].get("ports", []), [])
+        # beszel-agent runs on internal bridge networks (no host network, no raw docker.sock)
+        bz_agent = mon_cfg["services"]["beszel-agent"]
+        self.assertNotEqual(bz_agent.get("network_mode"), "host")
+        self.assertEqual(set(bz_agent.get("networks", {}).keys()), {"default", "socket-proxy-net"})
+        self.assertEqual(bz_agent["environment"]["HUB_URL"], "http://beszel:8090")
+        self.assertEqual(bz_agent["environment"]["DOCKER_HOST"], "tcp://socket-proxy:2375")
+        self.assertFalse(any("docker.sock" in str(v.get("source", "")) for v in bz_agent.get("volumes", [])))
+
+        # autoheal runs non-root 65534:${DOCKER_GID:-65534} (fails closed without DOCKER_GID)
+        cp_ah_unset = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "autoheal", "config", "--format", "json"],
+            env={k: v for k, v in os.environ.items() if k != "DOCKER_GID"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_ah_unset.returncode, 0, cp_ah_unset.stderr + cp_ah_unset.stdout)
+        self.assertEqual(json.loads(cp_ah_unset.stdout)["services"]["autoheal"]["user"], "65534:65534")
+        self.assertEqual(full["services"]["autoheal"]["user"], "65534:999")
 
         # diun needs outbound internet access (default) alongside internal socket-proxy-net
         cp_upd = subprocess.run(

@@ -240,8 +240,8 @@
       "title": "Monitoring & Logs (socket-proxy, Beszel, Dozzle)",
       "description": "Read-only Docker-Socket-Proxy, Beszel-Metrik-Hub/-Agent und Dozzle-Logviewer auf Loopback-Ports.",
       "prerequisites": ["DOCKER_GID lokal setzen (`stat -c '%g' /var/run/docker.sock`), falls socket-proxy Gruppenzugriff benötigt.", "BESZEL_AGENT_KEY und BESZEL_AGENT_TOKEN lokal in .env für beszel-agent eintragen."],
-      "impact": "socket-proxy stellt read-only GET-Docker-Metadaten in einem internen Netz bereit (Port 2375 nur auf Loopback).",
-      "manual_steps": ["DOCKER_GID in .env prüfen und Port 2375 strikt auf 127.0.0.1 belassen."]
+      "impact": "socket-proxy stellt read-only GET-Docker-Metadaten strikt im internen Netz socket-proxy-net bereit (kein Host-Port veröffentlicht). beszel-agent verbindet sich intern mit http://beszel:8090 und tcp://socket-proxy:2375.",
+      "manual_steps": ["DOCKER_GID in .env prüfen; socket-proxy bleibt strikt intern ohne Port-2375-Freigabe auf dem Host."]
     },
     "updates": {
       "title": "Update-Sammler (socket-proxy, Diun)",
@@ -253,7 +253,7 @@
     "autoheal": {
       "title": "Container-Autoheal (Docker-Socket RW)",
       "description": "Optionaler digest-gepinnter Container, der nur explizit mit `autoheal=true` gelabelte Container bei unhealthy neu startet.",
-      "prerequisites": ["SECURITY.md vor der Aktivierung lesen."],
+      "prerequisites": ["SECURITY.md vor der Aktivierung lesen.", "DOCKER_GID lokal setzen (`stat -c '%g' /var/run/docker.sock`), damit autoheal als Non-Root 65534:DOCKER_GID auf /var/run/docker.sock zugreifen kann."],
       "impact": "HOHE PRIVILEGIEN: mountet /var/run/docker.sock read-write. Eine Kompromittierung erlaubt Kontrolle über den Docker-Host.",
       "manual_steps": ["Label `autoheal=true` nur an Containern setzen, die automatisch neu gestartet werden dürfen."]
     },
@@ -698,7 +698,7 @@
     "Docker CLI ('docker') not found on PATH.": "Docker-CLI ('docker') nicht im PATH gefunden.",
     "Docker daemon is not reachable (check service status and user permissions).": "Docker-Daemon ist nicht erreichbar (Dienststatus und Benutzerrechte prüfen).",
     "Docker Compose plugin ('docker compose') is not available.": "Docker-Compose-Plugin ('docker compose') ist nicht verfügbar.",
-    "DOCKER_GID is empty; socket-proxy falls back to 65534:65534 and may not read /var/run/docker.sock.": "DOCKER_GID ist leer; socket-proxy fällt auf 65534:65534 zurück und kann /var/run/docker.sock evtl. nicht lesen.",
+    "DOCKER_GID is empty; socket-proxy and autoheal fall back to 65534:65534 and may not access /var/run/docker.sock.": "DOCKER_GID ist leer; socket-proxy und autoheal fallen auf 65534:65534 zurück und können evtl. nicht auf /var/run/docker.sock zugreifen.",
     "Profile 'automation' has no service API keys set yet; media-sync stays safe/idle until configured locally.": "Profil 'automation' hat noch keine Dienst-API-Keys; media-sync bleibt bis zur lokalen Konfiguration sicher/inaktiv.",
     "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false may expose release names and paths in webhook messages.": "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false kann Release-Namen und Pfade in Webhook-Nachrichten offenlegen.",
     "Storage trigger percentages must strictly increase across stages 1, 2, and 3.": "Speicherschwellen müssen über die Stufen 1, 2 und 3 streng ansteigen.",

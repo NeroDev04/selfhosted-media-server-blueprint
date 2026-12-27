@@ -472,6 +472,113 @@ class BootstrapStackTests(unittest.TestCase):
         de_fail_rd = bootstrap_stack._localize_note("radarr: failed reading tags (HTTP 401)", "de")
         self.assertEqual(de_fail_rd, "radarr: Lesefehler bei tags (HTTP 401)")
 
+    def test_cli_loopback_respects_custom_env_ports_priority_and_validation(self) -> None:
+        import subprocess
+
+        rad_state = _FakeArrState()
+        son_state = _FakeArrState()
+        rad_srv, rad_url = _start_fake_arr(rad_state, "synth-rad-key-port")
+        son_srv, son_url = _start_fake_arr(son_state, "synth-son-key-port")
+        rad_port = rad_srv.server_address[1]
+        son_port = son_srv.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env_file = Path(td) / "custom.env"
+                # Deliberately set container-only URLs alongside non-default host ports:
+                # --loopback MUST target 127.0.0.1:<RADARR_PORT>/<SONARR_PORT> while keeping
+                # in-container service URLs inside planned payloads on internal ports!
+                env_file.write_text(
+                    f"RADARR_PORT={rad_port}\n"
+                    f"SONARR_PORT={son_port}\n"
+                    "RADARR_URL=http://radarr:7878\n"
+                    "SONARR_URL=http://sonarr:8989\n"
+                    "RADARR_API_KEY=synth-rad-key-port\n"
+                    "SONARR_API_KEY=synth-son-key-port\n"
+                    "SABNZBD_API_KEY=synth-sab-key-port\n"
+                    "JELLYFIN_API_KEY=synth-jf-key-port\n",
+                    encoding="utf-8",
+                )
+                clean_env = {k: v for k, v in os.environ.items() if not k.endswith("_PORT") and not k.endswith("_URL")}
+                cp = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                        "--env-file", str(env_file),
+                        "--loopback", "--dry-run", "--json",
+                    ],
+                    env=clean_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+                rep = json.loads(cp.stdout)
+                self.assertTrue(rep["ok"], rep)
+                self.assertEqual(set(rep["configured_services"]), {"radarr", "sonarr"})
+                self.assertEqual(rad_state.posts, [])
+                self.assertEqual(son_state.posts, [])
+                self.assertNotIn("synth-rad-key-port", cp.stdout)
+
+                # Confirm default-port control (no *_PORT in env) uses DEFAULT_SERVICE_PORTS
+                self.assertEqual(bootstrap_stack.resolve_service_ports({})["radarr"], 7878)
+                self.assertEqual(bootstrap_stack.resolve_service_ports({})["sonarr"], 8989)
+
+                # Confirm shell env override wins over --env-file when use_os_env=True,
+                # while Web Panel mode (use_os_env=False) stays strictly .env-scoped!
+                with mock.patch.dict(os.environ, {"RADARR_PORT": str(rad_port)}, clear=False):
+                    self.assertEqual(
+                        bootstrap_stack.resolve_service_ports({"RADARR_PORT": "19999"}, use_os_env=True)["radarr"],
+                        rad_port,
+                    )
+                    self.assertEqual(
+                        bootstrap_stack.resolve_service_ports({"RADARR_PORT": "19999"}, use_os_env=False)["radarr"],
+                        19999,
+                    )
+
+                # Confirm invalid port fails closed (exit 2) without leaking secret values
+                bad_env = Path(td) / "bad.env"
+                bad_env.write_text("RADARR_PORT=notaport\nRADARR_API_KEY=LEAK_PORT_SECRET\n", encoding="utf-8")
+                cp_bad = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(bad_env), "--loopback", "--dry-run", "--json"],
+                    env=clean_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(cp_bad.returncode, 2, cp_bad.stdout + cp_bad.stderr)
+                self.assertNotIn("LEAK_PORT_SECRET", cp_bad.stdout + cp_bad.stderr)
+                self.assertIn("RADARR_PORT", cp_bad.stdout)
+
+                # Confirm in-container URLs inside _plan_and_apply_arr payload stay internal (never host-remapped)
+                captured: list[tuple[str, dict]] = []
+                rep_int = bootstrap_stack.run_bootstrap(
+                    {
+                        "RADARR_PORT": str(rad_port),
+                        "RADARR_API_KEY": "synth-rad-key-port",
+                        "SABNZBD_PORT": "38080",
+                        "SABNZBD_API_KEY": "synth-sab-key-port",
+                        "JELLYFIN_PORT": "38096",
+                        "JELLYFIN_API_KEY": "synth-jf-key-port",
+                    },
+                    apply=True,
+                    use_loopback=True,
+                    use_os_env=False,
+                    force_internal_urls=True,
+                )
+                self.assertTrue(rep_int["ok"], rep_int)
+                dl_posts = [b for path, b in rad_state.posts if path == "/api/v3/downloadclient"]
+                nf_posts = [b for path, b in rad_state.posts if path == "/api/v3/notification"]
+                self.assertEqual(len(dl_posts), 1)
+                self.assertEqual(len(nf_posts), 1)
+                dl_fields = {f["name"]: f["value"] for f in dl_posts[0]["fields"]}
+                nf_fields = {f["name"]: f["value"] for f in nf_posts[0]["fields"]}
+                self.assertEqual((dl_fields["host"], dl_fields["port"]), ("sabnzbd", 8080))
+                self.assertEqual((nf_fields["host"], nf_fields["port"]), ("jellyfin", 8096))
+                _ = captured
+        finally:
+            rad_srv.shutdown(); rad_srv.server_close()
+            son_srv.shutdown(); son_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

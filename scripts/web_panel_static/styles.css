@@ -332,6 +332,15 @@ th { color: var(--muted); font-weight: 600; }
   border-top: 1px solid var(--border);
   padding-top: 10px;
 }
+.bootstrap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+#bootstrap-panel .option-toggle { margin-top: 6px; }
+#bootstrap-table-wrap { overflow-x: auto; margin-top: 10px; }
+#bootstrap-next-steps { margin-top: 10px; }
 
 @media (max-width: 860px) {
   .app-shell { grid-template-columns: 1fr; }

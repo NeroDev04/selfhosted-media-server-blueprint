@@ -5,13 +5,13 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, and **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)** are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
+> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)**, and **Milestone 4 (`#4` — read-only Bootstrap preview default; opt-in `--enable-apply` API linking with in-memory discovery only, `.env` untouched, 0 indexers)** are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 
 - **Zero preconfigured sources or indexers:** No bundled Usenet providers, torrent trackers, indexer lists, or copyrighted downloads.
 - **Zero secrets in code, UI responses, logs, or state:** API keys, passwords, and tokens remain local in `0600` `.env` or upstream config files and are never echoed to the browser or git.
-- **No raw Docker socket in the Web Control Panel:** The default mode stays strictly read-only / plan-only; local apply and separate stack start require the explicit CLI flag (`--enable-apply`), loopback binding, CSRF/Host/Origin checks, single-use nonce, and `plan_sha256`-bound confirmation (still zero raw Docker socket and zero stop/down/prune/update/bootstrap-apply routes).
+- **No raw Docker socket in the Web Control Panel:** The default mode stays strictly read-only / plan-only / bootstrap-preview-only; local apply, separate stack start, and bootstrap API-link apply require the explicit CLI flag (`--enable-apply`), loopback binding, CSRF/Host/Origin checks, single-use nonces, shared locks, and hash-bound confirmation (still zero raw Docker socket and zero stop/down/prune/update routes).
 - **No unverified updates or `:latest` tags:** All services stay version- or digest-pinned; auto-updates remain off by default.
 - **Fail-closed defaults & clean-room code:** Loopback-only (`127.0.0.1`) bindings, mount canary guards, dry-run previews, zero foreign code copying, and pure Python stdlib wherever possible.
 
@@ -22,7 +22,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 | **1. Diagnostics & Safe Recovery** | **#1** Read-only `doctor` mode + **#7** `install_in_progress` marker & `--resume` | **Implemented** | Immediate beginner-friendly diagnosis and safe recovery after interrupted setups |
 | **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | **Implemented** *(Seerr/Bazarr manual)* | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`) with **0 indexers** |
 | **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | **Implemented** *(opt-in `--enable-apply`)* | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
-| **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | Planned | Complete first-run flow inside the loopback UI without exposing any secret values |
+| **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | **Implemented** *(opt-in `--enable-apply`)* | Complete first-run flow inside the loopback UI without exposing any secret values |
 | **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | Planned | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
 | **6. Mount-Outage Scan Guard** | **#6** Opt-in library-scan inhibition in `media-sync` | Planned | Protect library metadata when storage mounts disappear or flap |
 | **7. Visual E2E & ARM64 Matrix** | **#8** Reproducible synthetic screenshots / browser E2E + ARM64 CI workflow | Planned | Verified UI regressions, honest anonymized previews, and first-class ARM64 coverage |
@@ -80,7 +80,8 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Zero secret values or private absolute host paths appear in HTTP responses or logs.
 
 ### #4 — Web Panel Preview & Apply Gate for `bootstrap_stack.py` *(Milestone 4)*
-- **Status:** Planned
+- **Status:** **Implemented** (`POST /api/bootstrap/preview` read-only default + `POST /api/bootstrap/apply` behind `--enable-apply`; shared `bootstrap_stack.py` v2 engine with proxy-disabled loopback HTTP, server-fixed ports & internal URLs, opt-in in-memory `discover_keys` under `authorized_data_root`, `.env` never modified, shared lock + drift re-check + single-use `"bootstrap"` nonce, **0 indexers**, Seerr/Bazarr guided manual, extended live CI E2E against pinned Prowlarr/Radarr/Sonarr)
+- **Honest scope:** The new `#bootstrap-panel` UI controls are verified via HTTP/static tests and live pinned-container API E2E in CI, not yet clicked through interactively in a desktop browser (headless CI has no browser binary).
 - **Value:** Completes the local first-run flow inside the browser by displaying planned service links (secret-free) and letting the operator explicitly authorize `bootstrap_stack.py --apply`.
 - **Effort:** Small–Medium
 - **Dependencies:** #2 and #3.

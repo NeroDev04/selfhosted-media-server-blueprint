@@ -11,6 +11,8 @@ on:
       - scripts/jellyfin_config.py
       - scripts/media_sync.py
       - scripts/season_quarantine.py
+      - scripts/web_panel.py
+      - scripts/web_panel_static/**
       - scripts/toolkit/**
       - templates/recyclarr/**
       - tests/live_e2e_harness.py
@@ -23,6 +25,8 @@ on:
       - scripts/jellyfin_config.py
       - scripts/media_sync.py
       - scripts/season_quarantine.py
+      - scripts/web_panel.py
+      - scripts/web_panel_static/**
       - scripts/toolkit/**
       - templates/recyclarr/**
       - tests/live_e2e_harness.py

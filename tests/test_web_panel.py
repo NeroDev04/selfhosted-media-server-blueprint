@@ -21,6 +21,7 @@ SCRIPTS = REPO_ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import bootstrap_stack  # noqa: E402
 import web_panel  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 
@@ -608,6 +609,371 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
         missing = sorted(set(re.findall(r'getElementById\("([^"]+)"\)', app_js)) - set(re.findall(r'id="([^"]+)"', idx_html)))
         self.assertEqual(missing, [])
         self.assertNotIn("innerHTML", app_js)
+
+
+class WebPanelBootstrapIntegrationTests(unittest.TestCase):
+    def _make_fake_service(
+        self,
+        *,
+        kind: str,
+        expected_key: str,
+        state_store: dict,
+        mode: str = "ok",
+    ):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send(self, code: int, body: object, extra: dict[str, str] | None = None) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if extra:
+                    for k, v in extra.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                state_store["gets"].append(self.path)
+                if mode == "redirect":
+                    self._send(302, {}, {"Location": "http://127.0.0.1:9/steal"})
+                    return
+                if mode == "unauthorized" or self.headers.get("X-Api-Key") != expected_key:
+                    self._send(401, {"error": f"bad key {expected_key}"})
+                    return
+                if kind == "arr":
+                    mapping = {
+                        "/api/v3/rootfolder": state_store["roots"],
+                        "/api/v3/tag": state_store["tags"],
+                        "/api/v3/downloadclient": state_store["clients"],
+                        "/api/v3/notification": state_store["notifs"],
+                    }
+                    self._send(200 if self.path in mapping else 404, mapping.get(self.path, {}))
+                    return
+                if kind == "prowlarr":
+                    if self.path == "/api/v1/applications":
+                        self._send(200, state_store["apps"])
+                    elif self.path == "/api/v1/appprofile":
+                        self._send(200, [{"id": 1, "name": "Standard"}])
+                    elif self.path == "/api/v1/indexer":
+                        self._send(200, state_store["indexers"])
+                    else:
+                        self._send(404, {})
+                    return
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("X-Api-Key") != expected_key:
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                state_store["posts"].append((self.path, body))
+                if kind == "arr":
+                    if self.path == "/api/v3/rootfolder":
+                        state_store["roots"].append(body)
+                    elif self.path == "/api/v3/tag":
+                        state_store["tags"].append({"id": len(state_store["tags"]) + 1, **body})
+                    elif self.path == "/api/v3/downloadclient":
+                        state_store["clients"].append(body)
+                    elif self.path == "/api/v3/notification":
+                        state_store["notifs"].append(body)
+                elif kind == "prowlarr" and self.path == "/api/v1/applications":
+                    state_store["apps"].append(body)
+                self._send(201, body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, int(srv.server_address[1])
+
+    def _start_panel(self, **kwargs):
+        state = web_panel.PanelState(
+            auth_token="bootstrap-panel-token-1234567890",
+            repo_root=REPO_ROOT,
+            static_dir=SCRIPTS / "web_panel_static",
+            prereq_fn=_fake_prereqs,
+            **kwargs,
+        )
+        srv = web_panel.create_server("127.0.0.1", 0, state)
+        port = int(srv.server_address[1])
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return state, srv, port, t
+
+    def _req(self, port: int, method: str, path: str, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        hdrs = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+        if headers:
+            hdrs.update(headers)
+        raw = json.dumps(body).encode("utf-8") if body is not None else None
+        if raw is not None:
+            hdrs["Content-Length"] = str(len(raw))
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        rh = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, rh, data
+
+    def _login(self, port: int, token: str = "bootstrap-panel-token-1234567890") -> dict[str, str]:
+        st, hdrs, raw = self._req(port, "POST", "/api/auth/login", {"token": token})
+        self.assertEqual(st, 200, raw)
+        return {"Cookie": hdrs["set-cookie"].split(";", 1)[0], "X-CSRF-Token": json.loads(raw)["csrf_token"]}
+
+    def _cfg(self, auth_root: Path, profiles: list[str]) -> dict:
+        cfg = ic.default_config(ic.load_schema())
+        cfg["base"].update({
+            "timezone": "UTC",
+            "config_dir": str(auth_root / "config"),
+            "data_root": str(auth_root / "data"),
+            "media_dir": str(auth_root / "media"),
+            "transcode_dir": str(auth_root / "transcode"),
+            "backup_dir": str(auth_root / "backups"),
+            "mount_guard_require_separate_device": False,
+        })
+        cfg["profiles"] = profiles
+        return cfg
+
+    def _write_key_xml(self, cfg_dir: Path, subdir: str, key: str) -> None:
+        d = cfg_dir / subdir
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "config.xml"
+        p.write_text(f"<Config><ApiKey>{key}</ApiKey></Config>\n", encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    def test_bootstrap_preview_readonly_and_authorized_apply_matrix(self) -> None:
+        rad_key = "radarrSecretKey_1234567890"
+        son_key = "sonarrSecretKey_1234567890"
+        pro_key = "prowlarrSecretKey_1234567890"
+        jf_key = "jellyfinSecretKey_1234567890"
+        all_secrets = [rad_key, son_key, pro_key, jf_key]
+
+        # Existing custom Radarr download client must remain completely untouched
+        custom_sab = {"name": "CustomUserSAB", "implementation": "Sabnzbd", "fields": [{"name": "host", "value": "custom-host"}]}
+        rad_state = {"roots": [], "tags": [], "clients": [custom_sab], "notifs": [], "gets": [], "posts": []}
+        son_state = {"roots": [], "tags": [], "clients": [], "notifs": [], "gets": [], "posts": []}
+        pro_state = {"apps": [], "indexers": [], "gets": [], "posts": []}
+
+        rad_srv, rad_port = self._make_fake_service(kind="arr", expected_key=rad_key, state_store=rad_state)
+        son_srv, son_port = self._make_fake_service(kind="arr", expected_key=son_key, state_store=son_state, mode="unauthorized")
+        pro_srv, pro_port = self._make_fake_service(kind="prowlarr", expected_key=pro_key, state_store=pro_state)
+        redir_srv, redir_port = self._make_fake_service(kind="arr", expected_key=rad_key, state_store={"roots": [], "tags": [], "clients": [], "notifs": [], "gets": [], "posts": []}, mode="redirect")
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                auth_root = root / "runtime"
+                cfg_dir = auth_root / "config"
+                cfg_dir.mkdir(parents=True)
+                self._write_key_xml(cfg_dir, "radarr", rad_key)
+                self._write_key_xml(cfg_dir, "sonarr", son_key)
+                self._write_key_xml(cfg_dir, "prowlarr", pro_key)
+                sab_dir = cfg_dir / "sabnzbd"
+                sab_dir.mkdir()
+                sab_ini = sab_dir / "sabnzbd.ini"
+                sab_ini.write_text("api_key = sabSecretKey_1234567890\n", encoding="utf-8")
+                os.chmod(sab_ini, 0o600)
+                all_secrets.append("sabSecretKey_1234567890")
+
+                env_file = root / ".env"
+                state_file = auth_root / "installer-state.json"
+                base_env = "\n".join([
+                    f"CONFIG_DIR={cfg_dir}",
+                    f"RADARR_PORT={rad_port}",
+                    f"SONARR_PORT={son_port}",
+                    f"PROWLARR_PORT={pro_port}",
+                    f"JELLYFIN_API_KEY={jf_key}",
+                    # Poisoned external URL must be ignored (force_internal_urls=True, use_loopback=True)
+                    "RADARR_URL=https://evil.example.com",
+                    "SABNZBD_URL=https://evil.example.com",
+                ]) + "\n"
+                env_file.write_text(base_env, encoding="utf-8")
+                os.chmod(env_file, 0o600)
+                orig_env_bytes = env_file.read_bytes()
+
+                # 1. Read-only panel: preview works with 0 mutations; apply returns 404
+                _rs, r_srv, r_port, r_t = self._start_panel(
+                    env_status_path=env_file,
+                    state_output_path=state_file,
+                    authorized_data_root=auth_root,
+                    enable_apply=False,
+                )
+                try:
+                    rsess = self._login(r_port)
+                    cfg_mm = self._cfg(auth_root, ["media-management"])
+                    st_ro, rh_ro, raw_ro = self._req(r_port, "POST", "/api/bootstrap/preview", {"config": cfg_mm, "discover_keys": True}, rsess)
+                    self.assertEqual(st_ro, 200, raw_ro)
+                    self.assertNotIn("access-control-allow-origin", rh_ro)
+                    ro_data = json.loads(raw_ro)
+                    self.assertFalse(ro_data["apply_enabled"])
+                    self.assertEqual(ro_data["nonce"], "")
+                    self.assertEqual(rad_state["posts"], [])
+                    self.assertEqual(pro_state["gets"], [])  # unselected profile usenet => 0 calls to Prowlarr!
+                    self.assertEqual(env_file.read_bytes(), orig_env_bytes)
+                    for sec in all_secrets:
+                        self.assertNotIn(sec, raw_ro.decode("utf-8"))
+
+                    st_404, _, _ = self._req(r_port, "POST", "/api/bootstrap/apply", {"config": cfg_mm, "confirm_bootstrap": True}, rsess)
+                    self.assertEqual(st_404, 404)
+                finally:
+                    r_srv.shutdown()
+                    r_srv.server_close()
+                    r_t.join(timeout=5)
+
+                # 2. Authorized panel (--enable-apply)
+                pstate, p_srv, p_port, p_t = self._start_panel(
+                    env_status_path=env_file,
+                    state_output_path=state_file,
+                    authorized_data_root=auth_root,
+                    enable_apply=True,
+                    nonce_ttl_sec=0.25,
+                )
+                try:
+                    sess_a = self._login(p_port)
+                    sess_b = self._login(p_port)
+                    cfg_both = self._cfg(auth_root, ["media-management", "usenet", "requests"])
+
+                    # Auth / CSRF / Host / Origin / disallowed browser fields
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both})[0], 401)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both}, {"Cookie": sess_a["Cookie"], "X-CSRF-Token": "bad"})[0], 403)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both}, {**sess_a, "Origin": "http://evil.example"})[0], 403)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both}, {**sess_a, "Host": "evil.example"})[0], 403)
+                    for bad_field in ("url", "config_dir", "env_file", "command", "save_discovered_env", "api_key"):
+                        st_bf, _, _ = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, bad_field: "x"}, sess_a)
+                        self.assertEqual(st_bf, 400, bad_field)
+
+                    # Incomplete recovery journal blocks preview & apply
+                    rec_path = ic.recovery_path_for(state_file)
+                    rec_path.write_text(json.dumps({"install_in_progress": True, "phase": "env_written"}), encoding="utf-8")
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both}, sess_a)[0], 409)
+                    rec_path.unlink()
+
+                    # State profile mismatch fails closed
+                    state_file.write_text(json.dumps(self._cfg(auth_root, ["media-management"])), encoding="utf-8")
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both}, sess_a)[0], 409)
+                    state_file.write_text(json.dumps(cfg_both), encoding="utf-8")
+
+                    # Out-of-root / symlink CONFIG_DIR refused on discover_keys=True
+                    outside = root / "outside_cfg"
+                    outside.mkdir()
+                    env_file.write_text(base_env.replace(f"CONFIG_DIR={cfg_dir}", f"CONFIG_DIR={outside}"), encoding="utf-8")
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[0], 400)
+                    env_file.write_text(base_env, encoding="utf-8")
+                    sym_cfg = auth_root / "config_sym"
+                    sym_cfg.symlink_to(cfg_dir)
+                    env_file.write_text(base_env.replace(f"CONFIG_DIR={cfg_dir}", f"CONFIG_DIR={sym_cfg}"), encoding="utf-8")
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[0], 400)
+                    sym_cfg.unlink()
+                    env_file.write_text(base_env, encoding="utf-8")
+
+                    # Missing keys (discover_keys=False) => honest missing_key statuses, 0 API calls
+                    rad_state["gets"].clear()
+                    st_mk, _, raw_mk = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": False, "lang": "de"}, sess_a)
+                    self.assertEqual(st_mk, 200, raw_mk)
+                    mk = json.loads(raw_mk)
+                    self.assertGreaterEqual(mk["summary"]["missing_key"], 3)
+                    self.assertEqual(rad_state["gets"], [])
+                    self.assertIn("Seerr erfordert zuerst", raw_mk.decode("utf-8"))
+                    self.assertIn("Bazarr-API-Verdrahtung", raw_mk.decode("utf-8"))
+
+                    # Redirect endpoint rejected with redirect_blocked hint & zero key leak
+                    env_file.write_text(base_env.replace(f"RADARR_PORT={rad_port}", f"RADARR_PORT={redir_port}"), encoding="utf-8")
+                    st_rd, _, raw_rd = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)
+                    self.assertEqual(st_rd, 200, raw_rd)
+                    rd = json.loads(raw_rd)
+                    self.assertTrue(any(e["hint_code"] == "redirect_blocked" for e in rd["errors"]), rd["errors"])
+                    for sec in all_secrets:
+                        self.assertNotIn(sec, raw_rd.decode("utf-8"))
+                    env_file.write_text(base_env, encoding="utf-8")
+                    orig_env_bytes = env_file.read_bytes()
+
+                    # Preview with discover_keys=True: Radarr planned, Sonarr 401 partial failure, Prowlarr planned (0 indexers!)
+                    pstate._nonce_ttl_sec = 0.25
+                    st_exp, _, raw_exp = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)
+                    self.assertEqual(st_exp, 200, raw_exp)
+                    exp_data = json.loads(raw_exp)
+                    time.sleep(0.32)
+                    self.assertEqual(
+                        self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": exp_data["nonce"], "plan_sha256": exp_data["plan_sha256"], "confirm_bootstrap": True}, sess_a)[0],
+                        409,
+                    )
+
+                    pstate._nonce_ttl_sec = 180.0
+                    prev1 = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[2])
+                    self.assertFalse(prev1["ok"])  # Sonarr 401 honest partial failure!
+                    self.assertTrue(any(e["hint_code"] == "auth_failed" for e in prev1["errors"]), prev1["errors"])
+                    self.assertEqual(prev1["indexers_configured"], 0)
+                    self.assertFalse(prev1["env_modified"])
+                    self.assertEqual(prev1["saved_env_key_names"], [])
+                    for sec in all_secrets:
+                        self.assertNotIn(sec, json.dumps(prev1))
+
+                    # Nonce guards: missing confirm, wrong session, cross-action, concurrent flock, drift, replay
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev1["nonce"], "plan_sha256": prev1["plan_sha256"]}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev1["nonce"], "plan_sha256": prev1["plan_sha256"], "confirm_bootstrap": True}, sess_b)[0], 409)
+
+                    # Re-issue after wrong-session consumed nonce
+                    prev1 = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[2])
+                    cross_n = pstate.issue_nonce(session_key=f"cookie:{sess_a['Cookie'].split('=', 1)[1]}", action="apply", plan_sha256=prev1["plan_sha256"], config_sha256="x")
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": cross_n, "plan_sha256": prev1["plan_sha256"], "confirm_bootstrap": True}, sess_a)[0], 409)
+
+                    # Concurrent flock blocks apply cleanly
+                    lock_f = ic.lock_path_for(state_file)
+                    with lock_f.open("a+") as lf:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        st_lk, _, _ = self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev1["nonce"], "plan_sha256": prev1["plan_sha256"], "confirm_bootstrap": True}, sess_a)
+                        self.assertEqual(st_lk, 409)
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+                    # Service state drift between preview & apply fails closed!
+                    rad_state["tags"].append({"id": 1, "label": "keep"})
+                    st_dr, _, raw_dr = self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev1["nonce"], "plan_sha256": prev1["plan_sha256"], "confirm_bootstrap": True}, sess_a)
+                    self.assertEqual(st_dr, 409, raw_dr)
+                    self.assertIn("plan_drift", raw_dr.decode("utf-8"))
+
+                    # Fresh preview + confirmed apply (partial failure isolated; Radarr & Prowlarr succeed, custom SAB untouched!)
+                    prev2 = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[2])
+                    rad_state["posts"].clear()
+                    pro_state["posts"].clear()
+                    st_ap1, _, raw_ap1 = self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev2["nonce"], "plan_sha256": prev2["plan_sha256"], "confirm_bootstrap": True}, sess_a)
+                    self.assertEqual(st_ap1, 200, raw_ap1)
+                    ap1 = json.loads(raw_ap1)
+                    self.assertTrue(ap1["applied"])
+                    self.assertTrue(ap1["partial_failure"])  # Sonarr 401 still honestly reported!
+                    self.assertFalse(ap1["ok"])
+                    self.assertFalse(ap1["env_modified"])
+                    self.assertEqual(env_file.read_bytes(), orig_env_bytes)
+                    self.assertIn(custom_sab, rad_state["clients"])
+                    self.assertEqual(len(rad_state["clients"]), 1)  # no duplicate SAB!
+                    self.assertEqual(pro_state["indexers"], [])
+                    for sec in all_secrets:
+                        self.assertNotIn(sec, raw_ap1.decode("utf-8"))
+
+                    # Replay of same nonce rejected
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev2["nonce"], "plan_sha256": prev2["plan_sha256"], "confirm_bootstrap": True}, sess_a)[0], 409)
+
+                    # Idempotent re-preview & re-apply => 0 additional POSTs!
+                    rad_posts_before = len(rad_state["posts"])
+                    pro_posts_before = len(pro_state["posts"])
+                    prev3 = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[2])
+                    self.assertEqual(prev3["summary"]["planned"], 0)
+                    st_ap2, _, raw_ap2 = self._req(p_port, "POST", "/api/bootstrap/apply", {"config": cfg_both, "discover_keys": True, "nonce": prev3["nonce"], "plan_sha256": prev3["plan_sha256"], "confirm_bootstrap": True}, sess_a)
+                    self.assertEqual(st_ap2, 200, raw_ap2)
+                    self.assertEqual(len(rad_state["posts"]), rad_posts_before)
+                    self.assertEqual(len(pro_state["posts"]), pro_posts_before)
+                    self.assertEqual(env_file.read_bytes(), orig_env_bytes)
+                finally:
+                    p_srv.shutdown()
+                    p_srv.server_close()
+                    p_t.join(timeout=5)
+        finally:
+            for s in (rad_srv, son_srv, pro_srv, redir_srv):
+                s.shutdown()
+                s.server_close()
 
 
 if __name__ == "__main__":

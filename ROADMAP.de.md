@@ -5,13 +5,13 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)** und **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)**, **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)** und **Etappe 4 (`#4` — Read-only Bootstrap-Vorschau Standard; Opt-in `--enable-apply` API-Verdrahtung nur mit In-Memory-Key-Discovery, `.env` unverändert, 0 Indexer)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
 - **Keine vordefinierten Quellen oder Indexer:** Keine gebündelten Usenet-Provider, Torrent-Tracker, Indexer-Listen oder urheberrechtlich geschützten Downloads.
 - **Keine Secrets in Code, UI-Antworten, Logs oder State:** API-Keys, Passwörter und Tokens bleiben lokal in `0600`-`.env` bzw. Upstream-Konfigurationsdateien und werden nie im Browser oder in Git ausgegeben.
-- **Kein roher Docker-Socket im Web-Control-Panel:** Der Standardmodus bleibt strikt read-only / plan-only; lokales Apply und separater Stack-Start erfordern das explizite CLI-Flag (`--enable-apply`), Loopback-Bindung, CSRF-/Host-/Origin-Prüfungen, Einmal-Nonce und `plan_sha256`-gebundene Bestätigung (weiterhin kein roher Docker-Socket und keine Stop-/Down-/Prune-/Update-/Bootstrap-Apply-Routen).
+- **Kein roher Docker-Socket im Web-Control-Panel:** Der Standardmodus bleibt strikt read-only / plan-only / Bootstrap-Preview-only; lokales Apply, separater Stack-Start und Bootstrap-API-Apply erfordern das explizite CLI-Flag (`--enable-apply`), Loopback-Bindung, CSRF-/Host-/Origin-Prüfungen, Einmal-Nonces, gemeinsames Lock und hash-gebundene Bestätigung (weiterhin kein roher Docker-Socket und keine Stop-/Down-/Prune-/Update-Routen).
 - **Keine ungeprüften Updates oder `:latest`-Tags:** Alle Dienste bleiben per Versions-Tag oder Digest gepinnt; Auto-Updates bleiben standardmäßig aus.
 - **Fail-closed-Defaults & Eigenentwicklung:** Nur Loopback (`127.0.0.1`), Mount-Canary-Guards, Dry-run-Vorschauen, keine Fremdcode-Übernahme und möglichst reine Python-Standardbibliothek.
 
@@ -22,7 +22,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | **Umgesetzt** | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
 | **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(Seerr/Bazarr manuell)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
 | **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | **Umgesetzt** *(Opt-in `--enable-apply`)* | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
-| **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | Geplant | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
+| **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | **Umgesetzt** *(Opt-in `--enable-apply`)* | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
 | **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | Geplant | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
 | **6. Mount-Ausfall-Schutz** | **#6** Opt-in-Blockade für Bibliotheks-Scans in `media-sync` | Geplant | Schutz der Bibliotheks-Metadaten bei fehlenden oder wackeligen Speicher-Mounts |
 | **7. Visuelle E2E & ARM64-Matrix** | **#8** Reproduzierbare synthetische Screenshots / Browser-E2E + ARM64-CI-Matrix | Geplant | Verifizierte UI-Regressionen, ehrliche anonymisierte Vorschauen und vollwertige ARM64-Abdeckung |
@@ -80,7 +80,8 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Keine Secret-Werte oder privaten absoluten Host-Pfade in HTTP-Antworten oder Logs.
 
 ### #4 — Web-Panel-Vorschau & Apply-Gate für `bootstrap_stack.py` *(Etappe 4)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (`POST /api/bootstrap/preview` read-only Standard + `POST /api/bootstrap/apply` hinter `--enable-apply`; gemeinsame `bootstrap_stack.py`-v2-Engine mit Proxy-freiem Loopback-HTTP, serverseitig fixierten Ports & internen URLs, opt-in In-Memory-`discover_keys` unter `authorized_data_root`, `.env` unverändert, gemeinsames Lock + Drift-Re-Check + Einmal-`"bootstrap"`-Nonce, **0 Indexer**, Seerr/Bazarr manuell geführt, erweitertes Live-API-E2E gegen gepinnte Prowlarr-/Radarr-/Sonarr-Container)
+- **Ehrliche Abgrenzung:** Die neuen `#bootstrap-panel`-UI-Elemente sind über HTTP-/Statik-Tests und das Live-API-E2E in CI verifiziert, aber noch nicht interaktiv in einem Desktop-Browser durchgeklickt (Headless-CI besitzt kein Browser-Binary).
 - **Nutzen:** Rundet den lokalen First-Run-Ablauf im Browser ab: zeigt geplante Dienstverknüpfungen secret-frei an und erlaubt `bootstrap_stack.py --apply` nur nach expliziter Freigabe.
 - **Aufwand:** Klein–Mittel
 - **Abhängigkeiten:** #2 und #3.

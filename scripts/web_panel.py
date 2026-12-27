@@ -17,9 +17,10 @@ Security guarantees (Phase 1 — read-only / plan-only):
     sanitized responses/logs (zero secret values or private absolute host paths).
   - Default mode is strictly read-only / plan-only (zero mutating routes).
   - Optional ``--enable-apply`` (CLI-only, loopback-only, never toggleable via HTTP)
-    unlocks two-step, single-use-nonce, ``plan_sha256``-bound Apply and separate
-    readiness-gated Start strictly for server-fixed project/env/state/config roots
-    (no host-setup script execution, no stop/down/prune/update/bootstrap-apply/shell,
+    unlocks two-step, single-use-nonce, ``plan_sha256``-bound Apply, separate
+    readiness-gated Start, and opt-in ``bootstrap_stack.py`` v2 API-link Apply
+    strictly for server-fixed project/env/state/config roots (no host-setup script
+    execution, no discovered keys written to ``.env``, no stop/down/prune/update/shell,
     no raw Docker socket inside web containers).
 """
 
@@ -47,6 +48,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bootstrap_stack  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit import installer_i18n as i18n  # noqa: E402
 from toolkit.http_client import sanitize_text  # noqa: E402
@@ -72,6 +74,17 @@ AUTHORIZED_PATH_FIELDS: tuple[str, ...] = (
     "backup_dir",
     "mirror_dir",
 )
+DISALLOWED_BOOTSTRAP_KEYS = frozenset({
+    "url", "urls", "base_url", "host", "port", "ports",
+    "config_dir", "env_file", "state_file", "authorized_root",
+    "command", "cmd", "args", "argv", "flags", "shell",
+    "save_discovered_env", "apply", "yes", "tags",
+    "movies_root", "tv_root", "movies_category", "tv_category",
+    "radarr_url", "sonarr_url", "prowlarr_url", "sabnzbd_url", "jellyfin_url",
+    "api_key", "apikey", "radarr_api_key", "sonarr_api_key", "prowlarr_api_key",
+    "sabnzbd_api_key", "jellyfin_api_key",
+})
+BOOTSTRAP_PROFILE_LABELS: tuple[str, ...] = ("media-management", "usenet", "requests")
 
 STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -105,8 +118,8 @@ ROADMAP_ITEMS: tuple[dict[str, str], ...] = (
     },
     {
         "id": "phase2_api_linking",
-        "en": "Planned (#4): Web preview & explicit apply gate for scripts/bootstrap_stack.py v2 (not active yet).",
-        "de": "Geplant (#4): Web-Vorschau & explizites Apply-Gate für scripts/bootstrap_stack.py v2 (noch nicht aktiv).",
+        "en": "Local API linking (#4): read-only preview default; opt-in Apply via `--enable-apply` (in-memory discovery only, 0 indexers, Seerr/Bazarr manual).",
+        "de": "Lokale API-Verdrahtung (#4): Read-only-Vorschau Standard; Opt-in-Apply per `--enable-apply` (Key-Discovery nur im RAM, 0 Indexer, Seerr/Bazarr manuell).",
     },
     {
         "id": "phase3_ops",
@@ -120,6 +133,37 @@ def _config_sha256(cfg: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _validate_single_path_within_root(
+    raw: str,
+    *,
+    field: str,
+    repo_root: Path,
+    authorized_root: Path,
+) -> list[str]:
+    errors: list[str] = []
+    if authorized_root.is_symlink():
+        return ["Authorized storage root is a symlink (refused)."]
+    auth_resolved = authorized_root.resolve(strict=False)
+    if "\x00" in raw or ".." in Path(raw).parts:
+        return [f"Path '{field}' contains invalid traversal segment or null byte."]
+    p = Path(raw)
+    candidate = p if p.is_absolute() else (repo_root / p)
+    if candidate.is_symlink():
+        return [f"Path '{field}' must not be a symlink."]
+    try:
+        candidate.resolve(strict=False).relative_to(auth_resolved)
+    except ValueError:
+        return [f"Path '{field}' must reside strictly inside the server-authorized storage root."]
+    if candidate.is_absolute():
+        cur = auth_resolved
+        for part in candidate.parts[len(auth_resolved.parts):]:
+            cur = cur / part
+            if cur.is_symlink():
+                errors.append(f"Path '{field}' traverses a symlink component.")
+                break
+    return errors
+
+
 def _validate_paths_within_root(
     cfg: dict[str, Any],
     *,
@@ -128,7 +172,6 @@ def _validate_paths_within_root(
 ) -> list[str]:
     """Ensure every configured base storage path stays strictly inside the server-fixed root and free of symlinks."""
     errors: list[str] = []
-    auth_resolved = authorized_root.resolve(strict=False)
     if authorized_root.is_symlink():
         return ["Authorized storage root is a symlink (refused)."]
     base = cfg.get("base") or {}
@@ -136,31 +179,100 @@ def _validate_paths_within_root(
         raw = str(base.get(field) or "").strip()
         if not raw:
             continue
-        if "\x00" in raw or ".." in Path(raw).parts:
-            errors.append(f"Path '{field}' contains invalid traversal segment or null byte.")
-            continue
-        p = Path(raw)
-        candidate = p if p.is_absolute() else (repo_root / p)
-        # Reject any symlink along existing components inside/at candidate
-        if candidate.is_symlink():
-            errors.append(f"Path '{field}' must not be a symlink.")
-            continue
-        try:
-            rel = candidate.resolve(strict=False).relative_to(auth_resolved)
-            _ = rel
-        except ValueError:
-            errors.append(f"Path '{field}' must reside strictly inside the server-authorized storage root.")
-            continue
-        # Walk existing intermediate components from authorized_root down to candidate
-        cur = auth_resolved
-        for part in candidate.relative_to(candidate.anchor if candidate.is_absolute() else Path(".")).parts if not candidate.is_absolute() else candidate.parts[len(auth_resolved.parts):]:
-            if not candidate.is_absolute():
-                break
-            cur = cur / part
-            if cur.is_symlink():
-                errors.append(f"Path '{field}' traverses a symlink component.")
-                break
+        errors.extend(
+            _validate_single_path_within_root(
+                raw,
+                field=field,
+                repo_root=repo_root,
+                authorized_root=authorized_root,
+            )
+        )
     return errors
+
+
+def _scrub_secrets(text: str, secret_values: list[str]) -> str:
+    out = text
+    for sec in secret_values:
+        if sec and len(sec) >= 4:
+            out = out.replace(sec, "***")
+    return out
+
+
+def _redact_bootstrap_obj(obj: Any, *, repo_root: Path, secret_values: list[str]) -> Any:
+    if isinstance(obj, str):
+        return _scrub_secrets(_redact_text(obj, repo_root), secret_values)
+    if isinstance(obj, list):
+        return [_redact_bootstrap_obj(v, repo_root=repo_root, secret_values=secret_values) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_bootstrap_obj(v, repo_root=repo_root, secret_values=secret_values) for k, v in obj.items()}
+    return obj
+
+
+def _format_bootstrap_response(
+    report: dict[str, Any],
+    *,
+    profiles: set[str],
+    discover_keys: bool,
+    plan_sha256: str,
+    ports: dict[str, int],
+    lang: str,
+    repo_root: Path,
+    secret_values: list[str],
+) -> dict[str, Any]:
+    selected_svcs = bootstrap_stack._selected_services_from_profiles(profiles) or set()
+    actions_out: list[dict[str, Any]] = []
+    for raw_act in report.get("actions") or []:
+        st = str(raw_act.get("status") or "")
+        detail_raw = str(raw_act.get("detail") or "")
+        hint_code = ""
+        hint_txt = ""
+        if st in ("skipped", "error"):
+            hint_code = bootstrap_stack.classify_bootstrap_hint(detail_raw)
+            hint_txt = bootstrap_stack.get_hint_text(hint_code, lang)
+        display_detail = bootstrap_stack._localize_note(detail_raw, lang) if detail_raw else ""
+        ui_status = "missing_key" if (st == "skipped" and hint_code == "missing_key") else st
+        actions_out.append(
+            {
+                "service": str(raw_act.get("service") or ""),
+                "kind": str(raw_act.get("kind") or ""),
+                "target": str(raw_act.get("target") or ""),
+                "status": st,
+                "ui_status": ui_status,
+                "detail": display_detail,
+                "hint_code": hint_code,
+                "hint": hint_txt,
+            }
+        )
+    errors_out: list[dict[str, str]] = []
+    for err_raw in report.get("errors") or []:
+        err_s = str(err_raw)
+        hc = bootstrap_stack.classify_bootstrap_hint(err_s)
+        errors_out.append(
+            {
+                "message": err_s,
+                "hint_code": hc,
+                "hint": bootstrap_stack.get_hint_text(hc, lang),
+            }
+        )
+    payload = {
+        "ok": bool(report.get("ok")),
+        "dry_run": bool(report.get("dry_run")),
+        "plan_sha256": plan_sha256,
+        "selected_profiles": sorted(profiles),
+        "configured_services": list(report.get("configured_services") or []),
+        "discovered_key_names": list(report.get("discovered_key_names") or []),
+        "saved_env_key_names": [],
+        "env_modified": False,
+        "indexers_configured": 0,
+        "discover_keys": bool(discover_keys),
+        "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
+        "summary": bootstrap_stack.summarize_bootstrap_actions(report),
+        "actions": actions_out,
+        "warnings": list(report.get("warnings") or []),
+        "errors": errors_out,
+        "next_steps": [bootstrap_stack._localize_note(str(s), lang) for s in (report.get("next_steps") or [])],
+    }
+    return _redact_bootstrap_obj(payload, repo_root=repo_root, secret_values=secret_values)
 
 
 def _redact_text(text: str, repo_root: Path = REPO_ROOT) -> str:
@@ -283,6 +395,8 @@ class PanelState:
         prereq_fn: Any = ic.check_prerequisites,
         runner: Any = subprocess.run,
         which: Any = shutil.which,
+        bootstrap_http_client: Any = None,
+        bootstrap_timeout_sec: float = 5.0,
     ) -> None:
         if len(auth_token) < MIN_TOKEN_LEN:
             raise ValueError(f"Panel auth token must be at least {MIN_TOKEN_LEN} characters.")
@@ -300,7 +414,10 @@ class PanelState:
         self._prereq_fn = prereq_fn
         self._runner = runner
         self._which = which
+        self._bootstrap_http_client = bootstrap_http_client
+        self._bootstrap_timeout_sec = max(1.0, min(float(bootstrap_timeout_sec), 15.0))
         self._lock = threading.Lock()
+        self._mutation_lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}  # sid -> (csrf_token, expires_at)
         self._nonces: dict[str, dict[str, Any]] = {}  # nonce -> bound record
         self._last_applied: dict[str, Any] | None = None
@@ -857,73 +974,79 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     if not plan_raw["validation"]["valid"]:
                         self._send_json(400, {"error": "validation_failed", "validation": safe_plan["validation"]})
                         return
-                    req_plan_sha = str(body.get("plan_sha256") or "")
-                    if req_plan_sha != plan_sha:
-                        self._send_json(409, {"error": "plan_drift"})
-                        return
-                    ok_n, n_err = state.consume_nonce(
-                        nonce=str(body.get("nonce") or ""),
-                        session_key=sess_key,
-                        action="apply",
-                        plan_sha256=plan_sha,
-                        config_sha256=cfg_sha,
-                    )
-                    if not ok_n:
-                        self._send_json(409, {"error": n_err})
-                        return
-                    allow_overwrite = bool(body.get("allow_overwrite") is True)
-                    confirm_risky = str(body.get("confirm_risky_text") or "") == "CONFIRM"
-                    if plan_raw["existing_env_detected"] and not allow_overwrite:
-                        self._send_json(409, {"error": "overwrite_confirmation_required"})
-                        return
-                    if plan_raw["validation"]["requires_confirmations"] and not confirm_risky:
-                        self._send_json(409, {"error": "risk_confirmation_required"})
+                    if not state._mutation_lock.acquire(blocking=False):
+                        self._send_json(409, {"error": "concurrent_mutation"})
                         return
                     try:
-                        res = ic.apply_plan(
-                            clean_cfg,
-                            state.schema,
-                            env_example=state.env_example_path,
-                            env_output=state.env_status_path,
-                            state_output=state.state_output_path,
-                            repo_root=state.repo_root,
-                            host_info=host_info,
-                            dry_run=False,
-                            allow_overwrite=allow_overwrite,
-                            confirm_risky=confirm_risky,
-                            run_host_setup=False,
-                            resume=False,
+                        req_plan_sha = str(body.get("plan_sha256") or "")
+                        if req_plan_sha != plan_sha:
+                            self._send_json(409, {"error": "plan_drift"})
+                            return
+                        ok_n, n_err = state.consume_nonce(
+                            nonce=str(body.get("nonce") or ""),
+                            session_key=sess_key,
+                            action="apply",
+                            plan_sha256=plan_sha,
+                            config_sha256=cfg_sha,
                         )
-                    except ValueError as exc:
-                        self._send_json(409, {"applied": False, "error": _redact_text(str(exc), state.repo_root)})
-                        return
-                    if not res["applied"]:
-                        err_txt = _redact_text(str(res.get("error") or "apply_failed"), state.repo_root)
+                        if not ok_n:
+                            self._send_json(409, {"error": n_err})
+                            return
+                        allow_overwrite = bool(body.get("allow_overwrite") is True)
+                        confirm_risky = str(body.get("confirm_risky_text") or "") == "CONFIRM"
+                        if plan_raw["existing_env_detected"] and not allow_overwrite:
+                            self._send_json(409, {"error": "overwrite_confirmation_required"})
+                            return
+                        if plan_raw["validation"]["requires_confirmations"] and not confirm_risky:
+                            self._send_json(409, {"error": "risk_confirmation_required"})
+                            return
+                        try:
+                            res = ic.apply_plan(
+                                clean_cfg,
+                                state.schema,
+                                env_example=state.env_example_path,
+                                env_output=state.env_status_path,
+                                state_output=state.state_output_path,
+                                repo_root=state.repo_root,
+                                host_info=host_info,
+                                dry_run=False,
+                                allow_overwrite=allow_overwrite,
+                                confirm_risky=confirm_risky,
+                                run_host_setup=False,
+                                resume=False,
+                            )
+                        except ValueError as exc:
+                            self._send_json(409, {"applied": False, "error": _redact_text(str(exc), state.repo_root)})
+                            return
+                        if not res["applied"]:
+                            err_txt = _redact_text(str(res.get("error") or "apply_failed"), state.repo_root)
+                            self._send_json(
+                                409,
+                                {
+                                    "applied": False,
+                                    "error": err_txt,
+                                    "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                                },
+                            )
+                            return
+                        state.record_applied(
+                            session_key=sess_key,
+                            plan_sha256=plan_sha,
+                            config_sha256=cfg_sha,
+                            env_sha256=ic._sha256_file(state.env_status_path),
+                        )
                         self._send_json(
-                            409,
+                            200,
                             {
-                                "applied": False,
-                                "error": err_txt,
-                                "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                                "applied": True,
+                                "plan_sha256": plan_sha,
+                                "actions_taken": [_redact_text(a, state.repo_root) for a in res.get("actions_taken", [])],
+                                "compose_command": safe_plan["compose_command"],
+                                "next_step": "Optionally check readiness and start the exact applied stack separately.",
                             },
                         )
-                        return
-                    state.record_applied(
-                        session_key=sess_key,
-                        plan_sha256=plan_sha,
-                        config_sha256=cfg_sha,
-                        env_sha256=ic._sha256_file(state.env_status_path),
-                    )
-                    self._send_json(
-                        200,
-                        {
-                            "applied": True,
-                            "plan_sha256": plan_sha,
-                            "actions_taken": [_redact_text(a, state.repo_root) for a in res.get("actions_taken", [])],
-                            "compose_command": safe_plan["compose_command"],
-                            "next_step": "Optionally check readiness and start the exact applied stack separately.",
-                        },
-                    )
+                    finally:
+                        state._mutation_lock.release()
                     return
 
                 # /api/start/prepare & /api/start require exact previously applied plan in this session
@@ -970,50 +1093,352 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 if body.get("confirm_start") is not True:
                     self._send_json(400, {"error": "confirm_start_required"})
                     return
-                if str(body.get("plan_sha256") or "") != plan_sha:
-                    self._send_json(409, {"error": "plan_drift"})
+                if not state._mutation_lock.acquire(blocking=False):
+                    self._send_json(409, {"error": "concurrent_mutation"})
                     return
-                ok_n, n_err = state.consume_nonce(
-                    nonce=str(body.get("nonce") or ""),
-                    session_key=sess_key,
-                    action="start",
-                    plan_sha256=plan_sha,
-                    config_sha256=cfg_sha,
-                )
-                if not ok_n:
-                    self._send_json(409, {"error": n_err})
-                    return
-                start_res = ic.start_stack(
-                    plan_raw,
-                    env_output=state.env_status_path,
-                    repo_root=state.repo_root,
-                    dry_run=False,
-                    start_requested=True,
-                    runner=state._runner,
-                    which=state._which,
-                )
-                if not start_res["started"]:
-                    rdy = start_res.get("readiness") or {}
+                try:
+                    if str(body.get("plan_sha256") or "") != plan_sha:
+                        self._send_json(409, {"error": "plan_drift"})
+                        return
+                    ok_n, n_err = state.consume_nonce(
+                        nonce=str(body.get("nonce") or ""),
+                        session_key=sess_key,
+                        action="start",
+                        plan_sha256=plan_sha,
+                        config_sha256=cfg_sha,
+                    )
+                    if not ok_n:
+                        self._send_json(409, {"error": n_err})
+                        return
+                    start_res = ic.start_stack(
+                        plan_raw,
+                        env_output=state.env_status_path,
+                        repo_root=state.repo_root,
+                        dry_run=False,
+                        start_requested=True,
+                        runner=state._runner,
+                        which=state._which,
+                    )
+                    if not start_res["started"]:
+                        rdy = start_res.get("readiness") or {}
+                        self._send_json(
+                            409,
+                            {
+                                "started": False,
+                                "reason": start_res.get("reason", "start_failed"),
+                                "error": _redact_text(str(start_res.get("error") or ""), state.repo_root),
+                                "blockers": [_redact_text(b, state.repo_root) for b in rdy.get("blockers", [])],
+                                "warnings": [_redact_text(w, state.repo_root) for w in rdy.get("warnings", [])],
+                                "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                            },
+                        )
+                        return
                     self._send_json(
-                        409,
+                        200,
                         {
-                            "started": False,
-                            "reason": start_res.get("reason", "start_failed"),
-                            "error": _redact_text(str(start_res.get("error") or ""), state.repo_root),
-                            "blockers": [_redact_text(b, state.repo_root) for b in rdy.get("blockers", [])],
-                            "warnings": [_redact_text(w, state.repo_root) for w in rdy.get("warnings", [])],
-                            "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                            "started": True,
+                            "plan_sha256": plan_sha,
+                            "compose_command_display": safe_plan["compose_command"],
                         },
                     )
+                finally:
+                    state._mutation_lock.release()
+                return
+
+            if path in ("/api/bootstrap/preview", "/api/bootstrap/apply"):
+                is_apply = path == "/api/bootstrap/apply"
+                if is_apply and not state.enable_apply:
+                    self._send_json(404, {"error": "not_found"})
                     return
-                self._send_json(
-                    200,
-                    {
-                        "started": True,
-                        "plan_sha256": plan_sha,
-                        "compose_command_display": safe_plan["compose_command"],
-                    },
+                if not self._require_auth(require_csrf=True):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                bad_keys = sorted(k for k in body if str(k).lower() in DISALLOWED_BOOTSTRAP_KEYS)
+                if bad_keys:
+                    self._send_json(400, {"error": "disallowed_bootstrap_parameter", "fields": bad_keys})
+                    return
+                raw_cfg = body.get("config")
+                if not isinstance(raw_cfg, dict):
+                    self._send_json(400, {"error": "config_object_required"})
+                    return
+                try:
+                    clean_cfg = ic.normalize_config(raw_cfg, state.schema)
+                except ValueError as exc:
+                    self._send_json(400, {"error": _redact_text(str(exc), state.repo_root)})
+                    return
+                path_errs = _validate_paths_within_root(
+                    clean_cfg,
+                    repo_root=state.repo_root,
+                    authorized_root=state.authorized_data_root,
                 )
+                if path_errs:
+                    self._send_json(400, {"error": "invalid_storage_path", "details": [_redact_text(e, state.repo_root) for e in path_errs]})
+                    return
+                discover_keys = body.get("discover_keys") is True
+                req_lang = str(body.get("lang") or "en").strip().lower()
+                lang = req_lang if req_lang in i18n.SUPPORTED_LANGS else i18n.DEFAULT_LANG
+                if is_apply and body.get("confirm_bootstrap") is not True:
+                    self._send_json(400, {"error": "confirm_bootstrap_required"})
+                    return
+
+                def _prepare_ctx() -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+                    rec_info = ic.read_recovery_state(state.state_output_path)
+                    if rec_info["symlink"] or rec_info["corrupt"]:
+                        return None, (
+                            409,
+                            {
+                                "error": "recovery_inconsistent",
+                                "detail": _redact_text(rec_info["error"], state.repo_root),
+                                "hint": bootstrap_stack.get_hint_text("recovery_incomplete", lang),
+                            },
+                        )
+                    rec_data = rec_info["data"] if rec_info["exists"] else None
+                    if rec_data and rec_data.get("install_in_progress"):
+                        return None, (
+                            409,
+                            {
+                                "error": "recovery_incomplete",
+                                "phase": str(rec_data.get("phase") or "unknown"),
+                                "hint": bootstrap_stack.get_hint_text("recovery_incomplete", lang),
+                            },
+                        )
+                    if state.env_status_path.is_symlink():
+                        return None, (
+                            409,
+                            {
+                                "error": "env_symlink_refused",
+                                "hint": bootstrap_stack.get_hint_text("path_blocked", lang),
+                            },
+                        )
+                    env_map = bootstrap_stack.load_env_file(state.env_status_path)
+                    try:
+                        ports = bootstrap_stack.resolve_service_ports(env_map)
+                    except ValueError as exc:
+                        return None, (400, {"error": _redact_text(str(exc), state.repo_root)})
+                    if state.state_output_path.is_symlink():
+                        return None, (
+                            409,
+                            {
+                                "error": "state_symlink_refused",
+                                "hint": bootstrap_stack.get_hint_text("path_blocked", lang),
+                            },
+                        )
+                    if state.state_output_path.is_file():
+                        try:
+                            state_cfg = ic.load_config_file(state.state_output_path, state.schema)
+                        except (OSError, ValueError, json.JSONDecodeError):
+                            return None, (
+                                409,
+                                {
+                                    "error": "state_invalid",
+                                    "hint": bootstrap_stack.get_hint_text("recovery_incomplete", lang),
+                                },
+                            )
+                        state_profiles = set(state_cfg.get("profiles") or [])
+                        if set(clean_cfg.get("profiles") or []) != state_profiles:
+                            return None, (
+                                409,
+                                {
+                                    "error": "state_profile_mismatch",
+                                    "hint": (
+                                        "Profilauswahl weicht vom angewendeten State ab. Zuerst den Plan anwenden oder die gespeicherten Profile wählen."
+                                        if lang == "de"
+                                        else "Profile selection differs from applied state. Apply the updated plan first or select the applied profiles."
+                                    ),
+                                },
+                            )
+                        profiles = state_profiles
+                    else:
+                        profiles = set(clean_cfg.get("profiles") or [])
+
+                    cfg_dir: Path | None = None
+                    secret_vals = [
+                        v for k, v in env_map.items()
+                        if v and (ic._is_secret_key(k, state.schema) or k in bootstrap_stack.KEY_FILE_SPECS or k == "JELLYFIN_API_KEY")
+                    ]
+                    if discover_keys:
+                        raw_cd = env_map.get("CONFIG_DIR", "").strip() or str(state.repo_root / "runtime" / "config")
+                        cd_errs = _validate_single_path_within_root(
+                            raw_cd,
+                            field="config_dir",
+                            repo_root=state.repo_root,
+                            authorized_root=state.authorized_data_root,
+                        )
+                        if cd_errs:
+                            return None, (
+                                400,
+                                {
+                                    "error": "invalid_config_dir",
+                                    "details": [_redact_text(e, state.repo_root) for e in cd_errs],
+                                    "hint": bootstrap_stack.get_hint_text("path_blocked", lang),
+                                },
+                            )
+                        p_cd = Path(raw_cd)
+                        cfg_dir = p_cd if p_cd.is_absolute() else (state.repo_root / p_cd)
+                        selected_svcs = bootstrap_stack._selected_services_from_profiles(profiles) or set()
+                        disc_map, _disc_names, _disc_w = bootstrap_stack.discover_local_api_keys(
+                            cfg_dir,
+                            services=selected_svcs,
+                            authorized_root=state.authorized_data_root,
+                        )
+                        secret_vals.extend(v for v in disc_map.values() if v)
+
+                    # Read-only preview strictly against server-known loopback endpoints (never writes .env!)
+                    preview = bootstrap_stack.run_bootstrap(
+                        env_map,
+                        apply=False,
+                        use_loopback=True,
+                        use_os_env=False,
+                        service_ports=ports,
+                        force_internal_urls=True,
+                        http_client=state._bootstrap_http_client,
+                        profiles=profiles,
+                        discover_keys=discover_keys,
+                        config_dir=cfg_dir,
+                        authorized_config_root=state.authorized_data_root,
+                        save_discovered_env=False,
+                        env_file_path=None,
+                        http_timeout=state._bootstrap_timeout_sec,
+                    )
+                    plan_sha = bootstrap_stack.compute_bootstrap_plan_sha256(
+                        preview,
+                        profiles=profiles,
+                        discover_keys=discover_keys,
+                    )
+                    ctx_sha = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "env_sha256": ic._sha256_file(state.env_status_path),
+                                "state_sha256": ic._sha256_file(state.state_output_path),
+                                "config_sha256": _config_sha256(clean_cfg),
+                                "profiles": sorted(profiles),
+                                "discover_keys": bool(discover_keys),
+                                "ports": ports,
+                                "plan_sha256": plan_sha,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    return {
+                        "env_map": env_map,
+                        "ports": ports,
+                        "profiles": profiles,
+                        "cfg_dir": cfg_dir,
+                        "secret_vals": secret_vals,
+                        "preview": preview,
+                        "plan_sha": plan_sha,
+                        "ctx_sha": ctx_sha,
+                    }, None
+
+                sess_key = self._session_key()
+
+                if not is_apply:
+                    ctx, err_resp = _prepare_ctx()
+                    if err_resp is not None or ctx is None:
+                        self._send_json(err_resp[0], err_resp[1])
+                        return
+                    payload = _format_bootstrap_response(
+                        ctx["preview"],
+                        profiles=ctx["profiles"],
+                        discover_keys=discover_keys,
+                        plan_sha256=ctx["plan_sha"],
+                        ports=ctx["ports"],
+                        lang=lang,
+                        repo_root=state.repo_root,
+                        secret_values=ctx["secret_vals"],
+                    )
+                    payload["apply_enabled"] = state.enable_apply
+                    if state.enable_apply:
+                        payload["nonce"] = state.issue_nonce(
+                            session_key=sess_key,
+                            action="bootstrap",
+                            plan_sha256=ctx["plan_sha"],
+                            config_sha256=ctx["ctx_sha"],
+                        )
+                        payload["expires_in_sec"] = int(state._nonce_ttl_sec)
+                    else:
+                        payload["nonce"] = ""
+                        payload["expires_in_sec"] = 0
+                    self._send_json(200, payload)
+                    return
+
+                # /api/bootstrap/apply — shared in-process mutex + cross-process flock
+                if not state._mutation_lock.acquire(blocking=False):
+                    self._send_json(409, {"error": "concurrent_mutation"})
+                    return
+                try:
+                    try:
+                        lock_ctx = ic._ApplyLock(ic.lock_path_for(state.state_output_path))
+                        lock_ctx.__enter__()
+                    except RuntimeError:
+                        self._send_json(409, {"error": "concurrent_mutation"})
+                        return
+                    try:
+                        ctx, err_resp = _prepare_ctx()
+                        if err_resp is not None or ctx is None:
+                            self._send_json(err_resp[0], err_resp[1])
+                            return
+                        req_plan_sha = str(body.get("plan_sha256") or "")
+                        if req_plan_sha != ctx["plan_sha"]:
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "plan_drift",
+                                    "hint": (
+                                        "Zustand oder Konfiguration hat sich seit der Vorschau geändert. Bitte Vorschau erneut laden."
+                                        if lang == "de"
+                                        else "Service state or configuration changed since preview. Re-run preview before applying."
+                                    ),
+                                },
+                            )
+                            return
+                        ok_n, n_err = state.consume_nonce(
+                            nonce=str(body.get("nonce") or ""),
+                            session_key=sess_key,
+                            action="bootstrap",
+                            plan_sha256=ctx["plan_sha"],
+                            config_sha256=ctx["ctx_sha"],
+                        )
+                        if not ok_n:
+                            self._send_json(409, {"error": n_err})
+                            return
+                        applied_report = bootstrap_stack.run_bootstrap(
+                            ctx["env_map"],
+                            apply=True,
+                            use_loopback=True,
+                            use_os_env=False,
+                            service_ports=ctx["ports"],
+                            force_internal_urls=True,
+                            http_client=state._bootstrap_http_client,
+                            profiles=ctx["profiles"],
+                            discover_keys=discover_keys,
+                            config_dir=ctx["cfg_dir"],
+                            authorized_config_root=state.authorized_data_root,
+                            save_discovered_env=False,
+                            env_file_path=None,
+                            http_timeout=state._bootstrap_timeout_sec,
+                        )
+                        payload = _format_bootstrap_response(
+                            applied_report,
+                            profiles=ctx["profiles"],
+                            discover_keys=discover_keys,
+                            plan_sha256=ctx["plan_sha"],
+                            ports=ctx["ports"],
+                            lang=lang,
+                            repo_root=state.repo_root,
+                            secret_values=ctx["secret_vals"],
+                        )
+                        payload["applied"] = True
+                        payload["partial_failure"] = not bool(applied_report.get("ok"))
+                        payload["env_modified"] = False
+                        self._send_json(200, payload)
+                    finally:
+                        lock_ctx.__exit__(None, None, None)
+                finally:
+                    state._mutation_lock.release()
                 return
 
             self._send_json(404, {"error": "not_found"})

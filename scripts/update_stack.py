@@ -494,6 +494,22 @@ def _is_loopback_bind(env_map: dict[str, str]) -> tuple[bool, str]:
     return False, bind_raw
 
 
+def _classify_safe_probe_error(status: int | None, err: str | None) -> str:
+    """Map HTTP/network errors to fixed non-sensitive reason tokens (never echoes URLs or keys)."""
+    if err is not None:
+        low = str(err).lower()
+        if "timeout" in low or "timed out" in low:
+            return "timeout"
+        if "redirect" in low:
+            return "redirect_blocked"
+        if "refused" in low or "reset" in low or "unreachable" in low or "connect" in low:
+            return "connection_error"
+        return "request_failed"
+    if isinstance(status, int) and 100 <= status <= 599:
+        return f"HTTP {status}"
+    return "request_failed"
+
+
 def check_active_streams_and_imports(
     env_map: dict[str, str],
     running_services: set[str],
@@ -517,19 +533,15 @@ def check_active_streams_and_imports(
                 allow_redirects=False,
                 disable_proxy=True,
             )
-            if err is not None:
-                return None, sanitize_text(err)
-            if st != 200:
-                return None, f"HTTP {st}"
+            if err is not None or st != 200:
+                return None, _classify_safe_probe_error(st, err)
             try:
                 return json.loads(body), ""
             except json.JSONDecodeError:
-                return None, "invalid JSON response"
+                return None, "invalid_json"
         st, obj, err = client.request("GET", url, headers=headers, timeout=timeout, max_retries=0)
-        if err is not None:
-            return None, sanitize_text(err)
-        if st != 200:
-            return None, f"HTTP {st}"
+        if err is not None or st != 200:
+            return None, _classify_safe_probe_error(st, err)
         return obj, ""
 
     # Jellyfin active streams

@@ -108,7 +108,8 @@ jobs:
           export COMPOSE_PROJECT_NAME="bp-web-apply-ci"
           python3 "$ISO/scripts/web_panel.py" --enable-apply --host 127.0.0.1 --port 18790 2>"$ISO/panel.log" &
           PANEL_PID=$!
-          trap 'kill "$PANEL_PID" 2>/dev/null || true; if [ -f "$ISO/.env" ]; then COMPOSE_PROJECT_NAME=bp-web-apply-ci docker compose -f "$ISO/docker-compose.yml" --env-file "$ISO/.env" down -v --remove-orphans || true; fi; rm -rf "$ISO"' EXIT
+          E2E_OK=0
+          trap 'RC=$?; kill "$PANEL_PID" 2>/dev/null || true; if [ -f "$ISO/.env" ]; then if [ "$E2E_OK" != "1" ]; then COMPOSE_PROJECT_NAME=bp-web-apply-ci docker compose -f "$ISO/docker-compose.yml" --env-file "$ISO/.env" ps --all || true; COMPOSE_PROJECT_NAME=bp-web-apply-ci docker compose -f "$ISO/docker-compose.yml" --env-file "$ISO/.env" logs --tail 40 || true; fi; COMPOSE_PROJECT_NAME=bp-web-apply-ci docker compose -f "$ISO/docker-compose.yml" --env-file "$ISO/.env" down -v --remove-orphans || true; fi; rm -rf "$ISO"; exit "$RC"' EXIT
           sleep 2
           python3 - "$ISO" "$TOKEN" <<'PY'
           import http.client, json, os, stat, subprocess, sys
@@ -167,3 +168,4 @@ jobs:
           assert token not in (iso / "panel.log").read_text(encoding="utf-8")
           print("WEB_PANEL_APPLY_START_E2E_OK (0600 files, only jellyfin started, 0 token leaks)")
           PY
+          E2E_OK=1

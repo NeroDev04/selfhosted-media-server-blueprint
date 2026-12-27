@@ -1384,7 +1384,8 @@ def start_stack(
         }
 
     if cp.returncode != 0:
-        detail = sanitize_text((cp.stderr or cp.stdout or "").strip())[:300]
+        combined = (cp.stderr or cp.stdout or "").strip()
+        detail = sanitize_text(combined)[-500:]
         return {
             "started": False,
             "skipped": False,

@@ -31,6 +31,7 @@
    - `scripts/backup_configs.sh` excludes `.env` by default (`BACKUP_INCLUDE_ENV=false`).
    - `scripts/setup_wizard.py` never prompts for or writes real secrets.
    - `scripts/install.py` / `scripts/toolkit/installer_core.py` reject secret keys in installer config/state files, never print or log secret values, refuse to overwrite existing `.env` or write to symlinks without explicit `--allow-overwrite` (creating a `0600` backup and keeping existing local secret values verbatim), require explicit confirmation for risky/destructive options, and never call `sudo`, touch firewall rules, run remote scripts, or start containers automatically (optional `--start-stack` / interactive prompt defaults strictly to NO and checks Docker, Compose config, mount canaries, and required local secret presence without printing values before starting only the selected stack).
+   - `scripts/web_panel.py` (Phase 1) is strictly **read-only / plan-only** and loopback-only (`127.0.0.1` / `::1`): enforces constant-time token auth (`PANEL_AUTH_TOKEN` or ephemeral stderr token; rejected in query strings), `HttpOnly; SameSite=Strict` cookies + `X-CSRF-Token`, strict `Host`/`Origin`/`Sec-Fetch-Site` checks, strict CSP (zero inline code, zero external CDNs), 64 KiB JSON body cap, static file allowlist, secret/path redaction, and exposes zero apply/start/stop/delete/update/shell/Docker-socket endpoints.
 
 ## Risks of Optional Profiles (Read Before Enabling)
 

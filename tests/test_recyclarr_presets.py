@@ -162,6 +162,161 @@ class RecyclarrPresetsTests(unittest.TestCase):
             self.assertIn("TRaSH-Profil-Generator", cp_h.stdout)
             self.assertIn("DRY-RUN", cp_h.stdout)
 
+    def test_alternative_profile_variants_and_honest_fallbacks(self) -> None:
+        sel_de4k, w_de4k = rp.select_profiles(
+            services=["radarr", "sonarr"],
+            profile_lang="de",
+            resolution="4k",
+            storage_tier="balanced",
+            profile_variant="alternative",
+        )
+        self.assertEqual(w_de4k, [])
+        self.assertEqual(sel_de4k[0]["trash_id"], "425da1ba30711b55d2eb371437ec98d7")
+        self.assertEqual(sel_de4k[0]["profile_variant"], "alternative")
+        self.assertEqual(sel_de4k[1]["trash_id"], "7324309a7d1e10dc0dc2cea6c70ed852")
+        self.assertEqual(sel_de4k[1]["profile_variant"], "alternative")
+
+        sel_en, w_en = rp.select_profiles(
+            services=["radarr", "sonarr"],
+            profile_lang="en",
+            resolution="4k",
+            storage_tier="balanced",
+            profile_variant="alternative",
+        )
+        self.assertEqual(sel_en[0]["trash_id"], "64fb5f9858489bdac2af690e27c8f42f")
+        self.assertEqual(sel_en[0]["profile_variant"], "standard")
+        self.assertEqual(len(w_en), 1)
+        self.assertIn("No official TRaSH '(Alternative)'", w_en[0])
+        self.assertEqual(sel_en[1]["trash_id"], "dfa5eaae7894077ad6449169b6eb03e0")
+        self.assertEqual(sel_en[1]["profile_variant"], "alternative")
+
+        sel_en1080, w_en1080 = rp.select_profiles(
+            services=["sonarr"],
+            profile_lang="en",
+            resolution="1080p",
+            storage_tier="balanced",
+            profile_variant="alternative",
+        )
+        self.assertEqual(w_en1080, [])
+        self.assertEqual(sel_en1080[0]["trash_id"], "9d142234e45d6143785ac55f5a9e8dc9")
+
+        sel_de1080, w_de1080 = rp.select_profiles(
+            services=["radarr", "sonarr"],
+            profile_lang="de",
+            resolution="1080p",
+            storage_tier="balanced",
+            profile_variant="alternative",
+        )
+        self.assertEqual(len(w_de1080), 2)
+        self.assertEqual(sel_de1080[0]["trash_id"], "2b90e905c99490edc7c7a5787443748b")
+        self.assertEqual(sel_de1080[1]["trash_id"], "dca7e5e9e99c703bcbdaaa471dd40e98")
+
+    def test_audio_codec_hdr_tuning_groups_and_default_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "recyclarr.yml"
+            base = rp.run_generator(
+                services=["radarr", "sonarr"],
+                profile_lang="de",
+                resolution="4k",
+                storage_tier="balanced",
+                output_path=out,
+                apply=False,
+            )
+            self.assertNotIn("custom_format_groups:", base["yaml_preview"])
+            self.assertEqual(base["profile_variant"], "standard")
+            self.assertEqual(base["audio_tier"], "default")
+            self.assertEqual(base["codec_pref"], "default")
+            self.assertFalse(base["exclude_dv_no_hdr"])
+
+            tuned = rp.run_generator(
+                services=["radarr", "sonarr"],
+                profile_lang="de",
+                resolution="4k",
+                storage_tier="balanced",
+                profile_variant="alternative",
+                audio_tier="compatible",
+                codec_pref="allow-x265",
+                exclude_dv_no_hdr=True,
+                output_path=out,
+                apply=False,
+            )
+            self.assertNotEqual(base["plan_sha256"], tuned["plan_sha256"])
+            yml = tuned["yaml_preview"]
+            self.assertIn("custom_format_groups:", yml)
+            self.assertIn("delete_old_custom_formats: false", yml)
+            self.assertIn("allowed: false", yml)
+            self.assertIn("enabled: false", yml)
+            # Radarr DE 4K alt skips Audio Formats + Golden Rule UHD, adds DV (w/o HDR fallback)
+            self.assertIn("- 9d5acd8f1da78dfbae788182f7605200", yml)
+            self.assertIn("- ff204bbcecdd487d1cefcefdbf0c278d", yml)
+            self.assertIn("- trash_id: 7fc2751eef7e6bdc70b74136e5e35c76", yml)
+            # Sonarr DE 4K alt skips Golden Rule UHD, adds DV (w/o HDR fallback), warns audio no-op
+            self.assertIn("- e3f37512790f00d0e89e54fe5e790d1c", yml)
+            self.assertIn("- trash_id: d776a1ea912a117d66d83b880ff2055d", yml)
+            self.assertTrue(any("not enabled by default" in w for w in tuned["warnings"]))
+
+            hq_en = rp.run_generator(
+                services=["sonarr"],
+                profile_lang="en",
+                resolution="4k",
+                profile_variant="alternative",
+                audio_tier="hq",
+                output_path=out,
+                apply=False,
+            )
+            self.assertIn("- trash_id: e9a1944a254e6f8a9da63083f7ae15cb", hq_en["yaml_preview"])
+            self.assertEqual(hq_en["warnings"], [])
+
+            hd_warn = rp.run_generator(
+                services=["radarr"],
+                profile_lang="en",
+                resolution="1080p",
+                audio_tier="hq",
+                exclude_dv_no_hdr=True,
+                output_path=out,
+                apply=False,
+            )
+            self.assertNotIn("custom_format_groups:", hd_warn["yaml_preview"])
+            self.assertTrue(any("does not attach '[Audio] Audio Formats'" in w for w in hd_warn["warnings"]))
+            self.assertTrue(any("only applies to 4K/UHD" in w for w in hd_warn["warnings"]))
+
+    def test_cli_tuning_flags_json_and_de_human(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "recyclarr.yml"
+            cmd = [
+                sys.executable,
+                str(SCRIPTS / "recyclarr_presets.py"),
+                "--output",
+                str(out),
+                "--services",
+                "radarr,sonarr",
+                "--profile-lang",
+                "de",
+                "--resolution",
+                "4k",
+                "--profile-variant",
+                "alternative",
+                "--audio-tier",
+                "compatible",
+                "--codec-pref",
+                "allow-x265",
+                "--exclude-dv-no-hdr",
+            ]
+            cp_en = subprocess.run(cmd + ["--lang", "en", "--json"], text=True, capture_output=True, check=True, timeout=15)
+            cp_de = subprocess.run(cmd + ["--lang", "de", "--json"], text=True, capture_output=True, check=True, timeout=15)
+            parsed_en = json.loads(cp_en.stdout)
+            self.assertEqual(parsed_en, json.loads(cp_de.stdout))
+            self.assertEqual(parsed_en["profile_variant"], "alternative")
+            self.assertEqual(parsed_en["audio_tier"], "compatible")
+            self.assertEqual(parsed_en["codec_pref"], "allow-x265")
+            self.assertTrue(parsed_en["exclude_dv_no_hdr"])
+
+            cp_h = subprocess.run(cmd + ["--lang", "de", "--human"], text=True, capture_output=True, check=True, timeout=15)
+            self.assertIn("Feintuning:", cp_h.stdout)
+            self.assertIn("Variante=alternative", cp_h.stdout)
+            self.assertIn("Audio=compatible", cp_h.stdout)
+            self.assertIn("Codec=allow-x265", cp_h.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

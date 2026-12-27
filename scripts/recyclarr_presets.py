@@ -36,9 +36,45 @@ from toolkit.http_client import sanitize_text  # noqa: E402
 SUPPORTED_RECYCLARR_MAJOR = 9
 RECYCLARR_SCHEMA_URL = "https://schemas.recyclarr.dev/v9/config-schema.json"
 RESOLUTIONS: tuple[str, ...] = ("1080p", "4k")
+PROFILE_VARIANTS: tuple[str, ...] = ("standard", "alternative")
 STORAGE_TIERS: tuple[str, ...] = ("compact", "balanced", "performance")
+AUDIO_TIERS: tuple[str, ...] = ("default", "compatible", "hq")
+CODEC_PREFS: tuple[str, ...] = ("default", "allow-x265")
 PROFILE_LANGS: tuple[str, ...] = ("en", "de")
 SUPPORTED_SERVICES: tuple[str, ...] = ("radarr", "sonarr")
+
+# Official TRaSH Guides custom-format-group `trash_id`s verified live via
+# `ghcr.io/recyclarr/recyclarr:9.1.0 list custom-format-groups <service> --details`.
+# Reference IDs only — zero bundled third-party YAML bodies or CF regexes.
+CF_GROUP_IDS: dict[str, dict[str, str]] = {
+    "radarr": {
+        "audio_formats": "9d5acd8f1da78dfbae788182f7605200",        # [Audio] Audio Formats
+        "golden_rule_hd": "f8bf8eab4617f12dfdbd16303d8da245",       # [Optional] Golden Rule HD (x265 HD)
+        "golden_rule_uhd": "ff204bbcecdd487d1cefcefdbf0c278d",      # [Optional] Golden Rule UHD (x265 no HDR/DV)
+        "dv_no_hdr_fallback": "7fc2751eef7e6bdc70b74136e5e35c76",   # [HDR Formats] DV (w/o HDR fallback)
+    },
+    "sonarr": {
+        "audio_formats": "e9a1944a254e6f8a9da63083f7ae15cb",        # [Audio] Audio Formats
+        "golden_rule_hd": "158188097a58d7687dee647e04af0da3",       # [Optional] Golden Rule HD (x265 HD)
+        "golden_rule_uhd": "e3f37512790f00d0e89e54fe5e790d1c",      # [Optional] Golden Rule UHD (x265 no HDR/DV)
+        "dv_no_hdr_fallback": "d776a1ea912a117d66d83b880ff2055d",   # [HDR Formats] DV (w/o HDR fallback)
+    },
+}
+
+# Verified attachment mode of `[Audio] Audio Formats` per profile instance in `recyclarr:9.1.0`.
+AUDIO_FORMATS_DEFAULT_INSTANCES: frozenset[str] = frozenset(
+    {
+        "uhd-bluray-web",
+        "radarr-german-uhd-bluray-web",
+        "radarr-german-uhd-bluray-web-alternative",
+    }
+)
+AUDIO_FORMATS_OPTIONAL_INSTANCES: frozenset[str] = frozenset(
+    {
+        "sonarr-web-1080p-alternative",
+        "sonarr-web-2160p-alternative",
+    }
+)
 
 # Official TRaSH Guides quality profile `trash_id`s verified live via `recyclarr:9.1.0 list quality-profiles`.
 # Reference only — no third-party YAML bodies or custom-format rules are bundled.
@@ -80,17 +116,35 @@ TRASH_PROFILES: dict[tuple[str, str, str], dict[str, str]] = {
         "instance": "radarr-german-uhd-bluray-web",
         "url": "https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#german-uhd-bluray-web",
     },
+    ("radarr", "de", "4k-alt"): {
+        "trash_id": "425da1ba30711b55d2eb371437ec98d7",
+        "name": "[German] UHD Bluray + WEB (Alternative)",
+        "instance": "radarr-german-uhd-bluray-web-alternative",
+        "url": "https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#german-uhd-bluray-web",
+    },
     ("sonarr", "en", "1080p"): {
         "trash_id": "72dae194fc92bf828f32cde7744e51a1",
         "name": "WEB-1080p",
         "instance": "sonarr-web-1080p",
         "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#web-1080p",
     },
+    ("sonarr", "en", "1080p-alt"): {
+        "trash_id": "9d142234e45d6143785ac55f5a9e8dc9",
+        "name": "WEB-1080p (Alternative)",
+        "instance": "sonarr-web-1080p-alternative",
+        "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#web-1080p-alternative",
+    },
     ("sonarr", "en", "4k"): {
         "trash_id": "d1498e7d189fbe6c7110ceaabb7473e6",
         "name": "WEB-2160p",
         "instance": "sonarr-web-2160p",
         "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#web-2160p",
+    },
+    ("sonarr", "en", "4k-alt"): {
+        "trash_id": "dfa5eaae7894077ad6449169b6eb03e0",
+        "name": "WEB-2160p (Alternative)",
+        "instance": "sonarr-web-2160p-alternative",
+        "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#web-2160p-alternative",
     },
     ("sonarr", "de", "1080p"): {
         "trash_id": "dca7e5e9e99c703bcbdaaa471dd40e98",
@@ -102,6 +156,12 @@ TRASH_PROFILES: dict[tuple[str, str, str], dict[str, str]] = {
         "trash_id": "3b0fa37fddaaefc931b75f2889d4b4f5",
         "name": "[German] UHD Bluray + WEB",
         "instance": "sonarr-german-uhd-bluray-web",
+        "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#german-uhd-bluray-web",
+    },
+    ("sonarr", "de", "4k-alt"): {
+        "trash_id": "7324309a7d1e10dc0dc2cea6c70ed852",
+        "name": "[German] UHD Bluray + WEB (Alternative)",
+        "instance": "sonarr-german-uhd-bluray-web-alternative",
         "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#german-uhd-bluray-web",
     },
 }
@@ -128,6 +188,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "err_exists": "Refusing to overwrite existing recyclarr.yml without --allow-overwrite.",
         "warn_missing_key": "{env_key} is empty/missing in the inspected .env (value withheld). Set it locally before running Recyclarr.",
         "warn_de_compact": "German TRaSH profiles do not publish WEB-only variants; selected Bluray + WEB profile for storage tier 'compact'.",
+        "warn_no_alternative": "No official TRaSH '(Alternative)' profile exists for {service}/{profile_lang}/{resolution}; kept standard profile '{name}'.",
+        "warn_audio_compat_noop": "[Audio] Audio Formats is not enabled by default on '{name}'; compatible audio tier requires no extra skip.",
+        "warn_audio_hq_already_default": "[Audio] Audio Formats is already enabled by default on '{name}'; no extra add needed.",
+        "warn_audio_hq_unsupported": "TRaSH Guides does not attach '[Audio] Audio Formats' to '{name}' in Recyclarr 9.x; leaving audio scoring unchanged.",
+        "warn_dv_hd_noop": "--exclude-dv-no-hdr only applies to 4K/UHD profiles; skipped for 1080p profile '{name}'.",
+        "tuning_line": "Tuning:      variant={variant}  audio={audio}  codec={codec}  exclude_dv_no_hdr={dv}",
     },
     "de": {
         "title": "=== Blueprint Recyclarr-v9-TRaSH-Profil-Generator ===",
@@ -150,6 +216,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "err_exists": "Überschreiben einer bestehenden recyclarr.yml ohne --allow-overwrite verweigert.",
         "warn_missing_key": "{env_key} fehlt oder ist leer in der geprüften .env (Wert verborgen). Lokal vor Recyclarr-Start setzen.",
         "warn_de_compact": "Für deutsche TRaSH-Profile existiert keine WEB-only-Variante; bei Speicherstufe 'compact' wurde Bluray + WEB gewählt.",
+        "warn_no_alternative": "Für {service}/{profile_lang}/{resolution} existiert kein offizielles TRaSH-'(Alternative)'-Profil; Standardprofil '{name}' beibehalten.",
+        "warn_audio_compat_noop": "[Audio] Audio Formats ist in '{name}' standardmäßig nicht aktiv; kompatible Audiostufe erfordert keinen zusätzlichen Skip.",
+        "warn_audio_hq_already_default": "[Audio] Audio Formats ist in '{name}' bereits standardmäßig aktiv; kein zusätzliches Add nötig.",
+        "warn_audio_hq_unsupported": "TRaSH Guides verknüpft '[Audio] Audio Formats' in Recyclarr 9.x nicht mit '{name}'; Audio-Scoring bleibt unverändert.",
+        "warn_dv_hd_noop": "--exclude-dv-no-hdr gilt nur für 4K-/UHD-Profile; für 1080p-Profil '{name}' übersprungen.",
+        "tuning_line": "Feintuning:  Variante={variant}  Audio={audio}  Codec={codec}  ohne_DV_Fallback={dv}",
     },
 }
 
@@ -166,6 +238,7 @@ def select_profiles(
     profile_lang: str,
     resolution: str,
     storage_tier: str,
+    profile_variant: str = "standard",
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Resolve official TRaSH Guides profile references for the requested options."""
     if profile_lang not in PROFILE_LANGS:
@@ -174,6 +247,8 @@ def select_profiles(
         raise ValueError(f"Unsupported resolution (allowed: {', '.join(RESOLUTIONS)}).")
     if storage_tier not in STORAGE_TIERS:
         raise ValueError(f"Unsupported storage tier (allowed: {', '.join(STORAGE_TIERS)}).")
+    if profile_variant not in PROFILE_VARIANTS:
+        raise ValueError(f"Unsupported profile variant (allowed: {', '.join(PROFILE_VARIANTS)}).")
     clean_svcs: list[str] = []
     for raw in services:
         s = raw.strip().lower()
@@ -192,10 +267,87 @@ def select_profiles(
         warnings.append(_msg("warn_de_compact", "en"))
 
     for svc in clean_svcs:
-        variant = f"{resolution}-compact" if (svc == "radarr" and profile_lang == "en" and storage_tier == "compact") else resolution
-        meta = TRASH_PROFILES[(svc, profile_lang, variant)]
-        selected.append({"service": svc, "profile_lang": profile_lang, "resolution": resolution, "storage_tier": storage_tier, **meta})
+        base_variant = f"{resolution}-compact" if (svc == "radarr" and profile_lang == "en" and storage_tier == "compact") else resolution
+        chosen_variant = base_variant
+        if profile_variant == "alternative":
+            alt_key = (svc, profile_lang, f"{resolution}-alt")
+            if alt_key in TRASH_PROFILES:
+                chosen_variant = f"{resolution}-alt"
+            else:
+                fallback_meta = TRASH_PROFILES[(svc, profile_lang, base_variant)]
+                warnings.append(
+                    _msg(
+                        "warn_no_alternative",
+                        "en",
+                        service=svc,
+                        profile_lang=profile_lang,
+                        resolution=resolution,
+                        name=fallback_meta["name"],
+                    )
+                )
+        meta = TRASH_PROFILES[(svc, profile_lang, chosen_variant)]
+        effective_variant = "alternative" if chosen_variant.endswith("-alt") else "standard"
+        selected.append(
+            {
+                "service": svc,
+                "profile_lang": profile_lang,
+                "resolution": resolution,
+                "storage_tier": storage_tier,
+                "profile_variant": effective_variant,
+                **meta,
+            }
+        )
     return selected, warnings
+
+
+def resolve_cf_group_tuning(
+    item: dict[str, str],
+    *,
+    audio_tier: str = "default",
+    codec_pref: str = "default",
+    exclude_dv_no_hdr: bool = False,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+    """Return ``(add_groups, skip_groups, warnings)`` using verified Recyclarr v9 group IDs."""
+    if audio_tier not in AUDIO_TIERS:
+        raise ValueError(f"Unsupported audio tier (allowed: {', '.join(AUDIO_TIERS)}).")
+    if codec_pref not in CODEC_PREFS:
+        raise ValueError(f"Unsupported codec preference (allowed: {', '.join(CODEC_PREFS)}).")
+
+    svc = item["service"]
+    inst = item["instance"]
+    res = item["resolution"]
+    name = item["name"]
+    groups = CF_GROUP_IDS[svc]
+    add_groups: list[tuple[str, str]] = []
+    skip_groups: list[tuple[str, str]] = []
+    warnings: list[str] = []
+
+    if audio_tier == "compatible":
+        if inst in AUDIO_FORMATS_DEFAULT_INSTANCES:
+            skip_groups.append((groups["audio_formats"], "[Audio] Audio Formats"))
+        else:
+            warnings.append(_msg("warn_audio_compat_noop", "en", name=name))
+    elif audio_tier == "hq":
+        if inst in AUDIO_FORMATS_OPTIONAL_INSTANCES:
+            add_groups.append((groups["audio_formats"], "[Audio] Audio Formats"))
+        elif inst in AUDIO_FORMATS_DEFAULT_INSTANCES:
+            warnings.append(_msg("warn_audio_hq_already_default", "en", name=name))
+        else:
+            warnings.append(_msg("warn_audio_hq_unsupported", "en", name=name))
+
+    if codec_pref == "allow-x265":
+        if res == "4k":
+            skip_groups.append((groups["golden_rule_uhd"], "[Optional] Golden Rule UHD"))
+        else:
+            skip_groups.append((groups["golden_rule_hd"], "[Optional] Golden Rule HD"))
+
+    if exclude_dv_no_hdr:
+        if res == "4k":
+            add_groups.append((groups["dv_no_hdr_fallback"], "[HDR Formats] DV (w/o HDR fallback)"))
+        else:
+            warnings.append(_msg("warn_dv_hd_noop", "en", name=name))
+
+    return add_groups, skip_groups, warnings
 
 
 def render_recyclarr_yaml(
@@ -203,6 +355,9 @@ def render_recyclarr_yaml(
     *,
     allow_upgrades: bool = False,
     allow_reset_scores: bool = False,
+    audio_tier: str = "default",
+    codec_pref: str = "default",
+    exclude_dv_no_hdr: bool = False,
 ) -> str:
     """Render minimal Recyclarr v9 YAML referencing official TRaSH `trash_id`s only."""
     lines: list[str] = [
@@ -221,6 +376,12 @@ def render_recyclarr_yaml(
         q_type = "movie" if svc == "radarr" else "series"
         lines.append(f"{svc}:")
         for item in items:
+            add_groups, skip_groups, _ = resolve_cf_group_tuning(
+                item,
+                audio_tier=audio_tier,
+                codec_pref=codec_pref,
+                exclude_dv_no_hdr=exclude_dv_no_hdr,
+            )
             lines.extend(
                 [
                     f"  {item['instance']}:",
@@ -236,9 +397,19 @@ def render_recyclarr_yaml(
                     f"          allowed: {'true' if allow_upgrades else 'false'}",
                     "        reset_unmatched_scores:",
                     f"          enabled: {'true' if allow_reset_scores else 'false'}",
-                    "",
                 ]
             )
+            if add_groups or skip_groups:
+                lines.append("    custom_format_groups:")
+                if add_groups:
+                    lines.append("      add:")
+                    for gid, label in add_groups:
+                        lines.append(f"        - trash_id: {gid}  # {label}")
+                if skip_groups:
+                    lines.append("      skip:")
+                    for gid, label in skip_groups:
+                        lines.append(f"        - {gid}  # {label}")
+            lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -269,6 +440,10 @@ def compute_plan_sha256(
     allow_upgrades: bool,
     allow_reset_scores: bool,
     recyclarr_major: int,
+    profile_variant: str = "standard",
+    audio_tier: str = "default",
+    codec_pref: str = "default",
+    exclude_dv_no_hdr: bool = False,
 ) -> str:
     canonical = {
         "schema_version": 1,
@@ -277,6 +452,10 @@ def compute_plan_sha256(
         "profile_lang": profile_lang,
         "resolution": resolution,
         "storage_tier": storage_tier,
+        "profile_variant": profile_variant,
+        "audio_tier": audio_tier,
+        "codec_pref": codec_pref,
+        "exclude_dv_no_hdr": bool(exclude_dv_no_hdr),
         "allow_upgrades": bool(allow_upgrades),
         "allow_reset_scores": bool(allow_reset_scores),
         "target_exists": bool(target_exists),
@@ -292,6 +471,10 @@ def run_generator(
     profile_lang: str = "en",
     resolution: str = "1080p",
     storage_tier: str = "balanced",
+    profile_variant: str = "standard",
+    audio_tier: str = "default",
+    codec_pref: str = "default",
+    exclude_dv_no_hdr: bool = False,
     output_path: Path,
     backup_path: Path | None = None,
     env_file: Path | None = None,
@@ -344,11 +527,23 @@ def run_generator(
         profile_lang=profile_lang,
         resolution=resolution,
         storage_tier=storage_tier,
+        profile_variant=profile_variant,
     )
+    for item in selected:
+        _, _, tune_warnings = resolve_cf_group_tuning(
+            item,
+            audio_tier=audio_tier,
+            codec_pref=codec_pref,
+            exclude_dv_no_hdr=exclude_dv_no_hdr,
+        )
+        warnings.extend(tune_warnings)
     yaml_text = render_recyclarr_yaml(
         selected,
         allow_upgrades=allow_upgrades,
         allow_reset_scores=allow_reset_scores,
+        audio_tier=audio_tier,
+        codec_pref=codec_pref,
+        exclude_dv_no_hdr=exclude_dv_no_hdr,
     )
 
     presence = _read_env_key_presence(env_file)
@@ -368,6 +563,10 @@ def run_generator(
         profile_lang=profile_lang,
         resolution=resolution,
         storage_tier=storage_tier,
+        profile_variant=profile_variant,
+        audio_tier=audio_tier,
+        codec_pref=codec_pref,
+        exclude_dv_no_hdr=exclude_dv_no_hdr,
         allow_upgrades=allow_upgrades,
         allow_reset_scores=allow_reset_scores,
         recyclarr_major=recyclarr_major,
@@ -388,6 +587,10 @@ def run_generator(
         "schema_url": RECYCLARR_SCHEMA_URL,
         "output_path": str(output_path),
         "plan_sha256": plan_sha,
+        "profile_variant": profile_variant,
+        "audio_tier": audio_tier,
+        "codec_pref": codec_pref,
+        "exclude_dv_no_hdr": bool(exclude_dv_no_hdr),
         "allow_upgrades": bool(allow_upgrades),
         "allow_reset_scores": bool(allow_reset_scores),
         "delete_old_custom_formats": False,
@@ -447,6 +650,17 @@ def _print_human(report: dict[str, Any], *, lang: str) -> None:
     print(_msg("status", lang, status=report.get("status", "unknown")))
     if report.get("plan_sha256"):
         print(_msg("plan_hash", lang, sha=report["plan_sha256"]))
+    if report.get("profile_variant"):
+        print(
+            _msg(
+                "tuning_line",
+                lang,
+                variant=report.get("profile_variant", "standard"),
+                audio=report.get("audio_tier", "default"),
+                codec=report.get("codec_pref", "default"),
+                dv="true" if report.get("exclude_dv_no_hdr") else "false",
+            )
+        )
     if report.get("output_path"):
         print(_msg("output", lang, path=report["output_path"]))
     if report.get("backup_saved"):
@@ -478,7 +692,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--services", default="radarr,sonarr", help="Comma-separated services (radarr,sonarr).")
     parser.add_argument("--profile-lang", choices=PROFILE_LANGS, default="en", help="TRaSH profile language (en or de).")
     parser.add_argument("--resolution", choices=RESOLUTIONS, default="1080p", help="Target resolution (1080p or 4k).")
+    parser.add_argument("--profile-variant", choices=PROFILE_VARIANTS, default="standard", help="Profile variant (standard or official TRaSH alternative where published).")
     parser.add_argument("--storage-tier", choices=STORAGE_TIERS, default="balanced", help="Storage preference (compact prefers WEB-only on EN Radarr).")
+    parser.add_argument("--audio-tier", choices=AUDIO_TIERS, default="default", help="Hardware-neutral audio scoring: default (TRaSH profile default), compatible (skip lossless/Atmos group where default), or hq (add Audio Formats where optional).")
+    parser.add_argument("--codec-pref", choices=CODEC_PREFS, default="default", help="Codec preference: default (keep TRaSH Golden Rule) or allow-x265 (skip Golden Rule x265 penalty group).")
+    parser.add_argument("--exclude-dv-no-hdr", action="store_true", help="Opt-in (4K only): add '[HDR Formats] DV (w/o HDR fallback)' group.")
     parser.add_argument("--output", type=Path, default=Path("runtime/config/recyclarr/recyclarr.yml"), help="Target recyclarr.yml path.")
     parser.add_argument("--backup-file", type=Path, default=None, help="Pre-overwrite 0600 backup path (default: <output>.bak).")
     parser.add_argument("--env-file", type=Path, default=None, help="Optional .env file to check API key presence only (never reads/prints values).")
@@ -502,6 +720,10 @@ def main(argv: list[str] | None = None) -> int:
             profile_lang=args.profile_lang,
             resolution=args.resolution,
             storage_tier=args.storage_tier,
+            profile_variant=args.profile_variant,
+            audio_tier=args.audio_tier,
+            codec_pref=args.codec_pref,
+            exclude_dv_no_hdr=bool(args.exclude_dv_no_hdr),
             output_path=args.output,
             backup_path=args.backup_file,
             env_file=args.env_file,

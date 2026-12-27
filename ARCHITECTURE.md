@@ -27,6 +27,7 @@ scripts/
   bootstrap_stack.py              Optional local API wiring helper v2 (dry-run default, no indexers, O_NOFOLLOW key discovery)
   update_stack.py                 Controlled digest-pinned CLI updater (dry-run default, verified backup, --no-deps, rollback guide)
   jellyfin_config.py              Optional Jellyfin branding/CSS/dashboard configurator (plan hash + snapshot)
+  recyclarr_presets.py            Optional Recyclarr v9 TRaSH profile-ID reference generator (dry-run, hash-bound apply)
   media_sync.py                   Modular media management daemon (dry-run default, graceful throttle/pause restore)
   season_quarantine.py            CLI for reversible season quarantine restore/resume/hash-gated purge (dry-run default)
   require_mount_entrypoint.sh     Fail-closed mount & canary guard

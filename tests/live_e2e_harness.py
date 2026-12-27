@@ -338,8 +338,9 @@ def main() -> int:
         assert app1_json["ok"] and not app1_json["dry_run"] and app1_json["preset_backup_saved"], app1_json
         assert fresh_bk.is_file() and (os.stat(fresh_bk).st_mode & 0o777) == 0o600
         _assert_no_secrets(fresh_bk.read_text(encoding="utf-8"), all_secrets, "fresh preset backup")
-        created = [a for a in app1_json["actions"] if a["status"] == "created"]
-        assert len(created) == 12, f"Expected 12 created link actions on FIRST apply, got {len(created)}: {app1_json}"
+        created_links = [a for a in app1_json["actions"] if a["kind"] != "preset" and a["status"] == "created"]
+        assert len(created_links) == 12, f"Expected 12 created link actions on FIRST apply, got {len(created_links)}: {app1_json}"
+        assert {a["service"] for a in app1_json["actions"] if a["kind"] == "download_client" and a["status"] == "created"} == {"radarr", "sonarr"}, app1_json
 
         r_state1 = _snapshot_arr_state("http://127.0.0.1:7878", radarr_key)
         s_state1 = _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key)

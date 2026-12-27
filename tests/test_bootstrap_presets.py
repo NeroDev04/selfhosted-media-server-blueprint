@@ -443,6 +443,44 @@ class BootstrapPresetTests(unittest.TestCase):
         self.assertNotIn(self.rad_key, blob)
         self.assertIn("beibehalten", bootstrap_stack._localize_note("preserved: timeFormat", "de"))
 
+    def test_sabnzbd_boolean_flag_idempotency(self) -> None:
+        fake = _FakeHttpClient()
+        fake.sab_misc["auto_browser"] = True
+        fake.sab_misc["check_new_rel"] = True
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            rep1 = bootstrap_stack.run_bootstrap(
+                {"SABNZBD_API_KEY": self.sab_key},
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"usenet"},
+                preset_profile="conservative",
+                preset_lang="en",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep1["ok"], rep1)
+            # Simulate SABnzbd 5.2.0 returning JSON booleans (False instead of 0)
+            fake.sab_misc["auto_browser"] = False
+            fake.sab_misc["check_new_rel"] = False
+            muts = len(fake.mutations())
+            rep2 = bootstrap_stack.run_bootstrap(
+                {"SABNZBD_API_KEY": self.sab_key},
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"usenet"},
+                preset_profile="conservative",
+                preset_lang="en",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep2["ok"], rep2)
+            self.assertEqual(len(fake.mutations()), muts)
+            statuses = {(a["service"], a["target"]): a["status"] for a in rep2["actions"] if a["kind"] == "preset"}
+            self.assertEqual(statuses[("sabnzbd", "misc")], "exists")
+
 
 if __name__ == "__main__":
     unittest.main()

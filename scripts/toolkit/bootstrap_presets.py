@@ -108,6 +108,15 @@ def validate_preset_options(preset_profile: str, preset_lang: str) -> tuple[str,
     return prof, lang
 
 
+def _sab_val_matches(cur: Any, expected: Any) -> bool:
+    """Compare SABnzbd config values normalizing bool/int flags (e.g. False == 0, True == 1)."""
+    if isinstance(cur, bool):
+        return (1 if cur else 0) == (1 if expected in (True, 1, "1") else 0) if expected in (True, False, 0, 1, "0", "1") else False
+    if isinstance(expected, bool):
+        return (1 if cur in (True, 1, "1") else 0) == (1 if expected else 0) if cur in (True, False, 0, 1, "0", "1") else False
+    return cur == expected or str(cur) == str(expected)
+
+
 def _parse_major_version(raw_version: Any) -> int | None:
     text = str(raw_version or "").strip()
     if not text:
@@ -452,9 +461,9 @@ def plan_and_apply_sabnzbd_presets(
         if key not in SAB_MISC_ALLOWLIST:
             continue
         cur = misc.get(key)
-        if str(cur) == str(target_val):
+        if _sab_val_matches(cur, target_val):
             continue
-        if cur == def_val or str(cur) == str(def_val):
+        if _sab_val_matches(cur, def_val):
             pending_misc[key] = (cur, str(target_val))
         else:
             customized.append(key)

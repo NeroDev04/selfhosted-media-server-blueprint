@@ -519,14 +519,18 @@ def main() -> int:
             s_ui = json.loads(_http_req("GET", "http://127.0.0.1:8989/api/v3/config/ui", headers={"X-Api-Key": sonarr_key})[1])
             sab_misc = json.loads(_http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=misc&output=json&apikey={sab_key}")[1])["config"]["misc"]
             sab_srv = json.loads(_http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=servers&output=json&apikey={sab_key}")[1])["config"].get("servers", [])
+            sab_misc_safe = {
+                k: sab_misc.get(k)
+                for k in ("download_dir", "complete_dir", "auto_browser", "check_new_rel", "language", "host_whitelist")
+            }
             assert r_nm["renameMovies"] is True and r_nm["standardMovieFormat"] == "{Movie CleanTitle} ({Release Year}) [{Quality Full}]", r_nm
             assert r_mm["downloadPropersAndRepacks"] == "doNotPrefer" and r_mm["minimumFreeSpaceWhenImporting"] == 2048 and r_mm["importExtraFiles"] is True, r_mm
             assert s_nm["renameEpisodes"] is True and s_nm["seasonFolderFormat"] == "Season {season:00}", s_nm
             assert s_ui["timeFormat"] == "HH:mm" and s_ui["firstDayOfWeek"] == 1, s_ui
-            assert sab_misc["download_dir"] == "/data/usenet/incomplete" and sab_misc["complete_dir"] == "/data/usenet/complete", sab_misc
-            assert str(sab_misc["auto_browser"]) == "0" and str(sab_misc["check_new_rel"]) == "0" and sab_misc["language"] == "de", sab_misc
-            assert "sabnzbd" in sab_misc["host_whitelist"] and "*" not in sab_misc["host_whitelist"], sab_misc
-            assert sab_srv == [], f"SABnzbd servers must stay empty, got {sab_srv}"
+            assert sab_misc_safe["download_dir"] == "/data/usenet/incomplete" and sab_misc_safe["complete_dir"] == "/data/usenet/complete", sab_misc_safe
+            assert sab_misc_safe["auto_browser"] in (0, False, "0") and sab_misc_safe["check_new_rel"] in (0, False, "0") and sab_misc_safe["language"] == "de", sab_misc_safe
+            assert "sabnzbd" in sab_misc_safe["host_whitelist"] and "*" not in sab_misc_safe["host_whitelist"], sab_misc_safe
+            assert sab_srv == [], f"SABnzbd servers must stay empty, got count={len(sab_srv)}"
 
             # Idempotent re-preview & re-apply => 0 planned / 0 updated
             st_prp2, _, raw_prp2 = _wp_req(

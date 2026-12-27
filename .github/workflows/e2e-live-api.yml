@@ -183,6 +183,139 @@ jobs:
           echo "$SAFE2" | tail -n 25
           test "$RC2" -eq 0
 
+          # 4. Real live sync + API readback + idempotent repeat for DE 4K Alternative + compatible audio + allow-x265 + exclude-dv-no-hdr
+          PLAN_ALT="$(python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 4k --profile-variant alternative --audio-tier compatible --codec-pref allow-x265 --exclude-dv-no-hdr --output "$OUT_YML" --dry-run --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_sha256"])')"
+          python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 4k --profile-variant alternative --audio-tier compatible --codec-pref allow-x265 --exclude-dv-no-hdr --output "$OUT_YML" --allow-overwrite --apply --confirm-plan "$PLAN_ALT" --json >/dev/null
+          "${COMPOSE[@]}" restart recyclarr
+          for i in $(seq 1 30); do
+            if "${COMPOSE[@]}" exec -T recyclarr recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          set +e
+          OUT3P="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync --preview 2>&1)"
+          RC3P=$?
+          set -e
+          SAFE3P="${OUT3P//${RADARR_KEY}/***}"; SAFE3P="${SAFE3P//${SONARR_KEY}/***}"; SAFE3P="${SAFE3P//${REC_KEY}/***}"
+          echo "RECYCLARR_DE4K_ALT_PREVIEW_EXIT=${RC3P}"
+          echo "$SAFE3P" | tail -n 25
+          test "$RC3P" -eq 0
+
+          set +e
+          OUT3="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync 2>&1)"
+          RC3=$?
+          set -e
+          SAFE3="${OUT3//${RADARR_KEY}/***}"; SAFE3="${SAFE3//${SONARR_KEY}/***}"; SAFE3="${SAFE3//${REC_KEY}/***}"
+          echo "RECYCLARR_DE4K_ALT_SYNC_EXIT=${RC3}"
+          echo "$SAFE3" | tail -n 25
+          test "$RC3" -eq 0
+
+          SNAP1="$(python3 - "$E2E_ROOT/.env" "$RADARR_KEY" "$SONARR_KEY" <<'PY'
+          import json, sys, urllib.request
+          env_file, rkey, skey = sys.argv[1:4]
+          ports = {"radarr": "7878", "sonarr": "8989"}
+          for line in open(env_file, encoding="utf-8"):
+              if "=" in line and not line.strip().startswith("#"):
+                  k, v = line.split("=", 1)
+                  if k.strip() == "RADARR_PORT" and v.strip(): ports["radarr"] = v.strip()
+                  if k.strip() == "SONARR_PORT" and v.strip(): ports["sonarr"] = v.strip()
+          out = {}
+          for svc, key in (("radarr", rkey), ("sonarr", skey)):
+              def get(path):
+                  req = urllib.request.Request(f"http://127.0.0.1:{ports[svc]}{path}", headers={"X-Api-Key": key})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return json.loads(r.read().decode("utf-8"))
+              qps = get("/api/v3/qualityprofile")
+              cfs = get("/api/v3/customformat")
+              target = [p for p in qps if p.get("name") == "[German] UHD Bluray + WEB (Alternative)"]
+              assert len(target) == 1, f"{svc}: expected 1 alt profile, got {len(target)}"
+              tp = target[0]
+              assert tp.get("upgradeAllowed") is False, f"{svc}: upgradeAllowed must be False"
+              assert tp.get("minFormatScore") == 0, f"{svc}: minFormatScore expected 0, got {tp.get('minFormatScore')}"
+              cf_names = sorted(c["name"] for c in cfs)
+              cf_by_id = {c["id"]: c["name"] for c in cfs}
+              scores = {cf_by_id[fi["format"]]: fi["score"] for fi in tp.get("formatItems", []) if fi.get("format") in cf_by_id}
+              assert "DV (w/o HDR fallback)" in cf_names, f"{svc}: DV (w/o HDR fallback) missing"
+              assert "x265 (no HDR/DV)" not in cf_names, f"{svc}: x265 (no HDR/DV) should be skipped by allow-x265"
+              if svc == "radarr":
+                  assert "TrueHD ATMOS" not in cf_names, "radarr: TrueHD ATMOS should be skipped by compatible"
+                  assert "DTS-HD MA" not in cf_names, "radarr: DTS-HD MA should be skipped by compatible"
+              assert "German DL" in cf_names and "German" in cf_names, f"{svc}: German DL/German CFs missing"
+              out[svc] = {
+                  "profile": tp["name"],
+                  "upgradeAllowed": tp["upgradeAllowed"],
+                  "minFormatScore": tp["minFormatScore"],
+                  "cf_count": len(cf_names),
+                  "german_dl_score": scores.get("German DL"),
+                  "german_score": scores.get("German"),
+                  "dv_no_hdr_score": scores.get("DV (w/o HDR fallback)"),
+              }
+          print(json.dumps(out, sort_keys=True))
+          PY
+          )"
+          echo "RECYCLARR_READBACK_1=${SNAP1}"
+
+          # 5. Idempotent repeat sync + exact readback match
+          set +e
+          OUT4="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync 2>&1)"
+          RC4=$?
+          set -e
+          SAFE4="${OUT4//${RADARR_KEY}/***}"; SAFE4="${SAFE4//${SONARR_KEY}/***}"; SAFE4="${SAFE4//${REC_KEY}/***}"
+          echo "RECYCLARR_DE4K_ALT_REPEAT_EXIT=${RC4}"
+          echo "$SAFE4" | tail -n 20
+          test "$RC4" -eq 0
+
+          SNAP2="$(python3 - "$E2E_ROOT/.env" "$RADARR_KEY" "$SONARR_KEY" <<'PY'
+          import json, sys, urllib.request
+          env_file, rkey, skey = sys.argv[1:4]
+          ports = {"radarr": "7878", "sonarr": "8989"}
+          for line in open(env_file, encoding="utf-8"):
+              if "=" in line and not line.strip().startswith("#"):
+                  k, v = line.split("=", 1)
+                  if k.strip() == "RADARR_PORT" and v.strip(): ports["radarr"] = v.strip()
+                  if k.strip() == "SONARR_PORT" and v.strip(): ports["sonarr"] = v.strip()
+          out = {}
+          for svc, key in (("radarr", rkey), ("sonarr", skey)):
+              def get(path):
+                  req = urllib.request.Request(f"http://127.0.0.1:{ports[svc]}{path}", headers={"X-Api-Key": key})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return json.loads(r.read().decode("utf-8"))
+              qps = get("/api/v3/qualityprofile")
+              cfs = get("/api/v3/customformat")
+              tp = [p for p in qps if p.get("name") == "[German] UHD Bluray + WEB (Alternative)"][0]
+              cf_by_id = {c["id"]: c["name"] for c in cfs}
+              scores = {cf_by_id[fi["format"]]: fi["score"] for fi in tp.get("formatItems", []) if fi.get("format") in cf_by_id}
+              out[svc] = {
+                  "profile": tp["name"],
+                  "upgradeAllowed": tp["upgradeAllowed"],
+                  "minFormatScore": tp["minFormatScore"],
+                  "cf_count": len(cfs),
+                  "german_dl_score": scores.get("German DL"),
+                  "german_score": scores.get("German"),
+                  "dv_no_hdr_score": scores.get("DV (w/o HDR fallback)"),
+              }
+          print(json.dumps(out, sort_keys=True))
+          PY
+          )"
+          echo "RECYCLARR_READBACK_2=${SNAP2}"
+          test "$SNAP1" = "$SNAP2"
+
+          # 6. Preview-validate Sonarr EN 4K Alternative + hq audio (adds optional [Audio] Audio Formats group)
+          PLAN_HQ="$(python3 scripts/recyclarr_presets.py --services sonarr --profile-lang en --resolution 4k --profile-variant alternative --audio-tier hq --output "$OUT_YML" --dry-run --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_sha256"])')"
+          python3 scripts/recyclarr_presets.py --services sonarr --profile-lang en --resolution 4k --profile-variant alternative --audio-tier hq --output "$OUT_YML" --allow-overwrite --apply --confirm-plan "$PLAN_HQ" --json >/dev/null
+          "${COMPOSE[@]}" restart recyclarr
+          for i in $(seq 1 30); do
+            if "${COMPOSE[@]}" exec -T recyclarr recyclarr list quality-profiles sonarr >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          set +e
+          OUT5="$("${COMPOSE[@]}" exec -T recyclarr recyclarr sync --preview 2>&1)"
+          RC5=$?
+          set -e
+          SAFE5="${OUT5//${RADARR_KEY}/***}"; SAFE5="${SAFE5//${SONARR_KEY}/***}"; SAFE5="${SAFE5//${REC_KEY}/***}"
+          echo "RECYCLARR_SONARR_EN4K_HQ_PREVIEW_EXIT=${RC5}"
+          echo "$SAFE5" | tail -n 20
+          test "$RC5" -eq 0
+
       - name: Teardown isolated live API stack
         if: always()
         run: |

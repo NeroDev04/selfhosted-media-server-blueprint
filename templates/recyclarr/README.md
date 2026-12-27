@@ -20,7 +20,28 @@ python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de 
 
 # 2. Write exact reviewed plan (mode 0600; existing files require --allow-overwrite + create 0600 .bak)
 python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 1080p --storage-tier balanced --apply --confirm-plan <PLAN_SHA256>
+
+# 3. Optional tuning (defaults remain unchanged when omitted; official Recyclarr v9 group IDs only)
+#    --profile-variant alternative   # DE 4K Alt (Radarr/Sonarr), EN 1080p/4K Alt (Sonarr); honest fallback otherwise
+#    --audio-tier compatible|hq      # compatible: skip [Audio] Audio Formats where default (Radarr UHD/DE UHD)
+#                                    # hq: add [Audio] Audio Formats where optional (Sonarr EN Alt)
+#    --codec-pref allow-x265         # skip [Optional] Golden Rule HD/UHD x265 penalty group
+#    --exclude-dv-no-hdr             # 4K only: add [HDR Formats] DV (w/o HDR fallback)
+python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 4k \
+  --profile-variant alternative --audio-tier compatible --codec-pref allow-x265 --exclude-dv-no-hdr --lang de --human
 ```
+
+### Optional Tuning Matrix & Honest Limits (Verified on `recyclarr:9.1.0`)
+
+| Option | Behavior | Verified Coverage | Fallback / Limit |
+| :--- | :--- | :--- | :--- |
+| `--profile-variant alternative` | Selects official TRaSH `(Alternative)` profile | Radarr/Sonarr DE 4K; Sonarr EN 1080p & 4K | No official Alt for Radarr EN 1080p/4K or DE 1080p → keeps standard + warning |
+| `--audio-tier compatible` | `custom_format_groups.skip` on `[Audio] Audio Formats` (avoids favoring lossless/Atmos over stereo/DD+/AAC) | Radarr `UHD Bluray + WEB`, `[German] UHD Bluray + WEB` (+ Alt) | Not default on Radarr 1080p / `WEB 2160p` or Sonarr DE/EN standard → no-op + warning |
+| `--audio-tier hq` | `custom_format_groups.add` on `[Audio] Audio Formats` | Sonarr EN `WEB-1080p/2160p (Alternative)` (optional group) | Already default on Radarr UHD/DE UHD; not published for Radarr 1080p / Sonarr DE → warning |
+| `--codec-pref allow-x265` | `custom_format_groups.skip` on `[Optional] Golden Rule HD/UHD` | All Radarr/Sonarr 1080p & 4K profiles | Leaves codec selection unpenalized; does not force x265 |
+| `--exclude-dv-no-hdr` | `custom_format_groups.add` on `[HDR Formats] DV (w/o HDR fallback)` | All Radarr/Sonarr 4K profiles | 1080p profiles skip with warning |
+
+All safety defaults stay unchanged unless explicitly opted in: `upgrade.allowed: false`, `delete_old_custom_formats: false`, `reset_unmatched_scores.enabled: false`, zero indexers/providers, zero embedded keys.
 
 > [!NOTE]
 > **Recyclarr v9.x Server/Sync & Required Local Key:** Starting in v9, Recyclarr runs an internal HTTP server (`recyclarr serve`, **no host port published**). Configure **either** `RECYCLARR_API_KEY` (minimum 32 characters; generate locally with `openssl rand -hex 32`) **or** `RECYCLARR_API_KEY_FILE` (container path to a `0600` key file) in your local `0600` `.env` before starting the `quality-profiles` profile. No default key is supplied, and startup fails closed when missing or shorter than 32 characters.

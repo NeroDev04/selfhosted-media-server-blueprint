@@ -45,6 +45,7 @@ scripts/
   arr_post_import_hook.sh         Opt-in POSIX sh Radarr/Sonarr post-import check (JSONL event log)
   run_tests.sh                    Isolated test & syntax runner
   toolkit/
+    bootstrap_presets.py          Opt-in safe first-run presets for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x (0600 backup, defaults only)
     http_client.py                Stdlib HTTP client, retry/backoff, secret masking
     installer_core.py             Pure stdlib installer engine (schema validation, plan JSON, atomic 0600 apply, flock + recovery journal)
     installer_doctor.py           Strictly read-only CLI doctor (compose ps, mounts, secret presence, local HTTP checks)
@@ -102,7 +103,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Optional Compose services (19 mirrored + Caddy) | **Complete** | `docker-compose.yml` (13 profiles / 20 services), `templates/caddy/` | `test_compose_and_env.py`, `e2e-optional-profiles.yml` (`beszel-agent`, `remote-*` require external keys/tunnels) |
 | Guided setup & hardware auto-sizing | **Complete** | `scripts/install.py`, `scripts/toolkit/installer_core.py`, `scripts/toolkit/installer_schema.json`, `scripts/setup_wizard.py`, `scripts/setup_host.sh` | `test_installer.py`, `test_setup_wizard.py`, `test_scripts.py`, Clean-Host E2E |
 | Local Web Control Panel (plan-only default; opt-in `--enable-apply`) | **Complete** | `scripts/web_panel.py`, `scripts/web_panel_static/` (reuses `installer_schema.json`, `installer_core.py`, `installer_i18n.py`, `bootstrap_stack.py`) | `test_web_panel.py`, `web-panel-apply-e2e`, `e2e-live-api.yml` (loopback, auth, CSRF/Host/Origin, CSP, DE/EN, plan parity, non-mutation default, nonce/`plan_sha256`-gated apply/start/bootstrap; zero stop/down/prune/update/Docker-socket routes) |
-| Automated local API wiring (0 indexers) | **Complete** | `scripts/bootstrap_stack.py` | `test_bootstrap_stack.py`, `live_e2e_harness.py` |
+| Automated local API wiring & opt-in first-run presets (0 indexers / 0 servers) | **Complete** | `scripts/bootstrap_stack.py`, `scripts/toolkit/bootstrap_presets.py` | `test_bootstrap_stack.py`, `test_bootstrap_presets.py`, `test_web_panel.py`, `live_e2e_harness.py` |
 | Live-updated Discord progress cards | **Complete (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`) | `test_live_cards.py` (in-process HTTP contract only; zero real webhooks) |
 | Neutral event/progress cards & dedup | **Complete** | `sync_cards.py`, `notify.py` | `test_media_sync.py`, `test_toolkit.py` |
 | Branded panorama/banner PNG rendering | **Excluded** | Omitted intentionally | Static branded artwork / asset-heavy; replaced by neutral cards |

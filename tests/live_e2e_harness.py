@@ -467,6 +467,103 @@ def main() -> int:
             assert ba2["ok"] and ba2["summary"]["created"] == 0 and ba2["summary"]["planned"] == 0, ba2
             assert wp_env.read_bytes() == wp_env_orig, "2nd web bootstrap apply must NOT modify .env!"
             print("WEB_PANEL_BOOTSTRAP_E2E_OK (preview 2 planned -> apply 2 created -> re-preview/apply 0 changes, .env untouched, 0 secrets)")
+
+            # ---- PART A1.6: Opt-in conservative first-run presets (DE) live E2E via Web Panel ----
+            preset_bk = wp_dir / "bootstrap-presets-backup.json"
+            assert not preset_bk.exists()
+            st_rnm0, body_rnm0 = _http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})
+            assert st_rnm0 == 200 and json.loads(body_rnm0)["renameMovies"] is False, body_rnm0
+
+            st_prp1, _, raw_prp1 = _wp_req(
+                "POST",
+                "/api/bootstrap/preview",
+                {"config": wp_cfg, "discover_keys": True, "preset_profile": "conservative", "preset_lang": "de", "lang": "de"},
+                wp_auth,
+            )
+            _assert_no_secrets(raw_prp1, all_secrets_wp, "web-panel preset preview #1")
+            assert st_prp1 == 200, raw_prp1
+            prp1 = json.loads(raw_prp1)
+            assert prp1["ok"] and prp1["dry_run"] and not prp1["preset_backup_saved"], prp1
+            assert prp1["summary"]["planned"] >= 6, prp1
+            assert not preset_bk.exists(), "Preset preview must NOT write backup file!"
+            st_rnm_chk, body_rnm_chk = _http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})
+            assert st_rnm_chk == 200 and json.loads(body_rnm_chk)["renameMovies"] is False, "Preset preview must NOT mutate Radarr!"
+
+            st_pra1, _, raw_pra1 = _wp_req(
+                "POST",
+                "/api/bootstrap/apply",
+                {
+                    "config": wp_cfg,
+                    "discover_keys": True,
+                    "preset_profile": "conservative",
+                    "preset_lang": "de",
+                    "nonce": prp1["nonce"],
+                    "plan_sha256": prp1["plan_sha256"],
+                    "confirm_bootstrap": True,
+                    "lang": "de",
+                },
+                wp_auth,
+            )
+            _assert_no_secrets(raw_pra1, all_secrets_wp, "web-panel preset apply #1")
+            assert st_pra1 == 200, raw_pra1
+            pra1 = json.loads(raw_pra1)
+            assert pra1["ok"] and pra1["applied"] and pra1["preset_backup_saved"], pra1
+            assert wp_env.read_bytes() == wp_env_orig, "Preset apply must NOT modify .env!"
+            assert preset_bk.is_file() and (os.stat(preset_bk).st_mode & 0o777) == 0o600
+            _assert_no_secrets(preset_bk.read_text(encoding="utf-8"), all_secrets_wp, "preset backup file")
+
+            # Verify real upstream state on pinned Radarr 7.x, Sonarr 4.x, SABnzbd 5.x
+            r_nm = json.loads(_http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})[1])
+            r_mm = json.loads(_http_req("GET", "http://127.0.0.1:7878/api/v3/config/mediamanagement", headers={"X-Api-Key": radarr_key})[1])
+            s_nm = json.loads(_http_req("GET", "http://127.0.0.1:8989/api/v3/config/naming", headers={"X-Api-Key": sonarr_key})[1])
+            s_ui = json.loads(_http_req("GET", "http://127.0.0.1:8989/api/v3/config/ui", headers={"X-Api-Key": sonarr_key})[1])
+            sab_misc = json.loads(_http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=misc&output=json&apikey={sab_key}")[1])["config"]["misc"]
+            sab_srv = json.loads(_http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=servers&output=json&apikey={sab_key}")[1])["config"].get("servers", [])
+            sab_misc_safe = {
+                k: sab_misc.get(k)
+                for k in ("download_dir", "complete_dir", "auto_browser", "check_new_rel", "language", "host_whitelist")
+            }
+            assert r_nm["renameMovies"] is True and r_nm["standardMovieFormat"] == "{Movie CleanTitle} ({Release Year}) [{Quality Full}]", r_nm
+            assert r_mm["downloadPropersAndRepacks"] == "doNotPrefer" and r_mm["minimumFreeSpaceWhenImporting"] == 2048 and r_mm["importExtraFiles"] is True, r_mm
+            assert s_nm["renameEpisodes"] is True and s_nm["seasonFolderFormat"] == "Season {season:00}", s_nm
+            assert s_ui["timeFormat"] == "HH:mm" and s_ui["firstDayOfWeek"] == 1, s_ui
+            assert sab_misc_safe["download_dir"] == "/data/usenet/incomplete" and sab_misc_safe["complete_dir"] == "/data/usenet/complete", sab_misc_safe
+            assert sab_misc_safe["auto_browser"] in (0, False, "0") and sab_misc_safe["check_new_rel"] in (0, False, "0") and sab_misc_safe["language"] == "de", sab_misc_safe
+            assert "sabnzbd" in sab_misc_safe["host_whitelist"] and "*" not in sab_misc_safe["host_whitelist"], sab_misc_safe
+            assert sab_srv == [], f"SABnzbd servers must stay empty, got count={len(sab_srv)}"
+
+            # Idempotent re-preview & re-apply => 0 planned / 0 updated
+            st_prp2, _, raw_prp2 = _wp_req(
+                "POST",
+                "/api/bootstrap/preview",
+                {"config": wp_cfg, "discover_keys": True, "preset_profile": "conservative", "preset_lang": "de", "lang": "de"},
+                wp_auth,
+            )
+            assert st_prp2 == 200, raw_prp2
+            prp2 = json.loads(raw_prp2)
+            assert prp2["ok"] and prp2["summary"]["planned"] == 0 and prp2["summary"]["error"] == 0, prp2
+
+            # Live customization preservation: bump Radarr minimumFreeSpaceWhenImporting -> 4096, preset MUST preserve it
+            r_mm_custom = dict(r_mm)
+            r_mm_custom["minimumFreeSpaceWhenImporting"] = 4096
+            st_cust, _ = _http_req(
+                "PUT",
+                f"http://127.0.0.1:7878/api/v3/config/mediamanagement/{r_mm_custom['id']}",
+                headers={"X-Api-Key": radarr_key},
+                payload=r_mm_custom,
+            )
+            assert st_cust in (200, 202), st_cust
+            st_prp3, _, raw_prp3 = _wp_req(
+                "POST",
+                "/api/bootstrap/preview",
+                {"config": wp_cfg, "discover_keys": True, "preset_profile": "conservative", "preset_lang": "de", "lang": "de"},
+                wp_auth,
+            )
+            assert st_prp3 == 200, raw_prp3
+            prp3 = json.loads(raw_prp3)
+            r_mm_act = next(a for a in prp3["actions"] if a["service"] == "radarr" and a["kind"] == "preset" and a["target"] == "mediamanagement")
+            assert r_mm_act["status"] == "skipped_customized", r_mm_act
+            print("WEB_PANEL_PRESETS_LIVE_E2E_OK (preview 0 writes -> apply + 0600 backup -> idempotent 0 planned -> custom preserved, 0 servers/indexers)")
         finally:
             wp_srv.shutdown()
             wp_srv.server_close()

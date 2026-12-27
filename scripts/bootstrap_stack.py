@@ -43,6 +43,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from toolkit import bootstrap_presets as bp  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit.http_client import HttpClient, sanitize_text  # noqa: E402
 
@@ -117,6 +118,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "mode_apply": "Mode:             APPLY",
         "discovered": "Discovered keys:  {count} local key name(s) kept strictly in memory (values hidden)",
         "saved_env": "Saved to .env:    {count} newly discovered key(s) written (mode 0600, existing untouched)",
+        "preset_info": "First-run preset: {profile} (locale: {lang}; defaults only, existing custom values preserved)",
+        "preset_backup": "Preset backup:    saved non-secret pre-write snapshot (mode 0600)",
         "actions": "\nActions:",
         "warnings": "\nWarnings:",
         "errors": "\nErrors:",
@@ -136,6 +139,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "mode_apply": "Modus:            APPLY",
         "discovered": "Erkannte Keys:    {count} lokaler Key-Name(n) nur im Prozessspeicher (Werte verborgen)",
         "saved_env": "In .env gesich.:  {count} neu erkannte(r) Key(s) geschrieben (Modus 0600, bestehende unverändert)",
+        "preset_info": "Erstsetup-Preset: {profile} (Sprache: {lang}; nur Defaults, eigene Werte bleiben erhalten)",
+        "preset_backup": "Preset-Backup:    secret-freier Snapshot vor Änderung gesichert (Modus 0600)",
         "actions": "\nAktionen:",
         "warnings": "\nWarnungen:",
         "errors": "\nFehler:",
@@ -492,8 +497,11 @@ def summarize_bootstrap_actions(report: dict[str, Any]) -> dict[str, int]:
         "exists": 0,
         "planned": 0,
         "created": 0,
+        "updated": 0,
         "missing_key": 0,
         "skipped": 0,
+        "skipped_customized": 0,
+        "skipped_unsupported_version": 0,
         "manual_step_required": 0,
         "warnings": len(report.get("warnings") or []),
         "error": 0,
@@ -515,11 +523,15 @@ def compute_bootstrap_plan_sha256(
     *,
     profiles: set[str] | None = None,
     discover_keys: bool = False,
+    preset_profile: str = "none",
+    preset_lang: str = "en",
 ) -> str:
     """Compute canonical SHA-256 binding previewed bootstrap actions, scope, and service state."""
     canonical = {
         "profiles": sorted(profiles) if profiles is not None else None,
         "discover_keys": bool(discover_keys),
+        "preset_profile": str(preset_profile or "none"),
+        "preset_lang": str(preset_lang or "en"),
         "configured_services": list(report.get("configured_services") or []),
         "discovered_key_names": list(report.get("discovered_key_names") or []),
         "actions": [
@@ -920,8 +932,12 @@ def run_bootstrap(
     service_ports: dict[str, int] | None = None,
     force_internal_urls: bool = False,
     http_timeout: float = 8.0,
+    preset_profile: str = "none",
+    preset_lang: str = "en",
+    preset_backup_file: Path | None = None,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
+    clean_preset, clean_preset_lang = bp.validate_preset_options(preset_profile, preset_lang)
     client = http_client or HttpClient(user_agent="mediaserver-bootstrap/2.0")
     tag_list = tags if tags is not None else ["keep", "favorite", "protected"]
     selected_services = _selected_services_from_profiles(profiles)
@@ -993,6 +1009,7 @@ def run_bootstrap(
     errors: list[str] = []
     configured: list[str] = []
     next_steps: list[str] = []
+    preset_backup_saved = False
 
     sab_url = "http://sabnzbd:8080" if force_internal_urls else (_val("SABNZBD_URL") or "http://sabnzbd:8080")
     sab_key = _key("SABNZBD_API_KEY") if _svc_enabled("sabnzbd") else ""
@@ -1049,8 +1066,65 @@ def run_bootstrap(
             )
             actions.extend(a)
             errors.extend(e)
+            if clean_preset != "none":
+                pa, pe, p_bk = bp.plan_and_apply_arr_presets(
+                    app=app,
+                    base_url=url,
+                    api_key=api_key,
+                    preset_lang=clean_preset_lang,
+                    apply=apply,
+                    client=client,
+                    timeout=timeout_val,
+                    backup_file=preset_backup_file if apply else None,
+                )
+                actions.extend(pa)
+                errors.extend(pe)
+                if p_bk and preset_backup_file is not None:
+                    preset_backup_saved = True
         except Exception as exc:  # isolate unexpected failure per app
             errors.append(f"{app}: {type(exc).__name__}")
+
+    # 1b. Optional SABnzbd safe first-run presets (zero Usenet servers, additive host_whitelist)
+    if clean_preset != "none" and _svc_enabled("sabnzbd"):
+        sab_explicit = bool(sab_key or (not force_internal_urls and _val("SABNZBD_URL")) or (profiles is not None and "usenet" in profiles))
+        if sab_explicit:
+            if not sab_key:
+                actions.append(
+                    {
+                        "service": "sabnzbd",
+                        "kind": "preset",
+                        "target": "sabnzbd",
+                        "status": "skipped",
+                        "detail": "SABNZBD_API_KEY not set",
+                    }
+                )
+            else:
+                raw_s_url = _app_url("SABNZBD", "sabnzbd", ports["sabnzbd"], DEFAULT_SERVICE_PORTS["sabnzbd"])
+                try:
+                    s_url = _validate_service_url(raw_s_url, use_loopback=use_loopback, label="sabnzbd")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                else:
+                    if "sabnzbd" not in configured:
+                        configured.append("sabnzbd")
+                    try:
+                        sa, se, s_bk = bp.plan_and_apply_sabnzbd_presets(
+                            base_url=s_url,
+                            api_key=sab_key,
+                            preset_lang=clean_preset_lang,
+                            movies_category=movies_category,
+                            tv_category=tv_category,
+                            apply=apply,
+                            client=client,
+                            timeout=timeout_val,
+                            backup_file=preset_backup_file if apply else None,
+                        )
+                        actions.extend(sa)
+                        errors.extend(se)
+                        if s_bk and preset_backup_file is not None:
+                            preset_backup_saved = True
+                    except Exception as exc:
+                        errors.append(f"sabnzbd: {type(exc).__name__}")
 
     # 2. Prowlarr -> Radarr / Sonarr app connections ONLY (ZERO indexers!)
     prowlarr_key = _key("PROWLARR_API_KEY") if _svc_enabled("prowlarr") else ""
@@ -1130,6 +1204,9 @@ def run_bootstrap(
     return {
         "ok": len(errors) == 0,
         "dry_run": not apply,
+        "preset_profile": clean_preset,
+        "preset_lang": clean_preset_lang,
+        "preset_backup_saved": preset_backup_saved,
         "configured_services": configured,
         "discovered_key_names": sorted(discovered_names),
         "saved_env_key_names": saved_env_keys,
@@ -1155,6 +1232,13 @@ def _localize_note(text: str, lang: str) -> str:
         ("connection test failed (verify SABnzbd host_whitelist, URL, and API key)", "Verbindungstest fehlgeschlagen (SABnzbd host_whitelist, URL und API-Key prüfen)"),
         ("authentication rejected", "Authentifizierung abgelehnt"),
         ("already exists", "bereits vorhanden"),
+        ("existing naming settings preserved", "bestehende Benennungseinstellungen beibehalten"),
+        ("preserved: ", "beibehalten: "),
+        ("expected major ", "erwartete Hauptversion "),
+        (", found ", ", gefunden "),
+        ("preset backup failed (", "Preset-Backup fehlgeschlagen ("),
+        ("); refusing mutations", "); Änderungen verweigert"),
+        ("unexpected misc config response", "unerwartete Antwort für misc-Konfiguration"),
     )
     for src, dst in replacements:
         out = out.replace(src, dst)
@@ -1162,6 +1246,7 @@ def _localize_note(text: str, lang: str) -> str:
     out = re.sub(r"^([A-Z0-9_]+) not set$", r"\1 nicht gesetzt", out)
     out = re.sub(r"^([a-z]+): failed reading ([^(]+) \((.+)\)$", r"\1: Lesefehler bei \2 (\3)", out)
     out = re.sub(r"^([a-z]+): failed creating ([a-z_]+) '([^']+)' \((.+)\)$", r"\1: Fehler beim Anlegen von \2 '\3' (\4)", out)
+    out = re.sub(r"^([a-z]+): failed updating ([^(]+) \((.+)\)$", r"\1: Fehler beim Aktualisieren von \2 (\3)", out)
     out = re.sub(
         r"^unexpected owner uid=(\d+) \(mapped into local subuid range ([^;]+); likely rootless Docker user-namespace mapping — owner check stays fail-closed; enter API keys locally in 0600 \.env\): (.+)$",
         r"unerwarteter Eigentümer uid=\1 (liegt im lokalen Subuid-Bereich \2; wahrscheinlich Rootless-Docker-User-Namespace — Eigentümerprüfung bleibt fail-closed; API-Keys lokal in 0600-.env eintragen): \3",
@@ -1217,6 +1302,10 @@ def _print_human_report(report: dict[str, Any], *, lang: str) -> None:
         print(_msg("discovered", lang, count=len(report["discovered_key_names"])))
     if report.get("saved_env_key_names"):
         print(_msg("saved_env", lang, count=len(report["saved_env_key_names"])))
+    if report.get("preset_profile", "none") != "none":
+        print(_msg("preset_info", lang, profile=report["preset_profile"], lang=report.get("preset_lang", "en")))
+    if report.get("preset_backup_saved"):
+        print(_msg("preset_backup", lang))
     print(_msg("actions", lang))
     for act in report.get("actions", []):
         detail = f" — {_localize_note(act['detail'], lang)}" if act.get("detail") else ""
@@ -1253,6 +1342,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--movies-category", default="movies")
     parser.add_argument("--tv-category", default="tv")
     parser.add_argument("--tags", default="keep,favorite,protected", help="Comma-separated protection tags.")
+    parser.add_argument("--preset", choices=("none", "conservative"), default="none", help="Opt-in safe first-run preset profile for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x (default: none).")
+    parser.add_argument("--preset-lang", choices=("en", "de"), default="en", help="Locale preference for optional --preset (default: en).")
+    parser.add_argument("--preset-backup-file", type=Path, default=None, help="Path for 0600 non-secret pre-write preset backup snapshot (default: <env-dir>/runtime/bootstrap-presets-backup.json).")
     parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
     parser.add_argument("--human", action="store_true", help="Render human-readable summary instead of JSON.")
     parser.add_argument("--json", action="store_true", help="Render canonical English JSON (default).")
@@ -1314,6 +1406,9 @@ def main(argv: list[str] | None = None) -> int:
 
     env_vals = load_env_file(args.env_file)
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    backup_path = None
+    if apply_mode and args.preset != "none":
+        backup_path = args.preset_backup_file or (args.env_file.resolve().parent / "runtime" / "bootstrap-presets-backup.json")
     try:
         report = run_bootstrap(
             env_vals,
@@ -1330,6 +1425,9 @@ def main(argv: list[str] | None = None) -> int:
             authorized_config_root=args.authorized_config_root,
             save_discovered_env=bool(args.save_discovered_env),
             env_file_path=args.env_file,
+            preset_profile=args.preset,
+            preset_lang=args.preset_lang,
+            preset_backup_file=backup_path,
         )
     except ValueError as exc:
         err = sanitize_text(str(exc))

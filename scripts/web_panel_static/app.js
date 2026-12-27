@@ -51,21 +51,32 @@ const WEB_UI = {
     bootstrap_badge_on: "APPLY ENABLED (--enable-apply)",
     bootstrap_desc: "Run only after your selected services are started and healthy. Links root folders, protection tags, SABnzbd/Jellyfin, and Prowlarr apps with 0 indexers and 0 Usenet servers. Seerr and Bazarr stay guided manual steps.",
     bootstrap_discover_lbl: "Opt-in: allow safe local API-key discovery from authorized CONFIG_DIR (kept in backend memory only, never saved to .env or sent to the browser)",
+    bootstrap_preset_lbl: "First-run presets (opt-in)",
+    bootstrap_preset_none: "None (links & tags only)",
+    bootstrap_preset_conservative: "Conservative defaults (Radarr 7.x / Sonarr 4.x / SABnzbd 5.x)",
+    bootstrap_preset_desc: "Fills only untouched upstream defaults with 0600 backup; never overwrites custom user settings, auth, Usenet servers, or indexers.",
+    bootstrap_preset_lang_lbl: "Preset locale",
+    bootstrap_preset_lang_en: "English (keep upstream date/UI defaults)",
+    bootstrap_preset_lang_de: "German (DE date/time defaults + SABnzbd UI DE)",
+    bootstrap_preset_backup_note: "Saved non-secret pre-write preset backup snapshot (mode 0600).",
     preview_bootstrap_btn: "Preview API Links",
     bootstrap_confirm_lbl: "I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)",
     execute_bootstrap_btn: "Apply Exact API Links",
     bootstrap_preview_ok: "Preview ready — {planned} planned, {exists} existing, {missing} missing keys, {manual} manual, {warn} warnings, {err} errors. Zero changes made.",
     bootstrap_preview_none: "Preview complete — 0 changes pending ({exists} existing, {missing} missing keys, {manual} manual, {warn} warnings, {err} errors).",
-    bootstrap_apply_ok: "Applied exact previewed links — {created} created, {exists} existing, 0 indexers, .env unchanged.",
-    bootstrap_apply_partial: "Completed with warnings/partial errors — {created} created, {warn} warnings, {err} error(s). Inspect details below (.env unchanged).",
+    bootstrap_apply_ok: "Applied exact previewed links — {created} created, {updated} updated, {exists} existing, 0 indexers, .env unchanged.",
+    bootstrap_apply_partial: "Completed with warnings/partial errors — {created} created, {updated} updated, {warn} warnings, {err} error(s). Inspect details below (.env unchanged).",
     bootstrap_warnings_lbl: "Discovery / safety warnings:",
     bootstrap_err_prefix: "API linking blocked/failed: {err}",
     bootstrap_next_steps_lbl: "Guided next steps:",
     bs_exists: "EXISTS",
     bs_planned: "PLANNED",
     bs_created: "CREATED",
+    bs_updated: "UPDATED",
     bs_missing_key: "MISSING KEY",
     bs_skipped: "SKIPPED",
+    bs_skipped_customized: "CUSTOM KEPT",
+    bs_skipped_unsupported_version: "VERSION SKIPPED",
     bs_manual_step_required: "MANUAL STEP",
     bs_warnings: "WARNINGS",
     bs_error: "ERROR",
@@ -74,6 +85,7 @@ const WEB_UI = {
     kind_download_client: "Download client",
     kind_notification: "Notification",
     kind_application: "App link",
+    kind_preset: "Preset",
     kind_service: "Service",
     kind_integration: "Integration",
     kind_error: "Error",
@@ -192,21 +204,32 @@ const WEB_UI = {
     bootstrap_badge_on: "APPLY AKTIV (--enable-apply)",
     bootstrap_desc: "Erst ausführen, wenn die gewählten Dienste gestartet und healthy sind. Verknüpft Root-Ordner, Schutz-Tags, SABnzbd/Jellyfin und Prowlarr-Apps mit 0 Indexern und 0 Usenet-Servern. Seerr und Bazarr bleiben geführte manuelle Schritte.",
     bootstrap_discover_lbl: "Opt-in: sichere lokale Key-Erkennung aus autorisiertem CONFIG_DIR erlauben (nur im Backend-RAM, nie in .env gespeichert, nie an den Browser gesendet)",
+    bootstrap_preset_lbl: "Erstsetup-Presets (Opt-in)",
+    bootstrap_preset_none: "Keine (nur Verknüpfungen & Tags)",
+    bootstrap_preset_conservative: "Konservative Defaults (Radarr 7.x / Sonarr 4.x / SABnzbd 5.x)",
+    bootstrap_preset_desc: "Setzt nur unveränderte Standardwerte mit 0600-Backup; überschreibt nie eigene Nutzereinstellungen, Auth, Usenet-Server oder Indexer.",
+    bootstrap_preset_lang_lbl: "Preset-Sprache",
+    bootstrap_preset_lang_en: "Englisch (Standard-Datums-/UI-Werte behalten)",
+    bootstrap_preset_lang_de: "Deutsch (DE-Datum/Uhrzeit + SABnzbd-UI Deutsch)",
+    bootstrap_preset_backup_note: "Secret-freier Preset-Backup-Snapshot vor Änderung gespeichert (Modus 0600).",
     preview_bootstrap_btn: "API-Verknüpfungen prüfen (Vorschau)",
     bootstrap_confirm_lbl: "Alle geplanten Verknüpfungen oben geprüft — Anwendung autorisieren (0 Indexer, .env unverändert)",
     execute_bootstrap_btn: "Geprüfte API-Verknüpfungen anwenden",
     bootstrap_preview_ok: "Vorschau bereit — {planned} geplant, {exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {warn} Warnungen, {err} Fehler. Keine Änderungen ausgeführt.",
     bootstrap_preview_none: "Vorschau abgeschlossen — 0 offene Änderungen ({exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {warn} Warnungen, {err} Fehler).",
-    bootstrap_apply_ok: "Geprüfte Verknüpfungen angewandt — {created} angelegt, {exists} vorhanden, 0 Indexer, .env unverändert.",
-    bootstrap_apply_partial: "Mit Warnungen/Teilfehlern abgeschlossen — {created} angelegt, {warn} Warnungen, {err} Fehler. Details unten prüfen (.env unverändert).",
+    bootstrap_apply_ok: "Geprüfte Verknüpfungen angewandt — {created} angelegt, {updated} aktualisiert, {exists} vorhanden, 0 Indexer, .env unverändert.",
+    bootstrap_apply_partial: "Mit Warnungen/Teilfehlern abgeschlossen — {created} angelegt, {updated} aktualisiert, {warn} Warnungen, {err} Fehler. Details unten prüfen (.env unverändert).",
     bootstrap_warnings_lbl: "Discovery- / Sicherheitswarnungen:",
     bootstrap_err_prefix: "API-Verdrahtung blockiert/fehlgeschlagen: {err}",
     bootstrap_next_steps_lbl: "Geführte nächste Schritte:",
     bs_exists: "VORHANDEN",
     bs_planned: "GEPLANT",
     bs_created: "ANGELEGT",
+    bs_updated: "AKTUALISIERT",
     bs_missing_key: "KEY FEHLT",
     bs_skipped: "ÜBERSPRUNGEN",
+    bs_skipped_customized: "EIGEN WERT BEHALTEN",
+    bs_skipped_unsupported_version: "VERSION ÜBERSPRUNGEN",
     bs_manual_step_required: "MANUELL",
     bs_warnings: "WARNUNGEN",
     bs_error: "FEHLER",
@@ -215,6 +238,7 @@ const WEB_UI = {
     kind_download_client: "Download-Client",
     kind_notification: "Benachrichtigung",
     kind_application: "App-Link",
+    kind_preset: "Preset",
     kind_service: "Dienst",
     kind_integration: "Integration",
     kind_error: "Fehler",
@@ -505,6 +529,13 @@ function applyStaticLabels() {
   bsBadge.className = state.applyEnabled ? "pill pill-warn" : "pill pill-info";
   document.getElementById("bootstrap-panel-desc").textContent = ui("bootstrap_desc");
   document.getElementById("bootstrap-discover-lbl").textContent = ui("bootstrap_discover_lbl");
+  document.getElementById("bootstrap-preset-lbl").textContent = ui("bootstrap_preset_lbl");
+  document.getElementById("bootstrap-preset-opt-none").textContent = ui("bootstrap_preset_none");
+  document.getElementById("bootstrap-preset-opt-conservative").textContent = ui("bootstrap_preset_conservative");
+  document.getElementById("bootstrap-preset-desc").textContent = ui("bootstrap_preset_desc");
+  document.getElementById("bootstrap-preset-lang-lbl").textContent = ui("bootstrap_preset_lang_lbl");
+  document.getElementById("bootstrap-preset-lang-opt-en").textContent = ui("bootstrap_preset_lang_en");
+  document.getElementById("bootstrap-preset-lang-opt-de").textContent = ui("bootstrap_preset_lang_de");
   document.getElementById("preview-bootstrap-btn").textContent = ui("preview_bootstrap_btn");
   document.getElementById("bootstrap-confirm-lbl").textContent = ui("bootstrap_confirm_lbl");
   document.getElementById("execute-bootstrap-btn").textContent = ui("execute_bootstrap_btn");
@@ -943,7 +974,10 @@ function renderBootstrapReport(data, isApplyResult) {
     ["exists", "pill-ok", s.exists || 0],
     ["planned", "pill-info", s.planned || 0],
     ["created", "pill-ok", s.created || 0],
+    ["updated", "pill-ok", s.updated || 0],
     ["missing_key", "pill-warn", s.missing_key || 0],
+    ["skipped_customized", "pill-info", s.skipped_customized || 0],
+    ["skipped_unsupported_version", "pill-warn", s.skipped_unsupported_version || 0],
     ["skipped", "pill-muted", s.skipped || 0],
     ["manual_step_required", "pill-info", s.manual_step_required || 0],
     ["warnings", "pill-warn", warnCnt],
@@ -966,9 +1000,9 @@ function renderBootstrapReport(data, isApplyResult) {
   }
 
   const statusClass = (u) => {
-    if (u === "exists" || u === "created") return "pill pill-ok";
-    if (u === "planned" || u === "manual_step_required") return "pill pill-info";
-    if (u === "missing_key") return "pill pill-warn";
+    if (u === "exists" || u === "created" || u === "updated") return "pill pill-ok";
+    if (u === "planned" || u === "manual_step_required" || u === "skipped_customized") return "pill pill-info";
+    if (u === "missing_key" || u === "skipped_unsupported_version") return "pill pill-warn";
     if (u === "error") return "pill pill-danger";
     return "pill pill-muted";
   };
@@ -1031,13 +1065,15 @@ function renderBootstrapReport(data, isApplyResult) {
     .replace("{planned}", String(s.planned || 0))
     .replace("{exists}", String(s.exists || 0))
     .replace("{created}", String(s.created || 0))
+    .replace("{updated}", String(s.updated || 0))
     .replace("{missing}", String(s.missing_key || 0))
     .replace("{manual}", String(s.manual_step_required || 0))
     .replace("{warn}", String(warnCnt))
     .replace("{err}", String(s.error || 0));
+  const bkNote = data.preset_backup_saved ? ui("bootstrap_preset_backup_note") : "";
   if (isApplyResult) {
-    if (data.ok && warnCnt === 0) showResultBox("bootstrap-result", "ok", fmt(ui("bootstrap_apply_ok")), "");
-    else showResultBox("bootstrap-result", "warn", fmt(ui("bootstrap_apply_partial")), "");
+    if (data.ok && warnCnt === 0) showResultBox("bootstrap-result", "ok", fmt(ui("bootstrap_apply_ok")), bkNote);
+    else showResultBox("bootstrap-result", "warn", fmt(ui("bootstrap_apply_partial")), bkNote);
   } else if ((s.planned || 0) > 0) {
     showResultBox("bootstrap-result", hasIssues ? "warn" : "ok", fmt(ui("bootstrap_preview_ok")), "");
   } else {
@@ -1243,23 +1279,28 @@ function bindEvents() {
     state.startResult = { ok: true, cmd: res.data.compose_command_display || "" };
     renderStoredBanners();
   }));
-  document.getElementById("bootstrap-discover-cb").addEventListener("change", () => {
+  const resetBootstrapNonce = () => {
     state.bootstrapNonce = "";
     state.bootstrapPlanSha = "";
     document.getElementById("bootstrap-confirm-box").classList.add("hidden");
     document.getElementById("bootstrap-confirm-cb").checked = false;
+  };
+  document.getElementById("bootstrap-discover-cb").addEventListener("change", resetBootstrapNonce);
+  document.getElementById("bootstrap-preset-select").addEventListener("change", (ev) => {
+    document.getElementById("bootstrap-preset-lang-wrap").classList.toggle("hidden", ev.currentTarget.value === "none");
+    resetBootstrapNonce();
   });
+  document.getElementById("bootstrap-preset-lang-select").addEventListener("change", resetBootstrapNonce);
   document.getElementById("preview-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_previewing", async () => {
-    state.bootstrapNonce = "";
-    state.bootstrapPlanSha = "";
+    resetBootstrapNonce();
     state.bootstrapError = null;
-    document.getElementById("bootstrap-confirm-box").classList.add("hidden");
-    document.getElementById("bootstrap-confirm-cb").checked = false;
     const res = await apiFetch("/api/bootstrap/preview", {
       method: "POST",
       body: JSON.stringify({
         config: state.config,
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
+        preset_profile: document.getElementById("bootstrap-preset-select").value,
+        preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
         lang: state.lang,
       }),
     });
@@ -1287,6 +1328,8 @@ function bindEvents() {
       body: JSON.stringify({
         config: state.config,
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
+        preset_profile: document.getElementById("bootstrap-preset-select").value,
+        preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
         nonce: state.bootstrapNonce,
         plan_sha256: state.bootstrapPlanSha,
         confirm_bootstrap: document.getElementById("bootstrap-confirm-cb").checked,
@@ -1322,6 +1365,9 @@ function bindEvents() {
     state.bootstrapError = null;
     resetPendingNonces();
     document.getElementById("bootstrap-discover-cb").checked = false;
+    document.getElementById("bootstrap-preset-select").value = "none";
+    document.getElementById("bootstrap-preset-lang-select").value = "en";
+    document.getElementById("bootstrap-preset-lang-wrap").classList.add("hidden");
     document.getElementById("bootstrap-result").classList.add("hidden");
     document.getElementById("bootstrap-warnings").classList.add("hidden");
     document.getElementById("bootstrap-summary").classList.add("hidden");

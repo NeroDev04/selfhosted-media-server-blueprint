@@ -67,7 +67,14 @@ Containers on `media-net` reach each other by **service name**. Your browser rea
      ```bash
      python3 scripts/bootstrap_stack.py --loopback --dry-run
      python3 scripts/bootstrap_stack.py --loopback --apply
+     # Optional conservative first-run presets (Radarr 7.x / Sonarr 4.x / SABnzbd 5.x only):
+     python3 scripts/bootstrap_stack.py --loopback --preset conservative --preset-lang en --dry-run
+     python3 scripts/bootstrap_stack.py --loopback --preset conservative --preset-lang de --apply
      ```
+     *What `--preset conservative` configures (strictly opt-in, default `none`):* fills **only untouched upstream default fields** and saves an atomic `0600` non-secret pre-write snapshot (`runtime/bootstrap-presets-backup.json` by default; aborts fail-closed if the backup cannot be written):
+     - **Radarr (`7.x`) & Sonarr (`4.x`):** neutral Jellyfin-friendly naming (`{Movie CleanTitle} ({Release Year}) [{Quality Full}]` / `{Series CleanTitle} ({Series Year}) - S{season:00}E{episode:00} - {Episode CleanTitle} [{Quality Full}]`), `downloadPropersAndRepacks=doNotPrefer`, `minimumFreeSpaceWhenImporting=2048`, `importExtraFiles=true`, and optional German date/time UI format (`--preset-lang de`: Monday start, `HH:mm`, `YYYY-MM-DD`).
+     - **SABnzbd (`5.x`):** staging dirs `/data/usenet/incomplete` & `/data/usenet/complete`, `auto_browser=0`, `check_new_rel=0`, optional `language=de`, ensures `movies`/`tv` categories exist, and **additively** appends `sabnzbd` to `host_whitelist` (keeping host checking ON and skipping if `*` is already configured).
+     - **Never changed / fail-closed:** user-customized values (`skipped_customized`), unsupported major versions (`skipped_unsupported_version`), authentication, API keys, Usenet servers, indexers, forced quality upgrades, and automatic deletions. Jellyfin, Seerr, Bazarr, and Prowlarr indexers stay guided manual steps.
      *Port & URL priority:* CLI `bootstrap_stack.py --loopback` resolves host-side loopback ports in order `os.environ` > `--env-file` > default (`7878`/`8989`/`9696`/`8080`/`8096`) and always connects to `http://127.0.0.1:<port>` (keeping in-container service-to-service URLs strictly internal on `media-net`). Both `scripts/web_panel.py` and `python3 scripts/install.py --doctor` read ports strictly from `--env-file` (no shell widening) and fail closed on invalid port values.
    - Or manually: set root folders `/data/media/movies` / `/data/media/tv`, download client `sabnzbd:8080`, Connect → Jellyfin (`http://jellyfin:8096`), and protection tags (`keep`, `favorite`, `protected`).
 5. **Bazarr (`media-management`, optional):** Connect to `sonarr:8989` and `radarr:7878`; configure your own subtitle providers locally.

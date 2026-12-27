@@ -1,0 +1,3 @@
+# Isolated optional dependency strictly for tests/visual_browser_e2e.py.
+# The Blueprint runtime and scripts/web_panel.py remain 100% Python stdlib-only.
+playwright==1.66.1

@@ -6,6 +6,7 @@ English | [Deutsch](README.de.md)
 [![Clean-Host E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml)
 [![Live API E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml)
 [![Optional Profiles E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml)
+[![Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)
 
 **Current pre-release:** [`v0.4.0-beta.1`](CHANGELOG.md) (Public Beta — [All Releases](https://github.com/NeroDev04/selfhosted-media-server-blueprint/releases))
 
@@ -115,7 +116,7 @@ Full module layout and source-level parity inventory: [ARCHITECTURE.md](ARCHITEC
 ## Previews & Screenshots
 
 > [!NOTE]
-> **Screenshot status (honest disclosure):** Rendered PNG screenshots of the Web Control Panel, interactive installer, and live Discord status cards are **not bundled yet** because this repository's headless CI environment has no browser binary — and this repo never publishes fake mockups.
+> **Screenshot status (honest disclosure):** Automated synthetic PNG screenshots of the Web Control Panel (`EN`/`DE`, `1280×800` & `390×844`, read-only & `--enable-apply`) are generated deterministically on **both native `amd64` and `arm64`** runners as 14-day CI artifacts by **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, pinned `playwright==1.66.1`, zero external requests, zero secrets). Static PNG binaries are intentionally not committed to Git; live Discord card PNGs and installer terminal recordings are not generated in CI.
 
 To inspect or capture authentic, secret-free previews locally using synthetic fixtures:
 
@@ -128,6 +129,11 @@ python3 scripts/install.py --plan --lang en --profiles media-management,usenet -
 
 # 3. Synthetic notification / progress card fixture (zero network or filesystem changes)
 python3 scripts/media_sync.py --mock-demo
+
+# 4. Deterministic Playwright browser E2E & screenshots (optional dev dependency; runtime stays stdlib-only)
+python3 -m pip install -r tests/requirements-visual-e2e.txt
+python3 -m playwright install chromium
+python3 tests/visual_browser_e2e.py --out-dir ./visual-e2e-artifacts --arch local
 ```
 
 <details>
@@ -174,9 +180,9 @@ python3 scripts/media_sync.py --mock-demo
 
 1. **Diagnostics & safe recovery (#1 + #7 — Implemented):** Read-only `--doctor` mode (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) paired with atomic `0600` `install_in_progress` recovery journal, exclusive apply lock, and explicit `--resume`.
 2. **Plug-and-play wiring, authorized panel, updates & scan guard (`#2`, `#3`, `#4`, `#5`, `#6` — Implemented):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; Seerr/Bazarr guided manual), opt-in `--enable-apply` Web Panel apply/start, browser `bootstrap_stack.py` preview/apply, CLI-only `scripts/update_stack.py` (immutable `@sha256`, verified backup, `--no-deps`, DE/EN rollback), and opt-in Storage-outage Scan Guard (`scan_guard.py`, identity pinning, hysteresis, reversible Jellyfin `RefreshLibrary` trigger pause/restore) are live.
-3. **Visual QA & multi-arch (`#8` + installer E2E):** Synthetic screenshots/browser E2E, ARM64 CI matrix, and clean-host installer E2E. *(Jellyfin 12 `BoxSet` timing test fixed in PR #24.)*
+3. **Visual QA & multi-arch (#8 — Implemented):** Native `ubuntu-24.04` (`amd64`) & `ubuntu-24.04-arm` (`arm64`) CI/E2E matrices with `scripts/verify_ci_arch.sh` plus Playwright browser E2E & synthetic screenshot artifacts (`tests/visual_browser_e2e.py`). *(Jellyfin 12 `BoxSet` timing test fixed in PR #24.)*
 
-Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(Item #8 and clean-host installer E2E remain planned.)*
+Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(Standalone `install.py --apply --yes` clean-host E2E remains planned.)*
 
 ## About
 

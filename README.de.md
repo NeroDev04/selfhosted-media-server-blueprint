@@ -6,6 +6,7 @@
 [![Clean-Host E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml)
 [![Live API E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml)
 [![Optional Profiles E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml)
+[![Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)
 
 **Aktuelle Vorabversion:** [`v0.4.0-beta.1`](CHANGELOG.de.md) (Public Beta — [Alle Releases](https://github.com/NeroDev04/selfhosted-media-server-blueprint/releases))
 
@@ -115,7 +116,7 @@ Vollständiger Modulaufbau und Paritätsinventar: [ARCHITECTURE.md](ARCHITECTURE
 ## Vorschauen & Screenshots
 
 > [!NOTE]
-> **Screenshot-Status (ehrlicher Hinweis):** Gerenderte PNG-Screenshots des Web-Control-Panels, des interaktiven Installers und echter Discord-Statuskarten sind **noch nicht eingebunden**, da die Headless-CI-Umgebung kein Browser-Binary besitzt — und dieses Repository keine Fake-Mockups veröffentlicht.
+> **Screenshot-Status (ehrlicher Hinweis):** Automatisierte synthetische PNG-Screenshots des Web-Control-Panels (`EN`/`DE`, `1280×800` & `390×844`, Read-only & `--enable-apply`) entstehen deterministisch auf **nativen `amd64`- und `arm64`-Runnern** als 14-Tage-CI-Artefakte über **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, gepinntes `playwright==1.66.1`, keine externen Requests, keine Secrets). Statische PNG-Binärdateien werden bewusst nicht in Git eingecheckt; Live-Discord-Karten-PNGs und Terminal-Aufzeichnungen werden in CI nicht erzeugt.
 
 So lassen sich echte, secret-freie Vorschauen lokal mit synthetischen Fixture-Daten prüfen oder aufnehmen:
 
@@ -128,6 +129,11 @@ python3 scripts/install.py --plan --lang de --profiles media-management,usenet -
 
 # 3. Synthetische Benachrichtigungs-/Fortschrittskarten (keine Netzwerk-/Dateisystemänderungen)
 python3 scripts/media_sync.py --mock-demo
+
+# 4. Deterministischer Playwright-Browser-E2E & Screenshots (optionale Dev-Abhängigkeit; Runtime bleibt Stdlib-only)
+python3 -m pip install -r tests/requirements-visual-e2e.txt
+python3 -m playwright install chromium
+python3 tests/visual_browser_e2e.py --out-dir ./visual-e2e-artifacts --arch local
 ```
 
 <details>
@@ -174,9 +180,9 @@ python3 scripts/media_sync.py --mock-demo
 
 1. **Diagnose & sicheres Recovery (#1 + #7 — Umgesetzt):** Read-only-`--doctor`-Modus (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) kombiniert mit atomarem `0600`-`install_in_progress`-Recovery-Journal, exklusivem Apply-Lock und explizitem `--resume`.
 2. **Plug-and-play-Verdrahtung, autorisiertes Panel, Updates & Scan-Guard (`#2`, `#3`, `#4`, `#5`, `#6` — Umgesetzt):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr manuell geführt), opt-in `--enable-apply` im Web-Panel, Browser-Bootstrap-Vorschau/Apply, CLI-only `scripts/update_stack.py` (unveränderliche `@sha256`, Pflicht-Backup, `--no-deps`, DE/EN-Rollback) sowie der opt-in Storage-Ausfall-Scan-Guard (`scan_guard.py`, Identitätsbindung, Hysterese, reversible Jellyfin-`RefreshLibrary`-Trigger-Pause) sind umgesetzt.
-3. **Visuelle QS & Multi-Arch (`#8` + Installer-E2E):** Synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix und echter Installer-E2E. *(Jellyfin-12-`BoxSet`-Timing-Test in PR #24 behoben.)*
+3. **Visuelle QS & Multi-Arch (#8 — Umgesetzt):** Native `ubuntu-24.04`- (`amd64`) & `ubuntu-24.04-arm`- (`arm64`) CI-/E2E-Matrizen mit `scripts/verify_ci_arch.sh` sowie Playwright-Browser-E2E & synthetische Screenshot-Artefakte (`tests/visual_browser_e2e.py`). *(Jellyfin-12-`BoxSet`-Timing-Test in PR #24 behoben.)*
 
-Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Punkt #8 und der echte Installer-E2E sind weiterhin geplant.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Der eigenständige `install.py --apply --yes`-Clean-Host-E2E bleibt geplant.)*
 
 ## Über dieses Projekt
 

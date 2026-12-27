@@ -1,0 +1,113 @@
+# Full Feature Reference & Capability Matrix
+
+English | [Deutsch](FEATURES.de.md) | [← Back to README](README.md)
+
+This reference holds the complete capability matrix, storage retention modes, common operational commands, and honest CI/testing limits for **Self-Hosted Media Server Blueprint**. For the quick product overview and setup paths, see [README.md](README.md).
+
+> [!IMPORTANT]
+> **Public Beta (`v0.3.0-beta.1` + Installer / i18n / Web Panel Phase 1):** Start in an isolated test environment with synthetic media, keep dry-run defaults enabled, and never commit real secrets or filled `.env` files. All integrations are designed exclusively for own or lawfully obtained/authorized media.
+
+## Three Distinct Storage Modes (All Default OFF / Dry-Run)
+
+| Mode | Module / Script | Behavior | Disk Space | CI Test Coverage |
+| :--- | :--- | :--- | :--- | :--- |
+| **`auto_retention`** | `scripts/toolkit/sync_auto_retention.py` | Requires `MEDIA_SYNC_ENABLE_AUTO_RETENTION` + `CONFIRM_IRREVERSIBLE` + `RETENTION_DELETE_ENABLED` + `DRY_RUN=false` + `--apply`; 80/90/95% hysteresis, 60-day initial-import (no upgrade reset, no fallback), binge/favorite/tag/stream/Maintainerr/JIT checks, max 1/cycle, Stage-3 SAB pause/resume | **Immediately reclaimed** via `*arr` API (no extra quarantine wait) | HTTP-contract/fake-tested for irreversible deletion; live local API E2E checks its fail-closed dry-run guard |
+| **`season_quarantine`** | `scripts/toolkit/sync_season_quarantine.py`, `scripts/season_quarantine.py` | Moves verified same-device files (`os.rename`) after `plan_sha256`, expiry, `0600` manifest + journal persist, and live re-check; supports `--action restore\|resume` and separate hash-gated `--action purge` | **Stays used** until manual hash-gated purge | Unit tests + hybrid real-fs quarantine/restore with live Jellyfin users/sessions/refresh |
+| **`deletion_sync`** | `scripts/toolkit/sync_tasks.py` | `deleteFiles=false`; removes metadata/requests and records a metadata/request-only `recovery_log` | **Files untouched** | HTTP-contract tests only |
+
+## Capability Matrix
+
+| Capability | Status | Compose Profile / Script | Safe Default |
+| :--- | :--- | :--- | :--- |
+| Core media streaming (Jellyfin) | Implemented | default (`docker-compose.yml`) | Loopback `127.0.0.1:8096`, media `:ro,rslave`, mount guard ON |
+| Library & subtitle management (Radarr, Sonarr, Bazarr) | Opt-in profile | `--profile media-management` | Disabled; empty config dirs; loopback only; mount guard ON |
+| Authorized Usenet download & indexer hub (SABnzbd, Prowlarr) | Opt-in profile | `--profile usenet` | Disabled; zero preconfigured providers/indexers; loopback only |
+| Request frontend (Seerr, unpatched upstream) | Opt-in profile | `--profile requests` | Disabled; empty config; loopback only; no third-party patches |
+| Retention rules engine (Maintainerr) | Opt-in profile | `--profile retention` | Disabled; media `:ro,rslave`; loopback only; user defines rules |
+| Quality profile sync (Recyclarr, one-shot) | Opt-in profile | `--profile quality-profiles` / `templates/recyclarr/` | Disabled; neutral starter skeleton only; no bundled profiles or keys |
+| Reverse proxy (Caddy `2.11.9-alpine`) | Opt-in profile | `--profile proxy` / `templates/caddy/Caddyfile.example` | Disabled; binds strictly to `127.0.0.1:8088/8448`; own domain/TLS only |
+| Local API wiring helper (`bootstrap_stack.py`) | Implemented (stdlib) | `scripts/bootstrap_stack.py` | Dry-run default; never touches indexers/Usenet servers or echoes keys |
+| Modular automation daemon (`media-sync`) | Implemented (stdlib) | `--profile automation` / `scripts/media_sync.py` | **Dry-run & proposal-only**; all active tasks default `false` |
+| 14 opt-in automation task loops | Implemented (stdlib) | `scripts/toolkit/sync_tasks.py`, `scripts/toolkit/sync_collections.py` | `MEDIA_SYNC_ENABLE_*=false`; mutations require triple opt-in + fail-closed guards; deletion/access/collection sync enforce concrete `plan_sha256` + cap + atomic pre-write snapshots |
+| Optional Jellyfin branding/CSS & client configurator | Implemented (opt-in) | `scripts/jellyfin_config.py`, `templates/jellyfin/` | Dry-run default; CSS safety check (no `javascript:` or external `@import`); `plan_sha256` + `0600` pre-write backup + `--rollback-preview` |
+| Automatic 3-stage permanent retention (NO extra quarantine wait) | Implemented (opt-in) | `scripts/toolkit/sync_auto_retention.py` | Default OFF; see storage modes table above |
+| Season-level retention (proposal-only + optional reversible quarantine) | Implemented (opt-in) | `scripts/toolkit/sync_retention.py`, `scripts/toolkit/sync_season_quarantine.py`, `scripts/season_quarantine.py` | Both default `false`; see storage modes table above |
+| Live-updated Discord progress cards (edit-in-place) | Implemented (opt-in) | `scripts/toolkit/sync_live_cards.py` | `MEDIA_SYNC_LIVE_CARDS_ENABLED=false`; `minimize_data=true`, redirect-free, Discord host allowlist, allowlisted `https://` posters + DNS check, `429`/`5xx` backoff, burst cap |
+| Explicit Jellyfin user access sync | Implemented (opt-in) | `scripts/toolkit/sync_access.py` / `templates/media-sync/access-map.example.json` | `MEDIA_SYNC_ENABLE_ACCESS_SYNC=false`; rejects wildcards/duplicates/admin edits/unknown folders; binds `plan_sha256` to server/user/policy + atomic pre-write snapshot |
+| Event & progress cards (generic JSON / opt-in Discord) | Implemented | `scripts/toolkit/sync_cards.py` | Secret-sanitized, deduplicated, mock demo mode (`--mock-demo`) |
+| Import health, dedup, retry circuit-breaker, consistency audit | Implemented | `scripts/toolkit/sync_media_ops.py` | Read-only classification & proposals; TTL claims |
+| 3-stage storage retention safeguards (`80/90/95%`) | Implemented | `scripts/toolkit/sync_retention.py` | **No deletion** unless triple opt-in (`apply` + `MEDIA_SYNC_DRY_RUN=false` + `MEDIA_SYNC_RETENTION_DELETE_ENABLED=true`) + JIT probe; protects tags/favorites/active streams; fail-closed on missing mount/API data |
+| Queue monitoring, dynamic throttling, tuning diff | Implemented | `scripts/toolkit/sync_queue.py` | Throttle disabled by default (`SAB_THROTTLE_ENABLED=false`) |
+| Local read-only Web Control Panel (Phase 1, plan-only) | Implemented (stdlib, no CDN) | `scripts/web_panel.py`, `scripts/web_panel_static/` | Loopback `127.0.0.1:8787` only; token + `HttpOnly`/`SameSite=Strict` + CSRF + Host/Origin checks; zero apply/start/shell/Docker-socket routes |
+| Guided interactive Linux installer & JSON schema/engine | Implemented (stdlib) | `scripts/install.py`, `scripts/toolkit/installer_core.py`, `scripts/toolkit/installer_schema.json`, `scripts/toolkit/installer_i18n.py` | Dry-run default; DE/EN CLI (`--lang en\|de`, EN default, canonical JSON); optional `--start-stack` (default NO); zero secrets stored/logged; preserves existing `.env` |
+| Guided setup wizard (legacy-compatible helper) | Implemented | `scripts/setup_wizard.py` | Dry-run default; never prompts for or logs secrets |
+| GPU transcoding overlays (Intel / generic VA-API / NVIDIA) | Overlays | `compose/gpu-*.yml` | Not enabled by default; syntax checked only |
+| Optional CPU thermal limiter (Linux `cpufreq`/`hwmon`) | Implemented (opt-in) | `compose/thermal-linux-example.yml`, `host/systemd/cpu-thermal-limit.service.example` | Dry-run default (`THERMAL_APPLY=false`) |
+| Optional EBML media integrity guard & hooks | Implemented (opt-in, stdlib) | `compose/integrity-hooks.yml`, `scripts/media_integrity_guard.py`, `scripts/sab_integrity_hook.py`, `scripts/arr_post_import_hook.sh` | Default OFF (not mounted in base Compose); non-destructive; `unclear` exits `0`; `.media_integrity_blocked` honored by `media-sync` |
+| Monitoring & logs (socket-proxy, Beszel, Dozzle) | Opt-in profile | `--profile monitoring` | Disabled; `socket-proxy` GET-only; loopback only |
+| Update collector (Diun) + read-only update report | Implemented | `--profile updates` / `scripts/container_update_report.py` | Notification only; auto-updates permanently off |
+| Opt-in host OS maintenance helper | Implemented | `scripts/host_maintenance.py` | Dry-run default; empty trusted-origin allowlist fails closed; reboot disabled |
+| Backup & safe restore (online SQLite + tar-slip/symlink guards) | Implemented | `scripts/backup_configs.sh`, `scripts/restore_from_backup.sh` | `.env` excluded & pruning off by default; generic optional `rclone` |
+| Autoheal (`docker.sock` RW) | Opt-in profile | `--profile autoheal` | Disabled; label opt-in (`autoheal=true`); see [SECURITY.md](SECURITY.md) |
+| Remote access (Cloudflare Tunnel / Tailscale) | Opt-in profiles | `--profile remote-cloudflare` / `remote-tailscale` | Disabled; empty tokens / no default tailnet values |
+| Browser IDE (`code-server`) | Opt-in profile | `--profile tools` | Disabled; loopback only; fails closed without password |
+| Third-party UI themes / binary patches | **Excluded** | Link to upstream docs | Avoids unlicensed assets & fragile version-coupled patches |
+| Preconfigured indexers, providers, or quality YAMLs | **Excluded** | Link to upstream docs | Users supply only their own authorized sources and profiles |
+| Automatic media deletion / auto-update / auto-reboot | **Excluded by default** | Explicit opt-in gates only | Fail-closed safety posture |
+
+## Secure Defaults
+
+- **Loopback-only ports:** Every published port binds to `${BIND_ADDRESS:-127.0.0.1}`.
+- **Empty secrets:** All keys, passwords, tokens, and provider URLs in [`.env.example`](.env.example) are empty.
+- **Fail-closed mount guards:** Media containers refuse to start if the mount canary is missing or (when enabled) on the root device.
+- **No secret echoing:** HTTP clients, event cards, notifications, and error messages mask query secrets, bearer tokens, and webhook tokens.
+- **Pure Python stdlib:** All helper scripts, `install.py`, `web_panel.py`, `media_sync.py`, and `setup_wizard.py` require zero third-party pip packages.
+
+## Common Commands
+
+```bash
+# Guided Linux installer (dry-run default; --lang de for German)
+python3 scripts/install.py
+python3 scripts/install.py --lang de
+python3 scripts/install.py --list-options
+python3 scripts/install.py --plan --json
+
+# Optional local read-only / plan-only Web Control Panel (127.0.0.1:8787 only)
+python3 scripts/web_panel.py
+
+# Local API wiring preview (dry-run default, 0 indexers)
+python3 scripts/bootstrap_stack.py --loopback --dry-run
+
+# Mock event & progress cards (zero network/filesystem changes)
+python3 scripts/media_sync.py --mock-demo
+
+# Validate media-sync environment config & run one read-only cycle
+python3 scripts/media_sync.py --config-check
+python3 scripts/media_sync.py --once --dry-run
+
+# Isolated unit, integration, and Compose validation tests
+./scripts/run_tests.sh
+docker compose config >/dev/null
+
+# Read-only health check, own-media audit & single-file EBML check
+python3 scripts/healthcheck.py --data-dir ./runtime/data --media-dir ./runtime/media --jellyfin-url http://127.0.0.1:8096
+python3 scripts/media_audit.py /path/to/your-media --type movie --probe
+python3 scripts/media_integrity_guard.py check-file /path/to/video.mkv --json
+
+# SQLite-consistent backup & safe restore previews
+./scripts/backup_configs.sh --dry-run
+./scripts/restore_from_backup.sh --dry-run /path/to/backup.tar.gz
+
+# Read-only container update report & Docker maintenance dry-run
+python3 scripts/container_update_report.py --dry-run
+./scripts/docker_maintenance.sh --dry-run
+```
+
+## Verified CI Status & Honest Limitations
+
+- **Verified in CI / Linux test environment:** Linux `x86_64`, Python `3.12` (stdlib only), GNU Bash `5.2`, Docker Compose `v2.40+`; **150/150** isolated unit/integration tests (including local read-only Web Control Panel security/parity/DE-localization/export tests, DE/EN installer i18n parity, optional `--start-stack` guards, opt-in EBML integrity guard & SABnzbd/ARR hook tests, opt-in automatic 3-stage retention time-progression tests, reversible season quarantine/restore/resume/separate-purge tests, daemon shutdown restore, SABnzbd 5.x `set_config` response-shape regression tests, Jellyfin 12 boot polling, and in-process HTTP contract tests for 14 opt-in `media-sync` task loops, `jellyfin_config.py`, `sync_collections.py`, orphan alias import, live Discord progress cards, and explicit Jellyfin access sync — **not** live upstream mutations for contract-only tasks); ShellCheck (`--severity=error`); Compose validation across base + **13 profiles / 20 services + 5 overlays**; hardened `media-sync` container builds (with/without `INSTALL_FFMPEG=true`); clean-host **Single-Tier & Two-Tier E2E**; **optional profiles E2E** (`bazarr`, `seerr`, `maintainerr` `:ro` media, `caddy` local `:80` proxy check without ACME, `socket-proxy` GET-only `405`, `beszel`, `dozzle`, `diun`, `autoheal`, `code-server`, and `recyclarr:9.1.0` CLI smoke); and **live local API E2E** (`bootstrap_stack.py` dry-run/apply/idempotency with 0 indexers, `media-sync` reads/auth-isolation/missing-mount/dry-run guard, Jellyfin 12 `/Startup/Configuration` readiness + `access_sync` apply/idempotency/rollback + `/Branding/Configuration` apply/snapshot/rollback + `user_watch_items` read + live `BoxSet` removal preserving synthetic Movie & `.mp4`, SABnzbd 5.2.0 `speedlimit` + `misc` tuning apply/restore + `pause`/`resume` + `is_throttled` + `queue_control` dry-run, Radarr `qualityprofile` + `manualimport` + `unfound_movies` reads, hybrid real-fs season quarantine/restore, auto-retention fail-closed dry-run check, and Recyclarr `v9.1.0 sync --preview` (`exit 0`, zero deprecation warning)).
+- **Web Control Panel (Phase 1) status & manual verification note:** `scripts/web_panel.py` is strictly read-only / plan-only (no apply, start, stop, delete, update, shell, or raw Docker-socket endpoints). Interactive browser click-through was verified on an isolated Ubuntu ARM VM prior to the small DE-localization and export-feedback polish; the updated browser export file save itself should be re-checked interactively on a desktop browser (headless CI has no browser binary). Locally authorized apply/start and optional API wiring via `scripts/bootstrap_stack.py` are planned next phases and **not** active yet.
+- **Not runtime-verified / excluded:** `beszel-agent` (requires hub key/token), `remote-cloudflare`, `remote-tailscale`, Caddy external ACME/Let's Encrypt TLS, live Discord webhook delivery, live upstream mutations for `*arr` import/delete, Seerr, Maintainerr, `sab_queue_control` purges, and full live Sonarr episode-file quarantine (contract/hybrid tested only), `arm64`/`aarch64` CI runners, macOS/Windows/Podman, hardware GPU transcoding overlays, `cpu_thermal_limit.py` on physical sensors/cpufreq, `host_maintenance.py --apply` with real `apt`, real Usenet providers/indexers, real downloads, real `*arr` media deletions, custom branded themes/banners, binary patches, private `ScheduledTasks/*.js`, Seerr role-specific permission sync, blind `usenet_cleanup.emergency()` wipe, and proprietary client homescreen YAML.
+- `scripts/backup_configs.sh` uses GNU `tar` options (`--transform`, `--warning=no-file-changed`).
+- `templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example` modifies a binary inside `linuxserver/jellyfin` and must be re-tested after every Jellyfin image update.
+- Always consult official upstream documentation before configuring Usenet providers, indexers, quality profiles, or request workflows.

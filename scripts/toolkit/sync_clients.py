@@ -232,7 +232,7 @@ class JellyfinApiClient(_BaseClient):
             "POST",
             f"{self.base_url}/ScheduledTasks/{safe_id}/Triggers",
             headers=self._headers(),
-            json_body=triggers,
+            data=triggers,
             timeout=timeout,
             service=self.service,
             max_retries=0,

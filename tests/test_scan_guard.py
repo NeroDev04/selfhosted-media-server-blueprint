@@ -360,6 +360,35 @@ class ScanGuardTests(unittest.TestCase):
             self.assertEqual(rep["exit_code"], doctor.EXIT_UNHEALTHY)
             self.assertTrue(any("scan guard" in i.lower() for i in rep["issues"]))
 
+    def test_jellyfin_client_update_task_triggers_uses_valid_http_signature(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from toolkit.sync_clients import JellyfinApiClient
+
+        seen: list[tuple[str, str]] = []
+
+        class _H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                seen.append((self.path, self.rfile.read(length).decode("utf-8")))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cli = JellyfinApiClient(f"http://127.0.0.1:{srv.server_port}", "synth-tok")
+            self.assertTrue(cli.update_task_triggers("task-ref-1", []))
+            self.assertEqual(seen, [("/ScheduledTasks/task-ref-1/Triggers", "[]")])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

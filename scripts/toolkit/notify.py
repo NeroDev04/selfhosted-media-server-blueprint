@@ -21,28 +21,21 @@ def build_payload(
     severity: str = "info",
     notify_format: str = "generic",
     source: str = "mediaserver-template",
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Build either a generic JSON webhook payload or a Discord webhook embed."""
     clean_lines = [sanitize_text(line) for line in lines]
     clean_title = sanitize_text(title)
     if notify_format.lower() == "discord":
-        color_map = {
-            "ok": 0x25C58C,
-            "info": 0x22C5DC,
-            "warn": 0xF89544,
-            "error": 0xF05264,
-        }
-        return {
-            "embeds": [
-                {
-                    "title": clean_title[:256],
-                    "description": "\n".join(clean_lines)[:3800],
-                    "color": color_map.get(severity.lower(), 0x8292A8),
-                    "footer": {"text": source[:100]},
-                }
-            ],
-            "allowed_mentions": {"parse": []},
-        }
+        from .sync_cards import _format_discord_status_embed
+
+        return _format_discord_status_embed(
+            clean_title,
+            clean_lines,
+            severity=severity,
+            source=source,
+            lang=lang,
+        )
     return {
         "source": source,
         "severity": severity.lower(),

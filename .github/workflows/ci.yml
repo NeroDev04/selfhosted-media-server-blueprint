@@ -45,6 +45,7 @@ jobs:
             scripts/docker_maintenance.sh \
             scripts/setup_host.sh \
             scripts/run_tests.sh \
+            tests/update_stack_e2e.sh \
             templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example
 
   container-smoke:
@@ -169,3 +170,18 @@ jobs:
           print("WEB_PANEL_APPLY_START_E2E_OK (0600 files, only jellyfin started, 0 token leaks)")
           PY
           E2E_OK=1
+
+  update-stack-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Isolated real-container update_stack.py E2E (dry-run, healthy update, health-failure rollback)
+        run: ./tests/update_stack_e2e.sh

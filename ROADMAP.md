@@ -5,7 +5,7 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)**, and **Milestone 4 (`#4` — read-only Bootstrap preview default; opt-in `--enable-apply` API linking with in-memory discovery only, `.env` untouched, 0 indexers)** are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
+> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)**, **Milestone 4 (`#4` — read-only Bootstrap preview default; opt-in `--enable-apply` API linking with in-memory discovery only, `.env` untouched, 0 indexers)**, **Milestone 5 (`#5` — CLI-only `scripts/update_stack.py`, dry-run default, immutable `@sha256` digests, verified pre-update backup, `--no-deps` sequential update, DE/EN rollback guide)**, and the **Jellyfin 12 `BoxSet` timing test fix** (PR #24) are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 
@@ -23,7 +23,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 | **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | **Implemented** *(Seerr/Bazarr manual)* | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`) with **0 indexers** |
 | **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | **Implemented** *(opt-in `--enable-apply`)* | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
 | **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | **Implemented** *(opt-in `--enable-apply`)* | Complete first-run flow inside the loopback UI without exposing any secret values |
-| **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | Planned | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
+| **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | **Implemented** *(CLI-only)* | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
 | **6. Mount-Outage Scan Guard** | **#6** Opt-in library-scan inhibition in `media-sync` | Planned | Protect library metadata when storage mounts disappear or flap |
 | **7. Visual E2E & ARM64 Matrix** | **#8** Reproducible synthetic screenshots / browser E2E + ARM64 CI workflow | Planned | Verified UI regressions, honest anonymized previews, and first-class ARM64 coverage |
 
@@ -92,7 +92,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Partial service failure (`401`/timeout) is reported cleanly per service without aborting healthy services.
 
 ### #5 — Controlled Stack Updates (`scripts/update_stack.py`) *(Milestone 5)*
-- **Status:** Planned
+- **Status:** **Implemented** *(CLI-only — no Web Panel update route)* (`scripts/update_stack.py`, `--dry-run` default, explicit `--services` + immutable `repo[:tag]@sha256:<64hex>` targets or `--diun-pending`, shared exclusive flock + `install_in_progress`/symlink/update-journal gates, fail-closed active stream/queue/import checks, mandatory verified `backup_configs.sh` + separate `0600` `.env` backup, sequential `--no-deps --pull never` recreate with sibling ID verification, health & strict HTTP probes, preserved previous images, DE/EN rollback guide with DB-migration caution, real isolated container E2E via `tests/update_stack_e2e.sh`)
 - **Value:** Provides a dry-run-default update workflow with pre-checks (refuses incomplete state and symlinks), image tag/digest diff preview, scoped `pull`/`up -d` for selected profiles only, post-update health polling, and exact rollback commands.
 - **Effort:** Medium
 - **Dependencies:** #1 (`doctor`/health checks) and #7 (`install_in_progress` guard).
@@ -128,7 +128,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 
 | Task | Status | Scope | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
-| **Stabilize Jellyfin 12 BoxSet timing test** | Planned | Investigate the intermittent async deletion staleness in `tests/live_e2e_harness.py` (where a deleted disposable `BoxSet` briefly remains listed in Jellyfin 12) | Root cause documented and fixed cleanly via proper readiness/eventual-consistency handling **without** weakening deletion/preservation assertions; repeated live E2E runs pass consistently |
+| **Stabilize Jellyfin 12 BoxSet timing test** | **Implemented** | Settled `Scan Media Library` / `Collection*` tasks via `GET /ScheduledTasks` before `BoxSet` create/delete in `tests/live_e2e_harness.py` (PR #24) with extra non-secret failure diagnostics | Root cause documented and fixed cleanly without weakening deletion/preservation assertions |
 | **End-to-end installer E2E workflow** | Planned | Add an isolated clean-host CI job covering `install.py --apply --yes` → readiness checks → optional `--start-stack` → `doctor` check | Verified on a clean temporary directory/host with synthetic media only; confirms `0600` `.env`/state permissions, exact selected profiles/overlays, secret preservation on re-run, and clean teardown |
 
 ## Deliberate Non-Goals (Out of Scope)

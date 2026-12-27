@@ -23,6 +23,7 @@ for bash_file in \
     scripts/docker_maintenance.sh \
     scripts/setup_host.sh \
     scripts/run_tests.sh \
+    tests/update_stack_e2e.sh \
     templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example; do
     bash -n "$bash_file"
 done
@@ -30,6 +31,7 @@ echo "    Shell syntax OK."
 
 echo "==> [2/3] Python compilation checks..."
 python3 -m py_compile \
+    scripts/bootstrap_stack.py \
     scripts/container_update_report.py \
     scripts/host_maintenance.py \
     scripts/install.py \
@@ -42,6 +44,7 @@ python3 -m py_compile \
     scripts/sab_integrity_hook.py \
     scripts/season_quarantine.py \
     scripts/setup_wizard.py \
+    scripts/update_stack.py \
     scripts/web_panel.py \
     scripts/toolkit/*.py \
     tests/*.py

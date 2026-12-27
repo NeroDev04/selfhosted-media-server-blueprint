@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)**, **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)** und **Etappe 4 (`#4` — Read-only Bootstrap-Vorschau Standard; Opt-in `--enable-apply` API-Verdrahtung nur mit In-Memory-Key-Discovery, `.env` unverändert, 0 Indexer)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)**, **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)**, **Etappe 4 (`#4` — Read-only Bootstrap-Vorschau Standard; Opt-in `--enable-apply` API-Verdrahtung nur mit In-Memory-Key-Discovery, `.env` unverändert, 0 Indexer)**, **Etappe 5 (`#5` — CLI-only `scripts/update_stack.py`, Dry-run-Standard, unveränderliche `@sha256`-Digests, verifiziertes Pflicht-Backup, sequentielles `--no-deps`, DE/EN-Rollback-Anleitung)** sowie der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
@@ -23,7 +23,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(Seerr/Bazarr manuell)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
 | **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | **Umgesetzt** *(Opt-in `--enable-apply`)* | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | **Umgesetzt** *(Opt-in `--enable-apply`)* | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
-| **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | Geplant | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
+| **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | **Umgesetzt** *(CLI-only)* | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
 | **6. Mount-Ausfall-Schutz** | **#6** Opt-in-Blockade für Bibliotheks-Scans in `media-sync` | Geplant | Schutz der Bibliotheks-Metadaten bei fehlenden oder wackeligen Speicher-Mounts |
 | **7. Visuelle E2E & ARM64-Matrix** | **#8** Reproduzierbare synthetische Screenshots / Browser-E2E + ARM64-CI-Matrix | Geplant | Verifizierte UI-Regressionen, ehrliche anonymisierte Vorschauen und vollwertige ARM64-Abdeckung |
 
@@ -92,7 +92,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Teilfehler (`401`/Timeout) werden pro Dienst sauber ausgewiesen, ohne übrige Dienste abzubrechen.
 
 ### #5 — Kontrollierte Stack-Updates (`scripts/update_stack.py`) *(Etappe 5)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** *(CLI-only — keine Update-Route im Web-Panel)* (`scripts/update_stack.py`, `--dry-run`-Standard, explizite `--services` + unveränderliche `repo[:tag]@sha256:<64hex>`-Ziele oder `--diun-pending`, gemeinsamer exklusiver Lock + `install_in_progress`-/Symlink-/Update-Journal-Gates, fail-closed Prüfung aktiver Streams/Queues/Imports, verifiziertes Pflicht-Backup via `backup_configs.sh` + separate `0600`-`.env`-Sicherung, sequentielles `--no-deps --pull never`-Recreate mit Geschwister-ID-Prüfung, Health- & strikte HTTP-Probes, erhaltenes Altimage, DE/EN-Rollback-Anleitung inkl. DB-Migrations-Hinweis, realer isolierter Container-E2E via `tests/update_stack_e2e.sh`)
 - **Nutzen:** Bietet einen Dry-run-Standard-Update-Workflow mit Vorabprüfungen (blockiert unvollständigen State und Symlinks), Image-Tag-/Digest-Diff, gezieltem `pull`/`up -d` nur für gewählte Profile, Health-Polling nach dem Update und exakten Rollback-Befehlen.
 - **Aufwand:** Mittel
 - **Abhängigkeiten:** #1 (`doctor`/Health-Checks) und #7 (`install_in_progress`-Guard).
@@ -128,7 +128,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 | Aufgabe | Status | Umfang | Akzeptanzkriterien |
 | :--- | :--- | :--- | :--- |
-| **Bekannter Jellyfin-12-`BoxSet`-Timing-Test** | Geplant | Ursache der sporadischen asynchronen Löschverzögerung in `tests/live_e2e_harness.py` analysieren (gelöschtes Test-`BoxSet` bleibt in Jellyfin 12 kurz sichtbar) | Ursache dokumentiert und sauber über Bereitschafts-/Konsistenzprüfung behoben, **ohne** Lösch-/Erhalt-Assertions abzuschwächen; wiederholte Live-E2E-Läufe stabil grün |
+| **Bekannter Jellyfin-12-`BoxSet`-Timing-Test** | **Umgesetzt** | Wartet in `tests/live_e2e_harness.py` (PR #24) via `GET /ScheduledTasks` auf Idle von `Scan Media Library` / `Collection*` vor `BoxSet`-Create/Delete, inkl. nicht-sensitiver Fehlerdiagnose | Ursache dokumentiert und sauber behoben, ohne Lösch-/Erhalt-Assertions abzuschwächen |
 | **Echter Installer-E2E-Workflow** | Geplant | Isolierten Clean-Host-CI-Job für `install.py --apply --yes` → Bereitschaftsprüfungen → optionales `--start-stack` → `doctor`-Prüfung ergänzen | Läuft in sauberem temporärem Verzeichnis/Host nur mit synthetischen Medien; bestätigt `0600`-`.env`/State, exakt gewählte Profile/Overlays, Erhalt lokaler Secrets beim Wiederholen und sauberes Aufräumen |
 
 ## Bewusste Nicht-Ziele (außerhalb des Scopes)

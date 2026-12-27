@@ -567,8 +567,8 @@ services:
       - "-stoponwatchdog"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${SOCKET_PROXY_PORT:-2375}:2375"
+    # Intentionally NO host ports published: dozzle, diun, and beszel-agent connect
+    # strictly over the internal `socket-proxy-net` bridge (tcp://socket-proxy:2375).
     networks:
       - socket-proxy-net
     healthcheck:
@@ -631,7 +631,6 @@ services:
     image: ${BESZEL_AGENT_IMAGE:-henrygd/beszel-agent:0.21.2}
     container_name: beszel-agent
     profiles: ["monitoring"]
-    network_mode: host
     restart: unless-stopped
     read_only: true
     volumes:
@@ -640,11 +639,14 @@ services:
     environment:
       - TZ=${TIMEZONE:-UTC}
       - DATA_DIR=/var/lib/beszel-agent
-      - LISTEN=${BESZEL_AGENT_LISTEN:-127.0.0.1:45876}
-      - HUB_URL=http://127.0.0.1:${BESZEL_PORT:-8090}
-      - DOCKER_HOST=tcp://127.0.0.1:${SOCKET_PROXY_PORT:-2375}
+      - LISTEN=${BESZEL_AGENT_LISTEN:-45876}
+      - HUB_URL=http://beszel:8090
+      - DOCKER_HOST=tcp://socket-proxy:2375
       - KEY=${BESZEL_AGENT_KEY:-}
       - TOKEN=${BESZEL_AGENT_TOKEN:-}
+    networks:
+      - default
+      - socket-proxy-net
     healthcheck:
       test: ["CMD", "/agent", "health"]
       interval: 30s
@@ -764,6 +766,7 @@ services:
     image: ${AUTOHEAL_IMAGE:-willfarrell/autoheal@sha256:a68a939c31a2dc8ed043cfe20c91efd6d06ad685726fc66fcedeaf38cb21c6e2}
     container_name: autoheal
     profiles: ["autoheal"]
+    user: "65534:${DOCKER_GID:-65534}"
     restart: unless-stopped
     network_mode: none
     read_only: true
@@ -773,9 +776,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - AUTOHEAL_CONTAINER_LABEL=autoheal
-      - AUTOHEAL_INTERVAL=30
-      - AUTOHEAL_START_PERIOD=120
-      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=15
+      - AUTOHEAL_INTERVAL=${AUTOHEAL_INTERVAL:-30}
+      - AUTOHEAL_START_PERIOD=${AUTOHEAL_START_PERIOD:-120}
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=${AUTOHEAL_DEFAULT_STOP_TIMEOUT:-15}
     security_opt:
       - no-new-privileges:true
     cap_drop:

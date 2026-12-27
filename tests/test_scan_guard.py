@@ -102,8 +102,9 @@ class ScanGuardTests(unittest.TestCase):
             self.assertFalse(r0["blocked"])
             self.assertEqual(r0["cards"], [])
 
-            # 2. Simulate media mount outage (missing canary — never recreate it!)
-            (media_d / ".mount_ok").unlink()
+            # 2. Simulate media mount outage by moving original canary aside (keeps original inode alive!)
+            orig_canary = root / ".mount_ok.orig"
+            (media_d / ".mount_ok").rename(orig_canary)
             r1 = evaluate_scan_guard(
                 guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
                 required_stable_cycles=3, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=110.0,
@@ -124,52 +125,49 @@ class ScanGuardTests(unittest.TestCase):
             self.assertEqual(r1b["cards"], [])
             self.assertEqual(r1b["jellyfin_task_action"], "already_paused")
 
-            # 3. Restore exact same canary (same inode & content hash via rename back? Save original inode!)
-            # First test partial outage: restore media canary as new file -> identity mismatch triggers manual_confirm!
+            # 3. Deterministically test replaced canary with distinct inode (orig_canary still holds old inode
+            # on ALL POSIX filesystems including ext4 and tmpfs!) -> must force manual_confirm_required.
             (media_d / ".mount_ok").write_text("media-id-v1\n", encoding="utf-8")
-            st_ino_changed = (media_d / ".mount_ok").stat().st_ino != st["baseline_identity"]["media_canary"]["ino"]
-            if st_ino_changed:
-                r_mm = evaluate_scan_guard(
-                    guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
-                    required_stable_cycles=3, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=130.0,
-                )
-                self.assertEqual(r_mm["status"], STATUS_MANUAL_CONFIRM)
-                self.assertTrue(r_mm["blocked"])
-                self.assertTrue(r_mm["pending_identity_confirm_hash"])
-                # Confirm wrong hash stays blocked
-                r_bad = evaluate_scan_guard(
-                    guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
-                    required_stable_cycles=3, confirm_identity_hash="0" * 64,
-                    pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=135.0,
-                )
-                self.assertEqual(r_bad["status"], STATUS_MANUAL_CONFIRM)
-                # Confirm exact hash transitions to stabilizing (still blocked until 3 stable cycles!)
-                r_ok_c = evaluate_scan_guard(
-                    guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
-                    required_stable_cycles=3, confirm_identity_hash=r_mm["pending_identity_confirm_hash"],
-                    pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=140.0,
-                )
-                self.assertEqual(r_ok_c["status"], STATUS_STABILIZING)
-                self.assertTrue(r_ok_c["blocked"])
+            self.assertNotEqual(
+                (media_d / ".mount_ok").stat().st_ino,
+                st["baseline_identity"]["media_canary"]["ino"],
+            )
+            r_mm = evaluate_scan_guard(
+                guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
+                required_stable_cycles=3, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=130.0,
+            )
+            self.assertEqual(r_mm["status"], STATUS_MANUAL_CONFIRM)
+            self.assertTrue(r_mm["blocked"])
+            self.assertTrue(r_mm["pending_identity_confirm_hash"])
+            # Confirm wrong hash stays blocked
+            r_bad = evaluate_scan_guard(
+                guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
+                required_stable_cycles=3, confirm_identity_hash="0" * 64,
+                pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=135.0,
+            )
+            self.assertEqual(r_bad["status"], STATUS_MANUAL_CONFIRM)
+            # Confirm exact hash transitions to stabilizing (counts confirmed cycle as 1/3, still blocked!)
+            r_ok_c = evaluate_scan_guard(
+                guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)},
+                required_stable_cycles=3, confirm_identity_hash=r_mm["pending_identity_confirm_hash"],
+                pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=140.0,
+            )
+            self.assertEqual((r_ok_c["status"], r_ok_c["consecutive_stable"], r_ok_c["blocked"]), (STATUS_STABILIZING, 1, True))
+            orig_canary.unlink()
 
-            # 4. Flapping test: 2 healthy -> 1 partial outage (downloads_dir missing) resets counter -> 3 healthy recovers!
+            # 4. Flapping test: 2nd stable -> 1 partial outage (downloads_dir missing) resets counter -> 3 healthy recovers!
             # Move dl_d aside for 1 cycle to simulate partial outage without losing inode
             dl_bak = root / "downloads_bak"
-            if st["status"] != STATUS_STABILIZING:
-                st["status"] = STATUS_OUTAGE
-                st["consecutive_stable"] = 0
-            r_s1 = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=150.0)
-            self.assertEqual((r_s1["status"], r_s1["consecutive_stable"], r_s1["blocked"]), (STATUS_STABILIZING, 1, True))
-            r_s2 = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=160.0)
+            r_s2 = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=150.0)
             self.assertEqual((r_s2["status"], r_s2["consecutive_stable"], r_s2["blocked"]), (STATUS_STABILIZING, 2, True))
             dl_d.rename(dl_bak)
-            r_flap = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=170.0)
+            r_flap = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=160.0)
             self.assertEqual((r_flap["status"], r_flap["consecutive_stable"], r_flap["blocked"]), (STATUS_OUTAGE, 0, True))
             dl_bak.rename(dl_d)
 
             # Reset counter -> 1, 2, 3 (fail Jellyfin restore on 3rd -> keeps backup & stays stabilizing!)
+            evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=170.0)
             evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=180.0)
-            evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=190.0)
             jf.fail_post = True
             r_rf = evaluate_scan_guard(guard=guard, state=st, extra_paths={"downloads_dir": str(dl_d)}, required_stable_cycles=3, jellyfin=jf, apply_actions=True, now=200.0)
             self.assertEqual(r_rf["status"], STATUS_STABILIZING)

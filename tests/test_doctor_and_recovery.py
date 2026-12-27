@@ -518,6 +518,103 @@ class DoctorTests(unittest.TestCase):
         )
         self.assertTrue(any("rootless" in w.lower() for w in rep["warnings"]), rep["warnings"])
 
+    def test_doctor_port_env_scoping_and_invalid_port_fail_closed(self) -> None:
+        self._install_clean(profiles=["media-management"])
+        # Append custom RADARR_PORT in .env while injecting a different shell-only override:
+        # Doctor MUST probe the .env port (no unintended shell widening) and reject invalid .env ports.
+        self.env_out.write_text(
+            self.env_out.read_text(encoding="utf-8") + "\nRADARR_PORT=25778\nSONARR_PORT=22989\n",
+            encoding="utf-8",
+        )
+        seen_urls: list[str] = []
+
+        class _CapHttp:
+            def request_raw(self, _method, url, **_kw):
+                seen_urls.append(url)
+                if "/health" in url:
+                    return 200, "text/plain", "Healthy", None
+                return 200, "application/json", '{"status":"OK"}', None
+
+            def request(self, _method, url, **_kw):
+                seen_urls.append(url)
+                return 200, {}, None
+
+        def ok_runner(argv, **_kw):
+            if "ps" in argv and "--format" in argv:
+                return _fake_cp(
+                    0,
+                    json.dumps([
+                        {"Service": "jellyfin", "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "State": "running", "Health": "healthy"},
+                        {"Service": "sonarr", "State": "running", "Health": "healthy"},
+                        {"Service": "bazarr", "State": "running", "Health": "healthy"},
+                    ]),
+                )
+            return _fake_cp(0, "")
+
+        with mock.patch.dict(os.environ, {"RADARR_PORT": "17777"}, clear=False):
+            rep = doctor.run_doctor(
+                schema=self.schema, env_example=self.env_example,
+                env_output=self.env_out, state_output=self.state_out,
+                runner=ok_runner, which=lambda _n: "/usr/bin/docker",
+                http_client=_CapHttp(),
+            )
+        self.assertTrue(any(":25778/ping" in u for u in seen_urls), seen_urls)
+        self.assertTrue(any(":22989/ping" in u for u in seen_urls), seen_urls)
+        self.assertFalse(any(":17777/" in u for u in seen_urls), seen_urls)
+        self.assertEqual(rep["install_state"], "healthy", rep["issues"])
+
+        # Invalid port in .env must produce an explicit issue instead of silently falling back to 7878
+        seen_urls.clear()
+        self.env_out.write_text(
+            self.env_out.read_text(encoding="utf-8").replace("RADARR_PORT=25778", "RADARR_PORT=invalid"),
+            encoding="utf-8",
+        )
+        rep_bad = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=ok_runner, which=lambda _n: "/usr/bin/docker",
+            http_client=_CapHttp(),
+        )
+        self.assertFalse(any(":7878/ping" in u for u in seen_urls), seen_urls)
+        self.assertTrue(any("RADARR_PORT" in i for i in rep_bad["issues"]), rep_bad["issues"])
+
+    def test_check_start_readiness_detects_fixed_name_collisions(self) -> None:
+        self._install_clean(profiles=["monitoring"])
+        cfg = ic.load_config_file(self.state_out, self.schema)
+        plan = ic.build_plan(cfg, self.schema, env_example=self.env_example, env_output=self.env_out, state_output=self.state_out, dry_run=True)
+
+        repo_dir = Path(self.tmp.name)
+        (repo_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+        def colliding_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, json.dumps({"Names": "jellyfin", "Labels": "com.docker.compose.project=other-stack"}))
+            if argv[:3] == ["docker", "network", "inspect"] and "media-net" in argv:
+                return _fake_cp(0, json.dumps({"com.docker.compose.project": "other-stack"}))
+            if argv[:3] == ["docker", "network", "inspect"] and "socket-proxy-net" in argv:
+                return _fake_cp(0, json.dumps({"com.docker.compose.project": "my-stack"}))
+            return _fake_cp(0, "")
+
+        # Collision with different project fails closed
+        self.env_out.write_text(self.env_out.read_text(encoding="utf-8") + "\nCOMPOSE_PROJECT_NAME=my-stack\n", encoding="utf-8")
+        res = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=repo_dir, runner=colliding_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(res["ready"])
+        self.assertTrue(any("jellyfin" in b and "other-stack" in b for b in res["blockers"]), res["blockers"])
+        self.assertTrue(any("media-net" in b and "other-stack" in b for b in res["blockers"]), res["blockers"])
+        self.assertFalse(any("socket-proxy-net" in b for b in res["blockers"]), res["blockers"])
+
+        # Same project produces zero false-positive collisions
+        def same_project_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, json.dumps({"Names": "jellyfin", "Labels": "com.docker.compose.project=my-stack"}))
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(0, json.dumps({"com.docker.compose.project": "my-stack"}))
+            return _fake_cp(0, "")
+
+        res_ok = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=repo_dir, runner=same_project_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(any("collision" in b.lower() for b in res_ok["blockers"]), res_ok["blockers"])
+
 
 if __name__ == "__main__":
     unittest.main()

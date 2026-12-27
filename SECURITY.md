@@ -5,7 +5,7 @@
 1. **No public ports by default:**
    Every published port in `docker-compose.yml` binds to `${BIND_ADDRESS:-127.0.0.1}` across the core stack and **all 13 optional profiles** (20 services). Remote/LAN exposure requires explicit user configuration behind TLS/authentication or a private VPN.
 2. **No public admin interfaces or default passwords:**
-   All secrets, API keys, passwords, tokens, and provider/indexer settings in `.env.example` are empty. `code-server` refuses to launch without `CODE_SERVER_PASSWORD`; `socket-proxy` falls back to `65534:65534` when `DOCKER_GID` is unset.
+   All secrets, API keys, passwords, tokens, and provider/indexer settings in `.env.example` are empty. `code-server` refuses to launch without `CODE_SERVER_PASSWORD`; `socket-proxy` and `autoheal` fall back to `65534:65534` when `DOCKER_GID` is unset.
 3. **Least-privilege media mounts:**
    `jellyfin`, `maintainerr`, and `media-sync` mount `MEDIA_DIR` **read-only** (`:ro,rslave`). Read-write access to `MEDIA_DIR` is granted only to the explicit opt-in `usenet` and `media-management` profiles.
 4. **Fail-closed mount & API guards:**
@@ -42,8 +42,8 @@
 | `usenet` / `media-management` | Containers receive RW access to `MEDIA_DIR` and hold local API keys / authorized provider credentials. | Bind to `127.0.0.1`; enable authentication inside each app; mount guard stays ON; back up encrypted. |
 | `retention` (`maintainerr`) | Rules you create can delete media via Radarr/Sonarr APIs. | `MEDIA_DIR` mounted `:ro,rslave`; test rules in dry-run/preview mode; keep favorites/keep tags excluded. |
 | `automation` (`media-sync`) | If double/triple opt-in is enabled, can adjust download limits, pause queues, emit webhooks, or delete retention candidates. | Defaults to dry-run + proposal-only + `SAB_THROTTLE_ENABLED=false`; runs `read_only: true`, `cap_drop: [ALL]`, non-root. |
-| `monitoring` / `updates` (`socket-proxy`) | Exposes read-only Docker metadata (may include env metadata). | Keep on internal `socket-proxy-net`; never expose port `2375` externally. |
-| `autoheal` | Mounts `/var/run/docker.sock` **read-write** (high privilege if compromised). | Disabled by default; SHA-256 digest pinned; label opt-in (`autoheal=true`) only. |
+| `monitoring` / `updates` (`socket-proxy`) | Exposes read-only Docker metadata (may include env metadata). | Strictly internal `socket-proxy-net` (`internal: true`) — **zero host ports published**; GET-only (`POST -> 405`); `beszel-agent` connects internally to `tcp://socket-proxy:2375` without mounting `docker.sock`. |
+| `autoheal` | Mounts `/var/run/docker.sock` **read-write** (high privilege if compromised). | Disabled by default; SHA-256 digest pinned; runs non-root `65534:${DOCKER_GID:-65534}` with `cap_drop: [ALL]`, `read_only: true`, `network_mode: none`; label opt-in (`autoheal=true`) only; never `chown`/`chmod` the host socket. |
 | `tools` (`code-server`) | Browser IDE inside a container. | Loopback only, mandatory password, workspace `:ro`; stop after use. |
 | `remote-cloudflare` / `remote-tailscale` | External access path to local services. | Enforce MFA / zero-trust ACLs; never expose internal admin tools unauthenticated. |
 | `proxy` (`caddy`) | Terminates HTTP/HTTPS and proxies to internal services when exposed beyond loopback. | Binds to `127.0.0.1:8088/8448` by default; expose only behind explicit firewall/TLS rules and keep admin UIs private. |

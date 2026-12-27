@@ -104,9 +104,9 @@ All profiles are disabled by default and bind strictly to `127.0.0.1`:
 | `retention` | `maintainerr` (`6246`) | Media mounted `:ro,rslave`; define your own rules in UI |
 | `quality-profiles` | `recyclarr` (one-shot) | Empty config dir; place your own `recyclarr.yml` before running `run --rm recyclarr sync` |
 | `automation` | `media-sync` (no port) | Set internal URLs (e.g. `http://jellyfin:8096`) and keys in `.env`; stays **dry-run** unless explicitly overridden |
-| `monitoring` | `socket-proxy` (`2375`), `beszel` (`8090`), `beszel-agent`, `dozzle` (`8888`) | Set `DOCKER_GID` and `BESZEL_AGENT_KEY` locally |
+| `monitoring` | `socket-proxy` (internal only), `beszel` (`8090`), `beszel-agent`, `dozzle` (`8888`) | Set `DOCKER_GID` and `BESZEL_AGENT_KEY`/`TOKEN` locally (no host port `2375`) |
 | `updates` | `socket-proxy`, `diun` | Notification-only update collector (no auto-updates) |
-| `autoheal` | `autoheal` | Opt-in label `autoheal=true`; mounts Docker socket RW (see [SECURITY.md](SECURITY.md)) |
+| `autoheal` | `autoheal` | Opt-in label `autoheal=true`; non-root `65534:${DOCKER_GID}`; mounts Docker socket RW (see [SECURITY.md](SECURITY.md)) |
 | `remote-cloudflare` | `cloudflared` | Outbound tunnel; requires `CLOUDFLARE_TUNNEL_TOKEN` |
 | `remote-tailscale` | `tailscale` | Userspace mode; authenticate locally |
 | `tools` | `code-server` (`8443`) | Set strong `CODE_SERVER_PASSWORD`; workspace mounted `:ro` |

@@ -231,17 +231,24 @@ jobs:
 
       - name: Start monitoring, diun, autoheal, and code-server (disposable runtime password)
         run: |
-          # Set disposable runtime password strictly inside ephemeral runner .env (masked, never printed)
+          # Set disposable runtime password & host docker GID strictly inside ephemeral runner .env (masked, never printed)
           RAND_PW="$(openssl rand -hex 16)"
+          DOCKER_GID_LIVE="$(stat -c '%g' /var/run/docker.sock)"
           echo "::add-mask::${RAND_PW}"
           sed -i "s/^CODE_SERVER_PASSWORD=$/CODE_SERVER_PASSWORD=${RAND_PW}/" "$E2E_ROOT/.env"
+          sed -i "s/^DOCKER_GID=$/DOCKER_GID=${DOCKER_GID_LIVE}/" "$E2E_ROOT/.env"
+          {
+            echo "AUTOHEAL_INTERVAL=2"
+            echo "AUTOHEAL_START_PERIOD=0"
+            echo "AUTOHEAL_DEFAULT_STOP_TIMEOUT=1"
+          } >> "$E2E_ROOT/.env"
           unset RAND_PW
 
           COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile monitoring --profile updates --profile autoheal --profile tools)
-          # Start all ops services (note: beszel-agent requires user-created hub key/token to stay connected; verified separately)
+          # Start ops services first; beszel-agent is paired below with disposable runtime hub credentials
           "${COMPOSE[@]}" up -d socket-proxy beszel dozzle diun autoheal code-server
 
-          SERVICES="socket-proxy beszel dozzle diun code-server"
+          SERVICES="socket-proxy beszel dozzle diun autoheal code-server"
           for attempt in $(seq 1 36); do
             OUT="$("${COMPOSE[@]}" ps --format json)"
             RES="$(python3 -c '
@@ -264,12 +271,36 @@ jobs:
             sleep 5
           done
           "${COMPOSE[@]}" ps
+          echo "AUTOHEAL_HEALTHY_NONROOT_OK"
 
-          # Verify autoheal is running (label opt-in container with no healthcheck)
-          test "$(docker inspect -f '{{.State.Running}}' autoheal)" = "true"
-          echo "AUTOHEAL_RUNNING_OK"
+      - name: Verify autoheal restarts ONLY labeled unhealthy containers
+        run: |
+          docker rm -f bp-ah-labeled bp-ah-unlabeled >/dev/null 2>&1 || true
+          docker run -d --name bp-ah-labeled --network none --label autoheal=true \
+            --health-cmd "exit 1" --health-interval 2s --health-retries 1 --health-start-period 0s \
+            python:3.12-alpine sleep 120
+          docker run -d --name bp-ah-unlabeled --network none \
+            --health-cmd "exit 1" --health-interval 2s --health-retries 1 --health-start-period 0s \
+            python:3.12-alpine sleep 120
+          T0_LBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-labeled)"
+          T0_UNLBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-unlabeled)"
+          OK=0
+          for attempt in $(seq 1 15); do
+            sleep 2
+            T_LBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-labeled)"
+            if [ "$T_LBL" != "$T0_LBL" ]; then
+              OK=1
+              break
+            fi
+          done
+          T1_UNLBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-unlabeled)"
+          docker logs autoheal | tail -n 10
+          docker rm -f bp-ah-labeled bp-ah-unlabeled >/dev/null 2>&1 || true
+          test "$OK" = "1"
+          test "$T1_UNLBL" = "$T0_UNLBL"
+          echo "AUTOHEAL_SELECTIVE_RESTART_OK"
 
-      - name: Verify loopback-only bindings, socket-proxy GET-only enforcement, and endpoints
+      - name: Verify loopback-only bindings, zero host socket-proxy port, GET-only proxy, and Beszel container metrics
         run: |
           COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile monitoring --profile updates --profile autoheal --profile tools)
           STATUS_OUT="$("${COMPOSE[@]}" ps --format json)"
@@ -278,12 +309,13 @@ jobs:
           raw = sys.argv[1].strip()
           rows = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]
           for r in rows:
+              svc = r.get("Service")
               for pub in r.get("Publishers") or []:
                   if pub.get("PublishedPort", 0) > 0:
+                      assert svc != "socket-proxy", f"socket-proxy must NOT publish host ports: {pub}"
                       url = pub.get("URL", "")
-                      svc = r.get("Service")
                       assert url == "127.0.0.1", f"Non-loopback binding on {svc}: {pub}"
-          print("LOOPBACK_ONLY_OK")
+          print("LOOPBACK_AND_NO_HOST_SOCKET_PROXY_OK")
           ' "$STATUS_OUT"
 
           # Verify socket-proxy allows GET /_ping and blocks mutating POST /containers/create inside socket-proxy-net
@@ -301,6 +333,86 @@ jobs:
           print("SOCKET_PROXY_RO_OK")
           '
 
+          # Pair beszel-agent with disposable hub credentials and assert real container metrics arrive via internal socket-proxy-net
+          python3 - "$E2E_ROOT/.env" <<'PY'
+          import json, secrets, sys, time, urllib.request
+          from pathlib import Path
+
+          def req_json(method, url, payload=None, token=None):
+              hdr = {"Content-Type": "application/json"}
+              if token:
+                  hdr["Authorization"] = token
+              data = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(url, method=method, data=data, headers=hdr)
+              with urllib.request.urlopen(req, timeout=5) as r:
+                  return json.loads(r.read().decode())
+
+          pw = "CiOnly!" + secrets.token_hex(12)
+          print(f"::add-mask::{pw}")
+          req_json("POST", "http://127.0.0.1:8090/api/beszel/create-user", {"email": "ci@example.invalid", "password": pw, "passwordConfirm": pw})
+          auth = req_json("POST", "http://127.0.0.1:8090/api/collections/users/auth-with-password", {"identity": "ci@example.invalid", "password": pw})
+          tok = auth["token"]
+          print(f"::add-mask::{tok}")
+          pub = req_json("GET", "http://127.0.0.1:8090/api/beszel/getkey", token=tok)
+          utok = req_json("POST", "http://127.0.0.1:8090/api/beszel/universal-token?enable=1", token=tok)
+          req_json("POST", "http://127.0.0.1:8090/api/collections/systems/records", {"name": "ci-node", "host": "beszel-agent", "port": "45876", "users": [auth["record"]["id"]]}, token=tok)
+          agent_tok = utok["token"]
+          hub_key = pub["key"]
+          print(f"::add-mask::{agent_tok}")
+          env_p = Path(sys.argv[1])
+          txt = env_p.read_text(encoding="utf-8")
+          lines = []
+          for line in txt.splitlines():
+              if line.startswith("BESZEL_AGENT_KEY="):
+                  lines.append(f"BESZEL_AGENT_KEY={hub_key}")
+              elif line.startswith("BESZEL_AGENT_TOKEN="):
+                  lines.append(f"BESZEL_AGENT_TOKEN={agent_tok}")
+              else:
+                  lines.append(line)
+          env_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          tok_p = env_p.parent / ".beszel_ci_tok"
+          tok_p.write_text(tok, encoding="utf-8")
+          tok_p.chmod(0o600)
+          PY
+          "${COMPOSE[@]}" up -d beszel-agent
+          for attempt in $(seq 1 20); do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' beszel-agent 2>/dev/null || echo starting)" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' beszel-agent)" = "healthy"
+          # Confirm beszel-agent mounts zero docker.sock and has both internal networks
+          test "$(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' beszel-agent | grep -c 'docker.sock' || true)" = "0"
+          NETS="$(docker inspect -f '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}' beszel-agent)"
+          echo "BESZEL_AGENT_NETS=${NETS}"
+          echo "$NETS" | grep -q 'media-net'
+          echo "$NETS" | grep -q 'socket-proxy-net'
+          # Assert REAL container metrics arrive in Beszel hub via internal socket-proxy-net
+          python3 - "$E2E_ROOT/.beszel_ci_tok" <<'PY'
+          import json, sys, time, urllib.request
+          from pathlib import Path
+          tok_p = Path(sys.argv[1])
+          tok = tok_p.read_text(encoding="utf-8").strip()
+          try:
+              for attempt in range(1, 26):
+                  req = urllib.request.Request(
+                      "http://127.0.0.1:8090/api/collections/containers/records?perPage=20",
+                      headers={"Authorization": tok},
+                  )
+                  with urllib.request.urlopen(req, timeout=5) as r:
+                      items = json.loads(r.read().decode()).get("items", [])
+                  if items:
+                      names = sorted({str(it.get("name", "")) for it in items})
+                      print(f"BESZEL_CONTAINER_METRICS_OK count={len(items)} sample={names[:6]}")
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("ERROR: Beszel hub received zero container metrics via socket-proxy-net")
+          finally:
+              tok_p.unlink(missing_ok=True)
+          PY
+
           # Check Beszel, Dozzle, and code-server loopback endpoints
           for url in \
             "http://127.0.0.1:8090/api/health" \
@@ -313,6 +425,7 @@ jobs:
       - name: Teardown isolated optional ops stack
         if: always()
         run: |
+          docker rm -f bp-ah-labeled bp-ah-unlabeled >/dev/null 2>&1 || true
           if [ -f "$E2E_ROOT/.env" ]; then
             docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" \
               --profile monitoring --profile updates --profile autoheal --profile tools \

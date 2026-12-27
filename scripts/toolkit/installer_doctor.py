@@ -139,14 +139,15 @@ def _expected_services(profiles: list[str], schema: dict[str, Any]) -> list[str]
     return seen
 
 
-def _parse_port(raw: str, default_port: int) -> int:
+def _resolve_doctor_port(env_map: dict[str, str], port_key: str, default_port: int) -> tuple[int | None, str]:
+    """Resolve port strictly from .env (no shell widening) using shared installer_core validation."""
+    raw = str(env_map.get(port_key) or "").strip()
+    if not raw:
+        return default_port, ""
     try:
-        val = int(str(raw).strip())
-        if 1 <= val <= 65535:
-            return val
-    except (TypeError, ValueError):
-        pass
-    return default_port
+        return ic.parse_validated_port(raw, port_key), ""
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def _match_service_row(svc: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -401,8 +402,11 @@ def run_doctor(
     running_svcs = {s["service"] for s in services_report if s["state"] == "running"}
     jf_url = ""
     if is_loopback and "jellyfin" in running_svcs:
-        jf_port = _parse_port(env_map.get("JELLYFIN_PORT", "8096"), 8096)
-        jf_url = f"http://{probe_host}:{jf_port}"
+        jf_port, jf_port_err = _resolve_doctor_port(env_map, "JELLYFIN_PORT", 8096)
+        if jf_port_err:
+            issues.append(f"Invalid port configuration for jellyfin: {jf_port_err}")
+        else:
+            jf_url = f"http://{probe_host}:{jf_port}"
 
     hc_result = healthcheck.run_healthcheck(
         data_dir=data_dir if (install_state != "not_installed" and mg_enabled) else "",
@@ -440,7 +444,10 @@ def run_doctor(
         for svc, (port_key, def_port, path, expect) in LOCAL_HTTP_PROBES.items():
             if svc == "jellyfin" or svc not in running_svcs:
                 continue
-            port = _parse_port(env_map.get(port_key, str(def_port)), def_port)
+            port, port_err = _resolve_doctor_port(env_map, port_key, def_port)
+            if port_err:
+                issues.append(f"Invalid port configuration for {svc}: {port_err}")
+                continue
             url = f"http://{probe_host}:{port}{path}"
             if hasattr(client, "request_raw"):
                 st, ctype, raw_body, err = client.request_raw("GET", url, timeout=timeout, allow_redirects=False, disable_proxy=True)

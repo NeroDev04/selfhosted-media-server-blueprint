@@ -10,3 +10,6 @@
 
 # Weekly read-only container update report (never modifies containers)
 # 15 5 * * 0 /usr/bin/python3 <PROJECT_DIR>/scripts/container_update_report.py --project-dir <PROJECT_DIR> --policy <PROJECT_DIR>/host/maintenance/container-policy.example.json --dry-run >> <PROJECT_DIR>/runtime/backups/update-report.log 2>&1
+
+# Optional every-2-minute non-destructive EBML integrity & hook-event watcher (requires opt-in compose/integrity-hooks.yml for hook logs)
+# */2 * * * * /usr/bin/python3 <PROJECT_DIR>/scripts/media_integrity_guard.py watch --state <PROJECT_DIR>/runtime/integrity/state.json --env-file <PROJECT_DIR>/.env --sab-events-log <PROJECT_DIR>/runtime/config/sabnzbd/logs/integrity_guard_events.jsonl --radarr-post-log <PROJECT_DIR>/runtime/config/radarr/logs/integrity_post_import.jsonl --sonarr-post-log <PROJECT_DIR>/runtime/config/sonarr/logs/integrity_post_import.jsonl --radarr-log <PROJECT_DIR>/runtime/config/radarr/logs/radarr.txt --sonarr-log <PROJECT_DIR>/runtime/config/sonarr/logs/sonarr.txt --json --alert >> <PROJECT_DIR>/runtime/integrity/watch.log 2>&1

@@ -1,4 +1,4 @@
-"""Validate docker-compose.yml, all 13 profiles, 4 overlays, and .env.example safety defaults."""
+"""Validate docker-compose.yml, all 13 profiles, 5 overlays, and .env.example safety defaults."""
 
 from __future__ import annotations
 
@@ -145,7 +145,13 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(ms_env["MEDIA_SYNC_STAGE3_DELETE_FAVORITES"], "false")
 
         # Every optional overlay must validate syntactically
-        for overlay in ("gpu-intel.yml", "gpu-vaapi-generic.yml", "gpu-nvidia.yml", "thermal-linux-example.yml"):
+        for overlay in (
+            "gpu-intel.yml",
+            "gpu-vaapi-generic.yml",
+            "gpu-nvidia.yml",
+            "thermal-linux-example.yml",
+            "integrity-hooks.yml",
+        ):
             cp_ov = subprocess.run(
                 [
                     "docker", "compose",
@@ -159,6 +165,37 @@ class ComposeAndEnvTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(cp_ov.returncode, 0, f"{overlay}: {cp_ov.stderr + cp_ov.stdout}")
+
+        # Base stack must NOT mount integrity hooks unless the opt-in overlay is included
+        for svc_name in ("sabnzbd", "radarr", "sonarr"):
+            targets = {v.get("target") for v in full["services"][svc_name].get("volumes", [])}
+            self.assertNotIn("/scripts/sab_integrity_hook.py", targets)
+            self.assertNotIn("/scripts/arr_post_import_hook.sh", targets)
+            self.assertNotIn("/usr/local/lib/integrity/media_integrity_guard.py", targets)
+
+        # Opt-in integrity-hooks overlay mounts all hooks read-only
+        cp_hooks = subprocess.run(
+            [
+                "docker", "compose",
+                "-f", str(REPO_ROOT / "docker-compose.yml"),
+                "-f", str(REPO_ROOT / "compose" / "integrity-hooks.yml"),
+                "--profile", "usenet",
+                "--profile", "media-management",
+                "config", "--format", "json",
+            ],
+            env=synth_env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_hooks.returncode, 0, cp_hooks.stderr + cp_hooks.stdout)
+        hooks_cfg = json.loads(cp_hooks.stdout)
+        sab_vols = {v.get("target"): v for v in hooks_cfg["services"]["sabnzbd"].get("volumes", [])}
+        self.assertTrue(sab_vols["/scripts/sab_integrity_hook.py"].get("read_only"))
+        self.assertTrue(sab_vols["/usr/local/lib/integrity/media_integrity_guard.py"].get("read_only"))
+        for arr_svc in ("radarr", "sonarr"):
+            arr_vols = {v.get("target"): v for v in hooks_cfg["services"][arr_svc].get("volumes", [])}
+            self.assertTrue(arr_vols["/scripts/arr_post_import_hook.sh"].get("read_only"))
 
         # tools profile keeps fail-closed entrypoint check when PASSWORD is empty
         cp_no_pw = subprocess.run(

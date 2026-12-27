@@ -1,0 +1,35 @@
+# Optional opt-in EBML media integrity hooks overlay.
+# Mounts read-only pre-import (SABnzbd) and post-import (Radarr/Sonarr) hooks
+# WITHOUT modifying the default docker-compose.yml mounts or behavior.
+#
+# All hooks are non-destructive: they never delete downloads or media files.
+#   - SABnzbd hook: marks confirmed truncated MKVs with .media_integrity_blocked
+#     and exits 2 (requires `script_can_fail = 1` in SABnzbd to mark Failed).
+#     Ambiguous headers (`unclear`) exit 0 and only emit a JSONL warning.
+#   - Radarr/Sonarr hook: POSIX shell CustomScript (On Download / On Upgrade)
+#     checking existence, non-zero size, copy size, and 4-byte EBML magic, then
+#     appending a JSONL event for `scripts/media_integrity_guard.py watch`.
+#
+# Usage:
+#   docker compose \
+#     -f docker-compose.yml \
+#     -f compose/integrity-hooks.yml \
+#     --profile usenet \
+#     --profile media-management \
+#     up -d
+#
+# See FIRST_RUN.md for SABnzbd script_can_fail and Radarr/Sonarr CustomScript setup.
+
+services:
+  sabnzbd:
+    volumes:
+      - ./scripts/sab_integrity_hook.py:/scripts/sab_integrity_hook.py:ro
+      - ./scripts/media_integrity_guard.py:/usr/local/lib/integrity/media_integrity_guard.py:ro
+
+  radarr:
+    volumes:
+      - ./scripts/arr_post_import_hook.sh:/scripts/arr_post_import_hook.sh:ro
+
+  sonarr:
+    volumes:
+      - ./scripts/arr_post_import_hook.sh:/scripts/arr_post_import_hook.sh:ro

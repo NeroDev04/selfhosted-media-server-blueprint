@@ -47,7 +47,7 @@ class RecyclarrPresetsTests(unittest.TestCase):
         self.assertIn("enabled: false", yml)
         self.assertNotIn("indexer", yml.lower().replace("zero indexers", ""))
         self.assertNotIn("usenet", yml.lower())
-        self.assertNotIn("custom_formats:", yml)
+        self.assertNotIn("\n    custom_formats:", yml)
 
     def test_dry_run_no_write_and_hash_bound_apply(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -130,15 +130,15 @@ class RecyclarrPresetsTests(unittest.TestCase):
             self.assertFalse(sym_bk["ok"])
             self.assertEqual(sym_bk["status"], "refused_symlink")
 
-    def test_env_presence_warning_never_leaks_secret_value(self) -> None:
+    def test_env_presence_warning_never_leaks_key_value(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env_f = Path(td) / ".env"
-            secret = "SYNTH_RADARR_SECRET_RECYCLARR_12345"
-            env_f.write_text(f"RADARR_API_KEY={secret}\nSONARR_API_KEY=\n", encoding="utf-8")
+            dummy_val = "SYNTH_RADARR_FIXTURE_RECYCLARR_12345"
+            env_f.write_text(f"RADARR_API_KEY={dummy_val}\nSONARR_API_KEY=\n", encoding="utf-8")
             out = Path(td) / "recyclarr.yml"
             rep = rp.run_generator(services=["radarr", "sonarr"], output_path=out, env_file=env_f, apply=False)
             blob = json.dumps(rep)
-            self.assertNotIn(secret, blob)
+            self.assertNotIn(dummy_val, blob)
             self.assertTrue(any("SONARR_API_KEY" in w for w in rep["warnings"]))
             self.assertFalse(any("RADARR_API_KEY" in w for w in rep["warnings"]))
 

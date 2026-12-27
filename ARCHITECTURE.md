@@ -18,6 +18,7 @@ compose/
   gpu-vaapi-generic.yml           Optional generic /dev/dri VA-API overlay
   gpu-nvidia.yml                  Optional NVIDIA example overlay (untested)
   thermal-linux-example.yml       Optional Linux cpufreq/hwmon thermal limiter
+  integrity-hooks.yml             Optional opt-in SABnzbd/ARR EBML integrity hooks overlay
 scripts/
   setup_wizard.py                 Guided English setup wizard (dry-run, auto-sizing, device detection)
   bootstrap_stack.py              Optional local API wiring helper (dry-run default, no indexers)
@@ -35,6 +36,9 @@ scripts/
   setup_host.sh                   Opt-in directory/host setup (dry-run default)
   healthcheck.py                  Read-only host/mount/HTTP health check
   media_audit.py                  Read-only media organization & ffprobe audit
+  media_integrity_guard.py        Opt-in stdlib EBML/size integrity guard & log/OOM watcher (zero deletions)
+  sab_integrity_hook.py           Opt-in SABnzbd 5.2+ pre-import EBML hook (writes .media_integrity_blocked)
+  arr_post_import_hook.sh         Opt-in POSIX sh Radarr/Sonarr post-import check (JSONL event log)
   run_tests.sh                    Isolated test & syntax runner
   toolkit/
     http_client.py                Stdlib HTTP client, retry/backoff, secret masking
@@ -118,6 +122,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Backup, SQLite integrity, mirror, `rclone`, restore | **Complete** | `scripts/backup_configs.sh`, `scripts/restore_from_backup.sh` | `test_backup_restore.py`, Clean-Host E2E |
 | Monitoring, Diun report, Docker/host maintenance | **Complete (opt-in)** | `container_update_report.py`, `host_maintenance.py`, `docker_maintenance.sh`, `diun_collect.sh` | `test_maintenance.py`, `e2e-optional-profiles.yml` (host `apt --apply` fake-only) |
 | Linux CPU thermal limiter + systemd unit template | **Complete (opt-in)** | `scripts/cpu_thermal_limit.py`, `compose/thermal-linux-example.yml`, `host/systemd/cpu-thermal-limit.service.example` | `test_maintenance.py` (fake sysfs/cpufreq only) |
+| Lightweight EBML integrity guard & hooks | **Complete (opt-in)** | `scripts/media_integrity_guard.py`, `scripts/sab_integrity_hook.py`, `scripts/arr_post_import_hook.sh`, `compose/integrity-hooks.yml` | `test_media_integrity_guard.py`, `test_integrity_hooks.py`, `test_compose_and_env.py` (synthetic MKVs & fake APIs; live host/SAB/ARR hooks not run in CI) |
 | Jellyfin branding/CSS/dashboard configurator | **Complete (opt-in)** | `scripts/jellyfin_config.py`, `templates/jellyfin/` | `test_jellyfin_config_and_collections.py`, `live_e2e_harness.py` (live apply/rollback) |
 | Private themes, binary patches, `ScheduledTasks/*.js` | **Excluded** | Omitted intentionally | Unlicensed / version-coupled private assets |
 | Recyclarr starter skeletons | **Partial (neutral skeletons)** | `templates/recyclarr/*.yml.example` | `e2e-optional-profiles.yml` (CLI smoke) + `e2e-live-api.yml` (`sync --preview` `exit 0`); language/TRaSH IDs excluded |
@@ -136,7 +141,7 @@ tests/                            Isolated tests with synthetic fixtures only
 
 | Area | Layer | Status |
 | :--- | :--- | :--- |
-| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 94/94 tests, ShellCheck, base + 13 profiles / 20 services + 4 overlays) |
+| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 126/126 tests, ShellCheck, base + 13 profiles / 20 services + 5 overlays) |
 | `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |

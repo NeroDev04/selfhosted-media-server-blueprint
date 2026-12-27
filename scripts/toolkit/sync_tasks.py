@@ -30,6 +30,22 @@ from .sync_media_ops import RetryCircuitBreaker, classify_queue_record, identity
 from .sync_queue import compute_tuning_diff
 
 MAX_RECOVERY_RECORDS = 100
+INTEGRITY_BLOCKED_MARKER = ".media_integrity_blocked"
+
+
+def _is_integrity_blocked(path: str) -> bool:
+    """Return True when a folder or its immediate parent carries the integrity block marker."""
+    if not path:
+        return False
+    try:
+        if os.path.isdir(path) and os.path.exists(os.path.join(path, INTEGRITY_BLOCKED_MARKER)):
+            return True
+        parent = os.path.dirname(path)
+        if parent and os.path.exists(os.path.join(parent, INTEGRITY_BLOCKED_MARKER)):
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def _safe_str(val: Any) -> str:
@@ -63,6 +79,8 @@ def run_auto_import_task(
         state = str(rec.get("trackedDownloadState") or "").lower()
         output_path = str(rec.get("outputPath") or "").strip()
         if status == "ok" and state in ("importpending", "importblocked") and output_path:
+            if _is_integrity_blocked(output_path):
+                continue
             title = _safe_str(rec.get("title") or output_path)
             result["proposals"].append({"service": app_name, "action": cmd_name, "title": title, "path": output_path})
             if apply_actions and client.post_command({"name": cmd_name, "path": output_path}):
@@ -803,6 +821,8 @@ def run_usenet_cleanup_task(
                 continue
             if active_titles and _matches_any_title(entry.name, active_titles):
                 continue
+            if _is_integrity_blocked(str(entry)):
+                continue
             result["proposals"].append({"kind": kind, "path": entry.name, "age_hours": round(age / 3600.0, 1)})
             if apply_actions:
                 try:
@@ -1012,6 +1032,8 @@ def run_force_import_task(
         out_path = Path(out_raw)
         if out_path.is_symlink() or not _path_within_dir(out_path, base_resolved):
             continue
+        if _is_integrity_blocked(out_raw):
+            continue
         try:
             if out_path.exists() and os.stat(out_path.resolve()).st_dev != base_dev:
                 continue
@@ -1030,6 +1052,8 @@ def run_force_import_task(
                 continue
             cand_path = Path(str(cand["path"]))
             if cand_path.is_symlink() or not _path_within_dir(cand_path, base_resolved):
+                continue
+            if _is_integrity_blocked(str(cand_path)):
                 continue
             if cand_path.exists():
                 try:
@@ -1141,6 +1165,8 @@ def run_orphan_alias_import_task(
             continue
         if not _path_within_dir(entry, base_resolved):
             continue
+        if _is_integrity_blocked(str(entry)):
+            continue
         try:
             st = entry.stat(follow_symlinks=False)
             if st.st_dev != base_dev:
@@ -1173,6 +1199,8 @@ def run_orphan_alias_import_task(
                 continue
             cp = Path(str(cand["path"]))
             if cp.is_symlink() or not _path_within_dir(cp, entry.resolve()):
+                continue
+            if _is_integrity_blocked(str(cp)):
                 continue
             if cp.exists():
                 try:

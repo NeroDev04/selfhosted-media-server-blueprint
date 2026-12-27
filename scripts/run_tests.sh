@@ -12,7 +12,8 @@ cd "$REPO_ROOT"
 echo "==> [1/3] Shell syntax checks..."
 for sh_file in \
     scripts/require_mount_entrypoint.sh \
-    scripts/diun_collect.sh; do
+    scripts/diun_collect.sh \
+    scripts/arr_post_import_hook.sh; do
     sh -n "$sh_file"
 done
 
@@ -35,7 +36,9 @@ python3 -m py_compile \
     scripts/healthcheck.py \
     scripts/jellyfin_config.py \
     scripts/media_audit.py \
+    scripts/media_integrity_guard.py \
     scripts/media_sync.py \
+    scripts/sab_integrity_hook.py \
     scripts/season_quarantine.py \
     scripts/setup_wizard.py \
     scripts/toolkit/*.py \

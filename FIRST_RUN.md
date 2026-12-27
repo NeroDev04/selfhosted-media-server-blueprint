@@ -135,3 +135,26 @@ Before trusting backups on a real library, verify one full round trip in a tempo
 5. Pull and recreate only the affected service: `docker compose up -d <service>` (add matching `--profile` flag if optional).
 6. Verify health: `docker compose ps` and `python3 scripts/healthcheck.py ...`.
 7. **Rollback:** restore the previous pinned image tag in `.env`, stop the service, restore the pre-upgrade SQLite snapshot with `scripts/restore_from_backup.sh` if a DB migration ran, and restart.
+
+## 8. Optional EBML Media Integrity Guard & Hooks (Opt-In, Non-Destructive)
+
+The base `docker-compose.yml` does **not** mount integrity hooks by default. To enable lightweight stdlib EBML header checks (<= 128 KiB read + targeted 16-byte seeks; zero full scans, zero `ffprobe`, zero automatic deletions):
+
+1. **Include the optional overlay when starting `usenet` / `media-management`:**
+   ```bash
+   docker compose \
+     -f docker-compose.yml \
+     -f compose/integrity-hooks.yml \
+     --profile usenet \
+     --profile media-management \
+     up -d
+   ```
+2. **SABnzbd pre-import hook (optional):**
+   - Set `script_can_fail = 1` in SABnzbd (`Config -> Switches -> Queue`) so exit code `2` marks confirmed truncated jobs as `Failed` (preventing Radarr/Sonarr import).
+   - Select `/scripts/sab_integrity_hook.py` as the category/default post-processing script. Confirmed defects write a `.media_integrity_blocked` marker (never deleting files) that `media-sync`'s optional `auto_import`, `force_import`, `orphan_import`, and `usenet_cleanup` tasks skip. Ambiguous headers (`unclear`) log a JSONL warning and exit `0`.
+3. **Radarr & Sonarr post-import hook (optional):**
+   - Add a **Custom Script** notification (`On Download` / `On Upgrade`) pointing to `/scripts/arr_post_import_hook.sh` (POSIX `sh`, no Python required inside Alpine containers).
+   - It verifies file existence, non-zero size, copy size against the source file (when present), and 4-byte EBML magic (`1a45dfa3`), writing JSONL events to `/config/logs/integrity_post_import.jsonl`. Note that a non-zero exit logs an error in `*arr` history without deleting the imported file.
+4. **Optional host watcher (`watch`):**
+   - See the commented example in `host/crontab.example` running `scripts/media_integrity_guard.py watch` with explicit paths (no hardcoded defaults).
+   - Alerts are sent only when `--alert` is passed and `NOTIFY_WEBHOOK_URL` is configured (`NOTIFY_FORMAT=generic` default or `discord` opt-in). First run seeds log/API/JSONL offsets silently so existing history does not spam alerts.

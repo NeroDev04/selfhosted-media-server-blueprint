@@ -310,10 +310,26 @@ const state = {
   exportStatus: null,
   bootstrapError: null,
   savedServerApplyEnabled: false,
+  loginError: false,
 };
 
 function stripTicks(text) {
   return String(text || "").replace(/`/g, "");
+}
+
+function pickI18n(i18nObj, fallback) {
+  if (i18nObj && typeof i18nObj[state.lang] === "string" && i18nObj[state.lang]) {
+    return i18nObj[state.lang];
+  }
+  return fallback || "";
+}
+
+function pickI18nList(i18nObj, fallbackList) {
+  const fb = Array.isArray(fallbackList) ? fallbackList : [];
+  if (i18nObj && Array.isArray(i18nObj[state.lang]) && i18nObj[state.lang].length === fb.length) {
+    return i18nObj[state.lang];
+  }
+  return fb;
 }
 
 function locDetail(detail) {
@@ -432,6 +448,7 @@ function setLang(lang) {
   applyStaticLabels();
   if (state.schema) {
     if (lang === "de" && (!state.plan || !state.plan.localized)) {
+      renderAll();
       refreshPlan(true);
     } else {
       renderAll();
@@ -450,6 +467,11 @@ function applyStaticLabels() {
   document.getElementById("token-input").setAttribute("placeholder", ui("login_placeholder"));
   document.getElementById("login-hint").textContent = ui("login_hint");
   document.getElementById("login-submit").textContent = ui("login_submit");
+  const loginErr = document.getElementById("login-error");
+  if (loginErr && state.loginError) {
+    loginErr.textContent = ui("login_invalid");
+    loginErr.classList.remove("hidden");
+  }
   document.getElementById("nav-dashboard").textContent = ui("nav_dashboard");
   document.getElementById("nav-wizard").textContent = ui("nav_wizard");
   document.getElementById("nav-plan").textContent = ui("nav_plan");
@@ -622,7 +644,7 @@ function renderDashboard() {
         el("strong", { text: title }),
         el("span", { class: cls, text: chk.status.toUpperCase() }),
       ]),
-      el("div", { class: "prereq-detail", text: detail }),
+      el("div", { class: "prereq-detail", text: stripTicks(detail) }),
     ]));
   }
 
@@ -650,8 +672,8 @@ function renderWizardValidation() {
     banner.classList.add("hidden");
     return;
   }
-  const errors = locList("errors", state.plan.validation.errors);
-  const warnings = locList("warnings", state.plan.validation.warnings);
+  const errors = locList("errors", state.plan.validation.errors).map(stripTicks);
+  const warnings = locList("warnings", state.plan.validation.warnings).map(stripTicks);
   if (!errors.length && !warnings.length) {
     banner.classList.add("hidden");
     return;
@@ -694,7 +716,7 @@ function renderWizard() {
       if (f.type === "bool") {
         const cb = el("input", { type: "checkbox", checked: Boolean(state.config.base[f.id]) });
         cb.addEventListener("change", () => { state.config.base[f.id] = cb.checked; refreshPlan(); });
-        wrap.appendChild(el("label", { class: "option-toggle" }, [cb, loc.description]));
+        wrap.appendChild(el("label", { class: "option-toggle" }, [cb, stripTicks(loc.description)]));
       } else if (f.type === "enum") {
         const sel = el("select");
         for (const ch of f.choices) {
@@ -704,12 +726,12 @@ function renderWizard() {
         }
         sel.addEventListener("change", () => { state.config.base[f.id] = sel.value; refreshPlan(); });
         wrap.appendChild(sel);
-        wrap.appendChild(el("p", { class: "option-meta", text: loc.description }));
+        wrap.appendChild(el("p", { class: "option-meta", text: stripTicks(loc.description) }));
       } else {
         const inp = el("input", { type: "text", value: String(state.config.base[f.id] ?? "") });
         inp.addEventListener("change", () => { state.config.base[f.id] = inp.value; refreshPlan(); });
         wrap.appendChild(inp);
-        wrap.appendChild(el("p", { class: "option-meta", text: loc.description }));
+        wrap.appendChild(el("p", { class: "option-meta", text: stripTicks(loc.description) }));
       }
       grid.appendChild(wrap);
     }
@@ -734,11 +756,11 @@ function renderWizard() {
           el("label", { class: "option-toggle" }, [cb, loc.title]),
           el("span", { class: riskPillClass(entry.risk_level), text: `${ui("risk_lbl")}: ${locRisk(entry.risk_level)}` }),
         ]),
-        el("p", { class: "option-meta", text: `${ui("purpose")}: ${loc.description}` }),
+        el("p", { class: "option-meta", text: `${ui("purpose")}: ${stripTicks(loc.description)}` }),
         entry.prerequisites && entry.prerequisites.length
-          ? el("p", { class: "option-meta", text: `${ui("prereqs")}: ${loc.prerequisites.join("; ")}` })
+          ? el("p", { class: "option-meta", text: `${ui("prereqs")}: ${(loc.prerequisites || []).map(stripTicks).join("; ")}` })
           : null,
-        el("p", { class: "option-meta", text: `${ui("impact")}: ${loc.impact} (${ui("default_lbl")}: ${JSON.stringify(entry.default)})` }),
+        el("p", { class: "option-meta", text: `${ui("impact")}: ${stripTicks(loc.impact)} (${ui("default_lbl")}: ${JSON.stringify(entry.default)})` }),
       ]));
     }
     body.appendChild(list);
@@ -747,7 +769,7 @@ function renderWizard() {
       const opts = schema.options.filter((o) => o.category === cat.id);
       if (!opts.length) continue;
       const locCat = locEntry("categories", cat);
-      body.appendChild(el("h4", { class: "cat-heading", text: `${locCat.title} — ${locCat.description}` }));
+      body.appendChild(el("h4", { class: "cat-heading", text: `${locCat.title} — ${stripTicks(locCat.description)}` }));
       const list = el("div", { class: "option-list" });
       for (const opt of opts) {
         const loc = locEntry("options", opt);
@@ -779,11 +801,11 @@ function renderWizard() {
             control,
             el("span", { class: riskPillClass(opt.risk_level), text: `${ui("risk_lbl")}: ${locRisk(opt.risk_level)}` }),
           ]),
-          el("p", { class: "option-meta", text: `${ui("purpose")}: ${loc.description}` }),
+          el("p", { class: "option-meta", text: `${ui("purpose")}: ${stripTicks(loc.description)}` }),
           loc.prerequisites && loc.prerequisites.length
-            ? el("p", { class: "option-meta", text: `${ui("prereqs")}: ${loc.prerequisites.join("; ")}` })
+            ? el("p", { class: "option-meta", text: `${ui("prereqs")}: ${loc.prerequisites.map(stripTicks).join("; ")}` })
             : null,
-          el("p", { class: "option-meta", text: `${ui("impact")}: ${loc.impact} (${ui("default_lbl")}: ${JSON.stringify(opt.default)})` }),
+          el("p", { class: "option-meta", text: `${ui("impact")}: ${stripTicks(loc.impact)} (${ui("default_lbl")}: ${JSON.stringify(opt.default)})` }),
         ]));
       }
       body.appendChild(list);
@@ -805,10 +827,10 @@ function renderPlan() {
 
   const issues = document.getElementById("plan-issues");
   clear(issues);
-  const errors = locList("errors", state.plan.validation.errors);
-  const warnings = locList("warnings", state.plan.validation.warnings);
+  const errors = locList("errors", state.plan.validation.errors).map(stripTicks);
+  const warnings = locList("warnings", state.plan.validation.warnings).map(stripTicks);
   const confs = state.plan.validation.requires_confirmations;
-  const confReasons = locList("confirmation_reasons", confs.map((c) => c.reason));
+  const confReasons = locList("confirmation_reasons", confs.map((c) => c.reason)).map(stripTicks);
   if (errors.length) {
     issues.appendChild(el("div", { class: "alert alert-error" }, [
       el("strong", { text: `${ui("plan_errors")}: ` }),
@@ -847,7 +869,7 @@ function renderPlan() {
   const sl = document.getElementById("plan-steps-list");
   clear(sl);
   for (const s of locList("manual_next_steps", state.plan.manual_next_steps || [])) {
-    sl.appendChild(el("li", { text: s }));
+    sl.appendChild(el("li", { text: stripTicks(s) }));
   }
 }
 
@@ -868,13 +890,14 @@ function renderStoredBanners() {
     clear(det);
     if (!sr.ready) {
       det.appendChild(el("strong", { text: ui("start_blocked") }));
-      det.appendChild(el("ul", {}, (sr.blockers || []).map((b) => el("li", { text: stripTicks(b) }))));
+      det.appendChild(el("ul", {}, pickI18nList(sr.blockersI18n, sr.blockers).map((b) => el("li", { text: stripTicks(b) }))));
       document.getElementById("start-confirm-wrap").classList.add("hidden");
       document.getElementById("execute-start-btn").classList.add("hidden");
     } else {
       det.appendChild(el("div", { class: "alert alert-ok", text: ui("start_ready") }));
-      if ((sr.warnings || []).length) {
-        det.appendChild(el("ul", {}, sr.warnings.map((w) => el("li", { text: stripTicks(w) }))));
+      const warnItems = pickI18nList(sr.warningsI18n, sr.warnings);
+      if (warnItems.length) {
+        det.appendChild(el("ul", {}, warnItems.map((w) => el("li", { text: stripTicks(w) }))));
       }
       document.getElementById("start-confirm-wrap").classList.remove("hidden");
       document.getElementById("execute-start-btn").classList.remove("hidden");
@@ -933,9 +956,10 @@ function renderBootstrapReport(data, isApplyResult) {
   }
   sumEl.classList.remove("hidden");
 
-  if ((data.warnings || []).length) {
+  const warnItems = pickI18nList(data.warnings_i18n, data.warnings);
+  if (warnItems.length) {
     warnEl.appendChild(el("strong", { text: ui("bootstrap_warnings_lbl") }));
-    warnEl.appendChild(el("ul", {}, data.warnings.map((w) => el("li", { text: stripTicks(w) }))));
+    warnEl.appendChild(el("ul", {}, warnItems.map((w) => el("li", { text: stripTicks(w) }))));
     warnEl.classList.remove("hidden");
   } else {
     warnEl.classList.add("hidden");
@@ -953,8 +977,11 @@ function renderBootstrapReport(data, isApplyResult) {
   const actionErrorDetails = new Set();
   for (const act of data.actions || []) {
     const u = act.ui_status || act.status;
-    if (u === "error" && act.detail) actionErrorDetails.add(String(act.detail).trim().toLowerCase());
-    const msg = [locDetail(act.detail), stripTicks(act.hint || "")].filter(Boolean).join(" — ");
+    const enDet = String((act.detail_i18n && act.detail_i18n.en) || act.detail || "").trim().toLowerCase();
+    if (u === "error" && enDet) actionErrorDetails.add(enDet);
+    const detTxt = act.detail_i18n ? stripTicks(pickI18n(act.detail_i18n, act.detail)) : locDetail(act.detail);
+    const hintTxt = stripTicks(pickI18n(act.hint_i18n, act.hint));
+    const msg = [detTxt, hintTxt].filter(Boolean).join(" — ");
     tbody.appendChild(el("tr", {}, [
       el("td", { text: act.service || "" }),
       el("td", { text: locKind(act.kind) }),
@@ -964,11 +991,12 @@ function renderBootstrapReport(data, isApplyResult) {
     ]));
   }
   for (const err of data.errors || []) {
-    const rawMsg = String(err.message || "").trim();
-    const lowMsg = rawMsg.toLowerCase();
+    const enMsg = String((err.message_i18n && err.message_i18n.en) || err.message || "").trim().toLowerCase();
     // Deduplicate top-level errors already shown inside an action error row
-    if (Array.from(actionErrorDetails).some((d) => d && (lowMsg.includes(d) || d.includes(lowMsg)))) continue;
-    const msg = [locDetail(rawMsg), stripTicks(err.hint || "")].filter(Boolean).join(" — ");
+    if (Array.from(actionErrorDetails).some((d) => d && (enMsg.includes(d) || d.includes(enMsg)))) continue;
+    const msgTxt = err.message_i18n ? stripTicks(pickI18n(err.message_i18n, err.message)) : locDetail(err.message);
+    const hintTxt = stripTicks(pickI18n(err.hint_i18n, err.hint));
+    const msg = [msgTxt, hintTxt].filter(Boolean).join(" — ");
     tbody.appendChild(el("tr", {}, [
       el("td", { text: "—" }),
       el("td", { text: locKind("error") }),
@@ -989,7 +1017,7 @@ function renderBootstrapReport(data, isApplyResult) {
   ]));
   tblWrap.classList.remove("hidden");
 
-  const notes = data.next_steps || [];
+  const notes = pickI18nList(data.next_steps_i18n, data.next_steps);
   if (notes.length) {
     stepsWrap.appendChild(el("strong", { class: "tiny", text: ui("bootstrap_next_steps_lbl") }));
     stepsWrap.appendChild(el("ul", { class: "roadmap-list" }, notes.map((n) => el("li", { text: stripTicks(n) }))));
@@ -1171,11 +1199,23 @@ function bindEvents() {
     }
     if (!res.data.ready) {
       state.startNonce = "";
-      state.startReadiness = { ready: false, blockers: res.data.blockers || [], warnings: [] };
+      state.startReadiness = {
+        ready: false,
+        blockers: res.data.blockers || [],
+        blockersI18n: res.data.blockers_i18n || null,
+        warnings: [],
+        warningsI18n: null,
+      };
     } else {
       state.startNonce = res.data.nonce || "";
       state.startPlanSha = res.data.plan_sha256 || "";
-      state.startReadiness = { ready: true, blockers: [], warnings: res.data.warnings || [] };
+      state.startReadiness = {
+        ready: true,
+        blockers: [],
+        blockersI18n: null,
+        warnings: res.data.warnings || [],
+        warningsI18n: res.data.warnings_i18n || null,
+      };
     }
     state.startResult = null;
     document.getElementById("start-confirm-cb").checked = false;
@@ -1288,6 +1328,7 @@ function bindEvents() {
     document.getElementById("bootstrap-table-wrap").classList.add("hidden");
     document.getElementById("bootstrap-next-steps").classList.add("hidden");
     document.getElementById("global-alert").classList.add("hidden");
+    state.loginError = false;
     document.getElementById("login-error").classList.add("hidden");
     document.getElementById("export-status").classList.add("hidden");
     document.getElementById("apply-result").classList.add("hidden");
@@ -1300,6 +1341,7 @@ function bindEvents() {
     ev.preventDefault();
     const inp = document.getElementById("token-input");
     const err = document.getElementById("login-error");
+    state.loginError = false;
     err.classList.add("hidden");
     const res = await apiFetch("/api/auth/login", {
       method: "POST",
@@ -1307,10 +1349,12 @@ function bindEvents() {
     });
     inp.value = "";
     if (!res.ok) {
+      state.loginError = true;
       err.textContent = ui("login_invalid");
       err.classList.remove("hidden");
       return;
     }
+    state.loginError = false;
     state.csrf = res.data.csrf_token || "";
     await loadBootstrap();
   });

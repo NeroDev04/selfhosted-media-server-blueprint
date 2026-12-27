@@ -161,11 +161,13 @@ The base `docker-compose.yml` does **not** mount integrity hooks by default. To 
 
 ## 9. Rootless Docker Notes & Upstream Log Hygiene
 
-- **How UID/GID mapping behaves under rootless Docker:** Rootless Docker maps container `0:0` to your unprivileged host user, while container `PUID > 0` maps into your host `/etc/subuid` range (for example, `PUID=501` mapping to host `st_uid=524788`). As a result:
+- **Recommended default:** **Standard rootful Docker** (where `PUID:PGID` matches your host user directly) is the primary CI-verified and beginner-friendly operating mode.
+- **How UID/GID mapping behaves under rootless Docker:** Rootless Docker uses `RootlessKit` (`newuidmap`/`newgidmap`) to map container `0:0` to your unprivileged host user, while container `PUID > 0` maps into your host `/etc/subuid` range (verified on Ubuntu 26.04.1 ARM64 / rootless Docker `29.10.2`: `PUID=501` mapped to host `st_uid=524788`). As a result:
   - `bootstrap_stack.py --discover-keys` and the Web Panel keep owner checks **strictly fail-closed** (refusing subuid-owned `config.xml` / `0600` `sabnzbd.ini` with `EACCES` rather than relaxing ownership checks).
-  - Host-created `/data/media/movies` or `/data/media/tv` directories appear owned by `0:0` inside the container, so LinuxServer images running as `PUID > 0` may lack write permission (`HTTP 400` in Radarr/Sonarr).
-- **Safe options (never use `chmod 777` or automatic `chown`):**
-  1. Enter API keys manually in your local `0600` `.env` file (works cleanly with key discovery left OFF).
-  2. For rootless Docker specifically, set `PUID=0` and `PGID=0` *inside the rootless daemon* (maps directly to your unprivileged host user — **do not** use `PUID=0` on rootful Docker!), **or** intentionally adjust ownership of dedicated empty media dirs via `docker unshare chown` after reviewing the exact paths.
-  3. Or run standard rootful Docker where `PUID:PGID` matches your host user directly.
+  - Host-created `/data/media/movies` or `/data/media/tv` directories appear owned by `0:0` inside the container, so LinuxServer images running as `PUID > 0` may lack write permission (`HTTP 400` in Radarr/Sonarr when adding root folders).
+  - Note: `docker unshare` does **not** exist in the Docker CLI (`podman unshare` is Podman-only).
+- **Safe, honest options (never use `chmod 777`, blanket owner bypasses, or recursive `chown` of existing data):**
+  1. **Preferred for simplicity:** Run standard rootful Docker where `PUID:PGID` matches your host user directly.
+  2. **Manual key path on rootless Docker:** Leave key discovery **OFF** and enter API keys manually in your local `0600` `.env` file (verified working on rootless Docker for tags, SABnzbd download client, and Prowlarr app links).
+  3. **Known limitation for rootless `PUID > 0` media writes:** Because no live-verified least-privilege rootless bind-mount remap is bundled or CI-tested here, root-folder writes under rootless Docker with `PUID > 0` remain an explicit limitation unless you intentionally switch to rootful Docker or manage rootless volume/namespace ownership yourself (do **not** set `PUID=0` on rootful Docker).
 - **Upstream log hygiene:** Some upstream `*arr` releases (observed on Sonarr `4.0.20` during validation failures) can log `apikey` query parameters unredacted inside container logs on errors. Treat container logs as sensitive, never share raw log bundles publicly, and rotate API keys if they were ever exposed. The Blueprint's own `http_client.py` never returns raw upstream error bodies to the Web Panel UI.

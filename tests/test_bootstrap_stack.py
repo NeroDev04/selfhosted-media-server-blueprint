@@ -448,6 +448,30 @@ class BootstrapStackTests(unittest.TestCase):
         self.assertIn("warnings", bootstrap_stack.summarize_bootstrap_actions({"actions": [], "warnings": ["w1"]}))
         self.assertEqual(bootstrap_stack.summarize_bootstrap_actions({"actions": [], "warnings": ["w1"]})["warnings"], 1)
 
+        # German localization of structured HTTP 400 causes and discovery warnings preserves zero secret leakage
+        de_unw = bootstrap_stack._localize_note(c_unw, "de")
+        self.assertIn("nicht beschreibbar", de_unw)
+        self.assertNotIn("LEAK_ME_999", de_unw)
+        de_wl = bootstrap_stack._localize_note(c_wl, "de")
+        self.assertIn("hat den Hostnamen 'sabnzbd' abgelehnt", de_wl)
+        self.assertNotIn("LEAK_ME_888", de_wl)
+        de_cat = bootstrap_stack._localize_note("HTTP 400: configured category missing in download client", "de")
+        self.assertIn("konfigurierte Kategorie fehlt", de_cat)
+        de_subuid = bootstrap_stack._localize_note(
+            "unexpected owner uid=524788 (mapped into local subuid range 524288..1074266111; "
+            "likely rootless Docker user-namespace mapping — owner check stays fail-closed; enter API keys locally in 0600 .env): radarr/config.xml",
+            "de",
+        )
+        self.assertIn("unerwarteter Eigentümer uid=524788", de_subuid)
+        self.assertIn("Subuid-Bereich 524288..1074266111", de_subuid)
+        self.assertIn("radarr/config.xml", de_subuid)
+        de_eacces = bootstrap_stack._localize_note(msg_eacces, "de")
+        self.assertIn("Zugriff verweigert (EACCES)", de_eacces)
+        self.assertIn("sabnzbd/sabnzbd.ini", de_eacces)
+        self.assertNotIn("symlink", de_eacces.lower())
+        de_fail_rd = bootstrap_stack._localize_note("radarr: failed reading tags (HTTP 401)", "de")
+        self.assertEqual(de_fail_rd, "radarr: Lesefehler bei tags (HTTP 401)")
+
 
 if __name__ == "__main__":
     unittest.main()

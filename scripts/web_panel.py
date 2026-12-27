@@ -248,21 +248,39 @@ def _format_bootstrap_response(
                 "status": st,
                 "ui_status": ui_status,
                 "detail": display_detail,
+                "detail_i18n": {
+                    "en": detail_raw,
+                    "de": bootstrap_stack._localize_note(detail_raw, "de") if detail_raw else "",
+                },
                 "hint_code": hint_code,
                 "hint": hint_txt,
+                "hint_i18n": {
+                    "en": bootstrap_stack.get_hint_text(hint_code, "en") if hint_code else "",
+                    "de": bootstrap_stack.get_hint_text(hint_code, "de") if hint_code else "",
+                },
             }
         )
-    errors_out: list[dict[str, str]] = []
+    errors_out: list[dict[str, Any]] = []
     for err_raw in report.get("errors") or []:
         err_s = str(err_raw)
         hc = bootstrap_stack.classify_bootstrap_hint(err_s)
         errors_out.append(
             {
-                "message": err_s,
+                "message": bootstrap_stack._localize_note(err_s, lang),
+                "message_i18n": {
+                    "en": err_s,
+                    "de": bootstrap_stack._localize_note(err_s, "de"),
+                },
                 "hint_code": hc,
                 "hint": bootstrap_stack.get_hint_text(hc, lang),
+                "hint_i18n": {
+                    "en": bootstrap_stack.get_hint_text(hc, "en"),
+                    "de": bootstrap_stack.get_hint_text(hc, "de"),
+                },
             }
         )
+    raw_warnings = [str(w) for w in (report.get("warnings") or [])]
+    raw_steps = [str(s) for s in (report.get("next_steps") or [])]
     payload = {
         "ok": bool(report.get("ok")),
         "dry_run": bool(report.get("dry_run")),
@@ -277,9 +295,17 @@ def _format_bootstrap_response(
         "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
         "summary": bootstrap_stack.summarize_bootstrap_actions(report),
         "actions": actions_out,
-        "warnings": list(report.get("warnings") or []),
+        "warnings": [bootstrap_stack._localize_note(w, lang) for w in raw_warnings],
+        "warnings_i18n": {
+            "en": raw_warnings,
+            "de": [bootstrap_stack._localize_note(w, "de") for w in raw_warnings],
+        },
         "errors": errors_out,
-        "next_steps": [bootstrap_stack._localize_note(str(s), lang) for s in (report.get("next_steps") or [])],
+        "next_steps": [bootstrap_stack._localize_note(s, lang) for s in raw_steps],
+        "next_steps_i18n": {
+            "en": raw_steps,
+            "de": [bootstrap_stack._localize_note(s, "de") for s in raw_steps],
+        },
     }
     return _redact_bootstrap_obj(payload, repo_root=repo_root, secret_values=secret_values)
 
@@ -579,8 +605,9 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
 
         def _send_headers(self, status: int, content_type: str, length: int, extra: dict[str, str] | None = None) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(length))
+            if status != 204:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(length))
             for k, v in SECURITY_HEADERS.items():
                 self.send_header(k, v)
             if extra:
@@ -596,7 +623,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
 
         def _send_bytes(self, status: int, content_type: str, body: bytes, extra: dict[str, str] | None = None) -> None:
             self._send_headers(status, content_type, len(body), extra=extra)
-            self.wfile.write(body)
+            if status != 204 and body:
+                self.wfile.write(body)
 
         def _check_host_and_fetch(self, *, is_post: bool) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
@@ -706,6 +734,10 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
             path = parts.path
             qs = self._check_query_clean(parts.query)
             if qs is None:
+                return
+
+            if path == "/favicon.ico":
+                self._send_bytes(204, "image/x-icon", b"")
                 return
 
             if path in STATIC_ALLOWLIST:
@@ -1083,6 +1115,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         if readiness["ready"]
                         else ""
                     )
+                    raw_blockers = [_redact_text(b, state.repo_root) for b in readiness.get("blockers", [])]
+                    raw_warnings = [_redact_text(w, state.repo_root) for w in readiness.get("warnings", [])]
                     self._send_json(
                         200,
                         {
@@ -1091,8 +1125,16 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                             "plan_sha256": plan_sha,
                             "nonce": nonce,
                             "expires_in_sec": int(state._nonce_ttl_sec) if nonce else 0,
-                            "blockers": [_redact_text(b, state.repo_root) for b in readiness.get("blockers", [])],
-                            "warnings": [_redact_text(w, state.repo_root) for w in readiness.get("warnings", [])],
+                            "blockers": raw_blockers,
+                            "blockers_i18n": {
+                                "en": raw_blockers,
+                                "de": [i18n.localize_message(b, "de", schema=state.schema) for b in raw_blockers],
+                            },
+                            "warnings": raw_warnings,
+                            "warnings_i18n": {
+                                "en": raw_warnings,
+                                "de": [i18n.localize_message(w, "de", schema=state.schema) for w in raw_warnings],
+                            },
                             "compose_command_display": safe_plan["compose_command"],
                         },
                     )

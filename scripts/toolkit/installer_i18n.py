@@ -296,6 +296,22 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"^Start selected stack: (.+)$"),
         r"Ausgewählten Stack starten: \1",
     ),
+    (
+        re.compile(r"^Missing nested mountpoint directory: (.+) \(required because /data is mounted read-only; create it or run `([^`]+)`\)\.$"),
+        r"Fehlendes verschachteltes Mountpoint-Verzeichnis: \1 (nötig, weil /data read-only gemountet ist; lokal anlegen oder \2 ausführen).",
+    ),
+    (
+        re.compile(r"^Docker daemon is not reachable \(check service status and user permissions\)\.$"),
+        r"Docker-Daemon ist nicht erreichbar (Dienststatus und Benutzerrechte prüfen).",
+    ),
+    (
+        re.compile(r"^Docker Compose plugin \('docker compose'\) is not available\.$"),
+        r"Docker-Compose-Plugin ('docker compose') ist nicht verfügbar.",
+    ),
+    (
+        re.compile(r"^Rootless Docker detected(.*) with PUID=(\d+): container UIDs map into subuids on the host \(key discovery stays fail-closed on subuid-owned files, and host-owned /data/media dirs appear as 0:0 inside containers\)\. See FIRST_RUN\.md \(Rootless Docker Notes\) — enter API keys manually in 0600 \.env and never use chmod 777\.$"),
+        r"Rootless Docker erkannt\1 mit PUID=\2: Container-UIDs werden auf dem Host in Subuids gemappt (Key-Discovery bleibt bei Subuid-Dateien fail-closed, und Host-eigene /data/media-Ordner erscheinen im Container als 0:0). Siehe FIRST_RUN.md (Rootless Docker Notes) — API-Keys manuell in 0600-.env eintragen und niemals chmod 777 nutzen.",
+    ),
 )
 
 _DE_CACHE: dict[str, Any] | None = None

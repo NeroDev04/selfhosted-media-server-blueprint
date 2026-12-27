@@ -1097,12 +1097,55 @@ def run_bootstrap(
 
 
 def _localize_note(text: str, lang: str) -> str:
-    if lang != "de":
+    if lang != "de" or not text:
         return text
     for key in ("seerr_manual", "bazarr_manual", "jellyfin_manual", "prowlarr_indexers_note"):
         if text == _MESSAGES["en"][key]:
             return _MESSAGES["de"][key]
-    return text
+    out = text
+    # Deterministic German translations for safe structured HTTP errors & discovery warnings
+    replacements = (
+        ("folder is not writable by container user", "Ordner ist für den Container-Benutzer nicht beschreibbar"),
+        ("SABnzbd host_whitelist rejected hostname 'sabnzbd'", "SABnzbd host_whitelist hat den Hostnamen 'sabnzbd' abgelehnt"),
+        ("configured category missing in download client", "konfigurierte Kategorie fehlt im Download-Client"),
+        ("connection test failed (verify SABnzbd host_whitelist, URL, and API key)", "Verbindungstest fehlgeschlagen (SABnzbd host_whitelist, URL und API-Key prüfen)"),
+        ("authentication rejected", "Authentifizierung abgelehnt"),
+        ("already exists", "bereits vorhanden"),
+    )
+    for src, dst in replacements:
+        out = out.replace(src, dst)
+    out = re.sub(r"^([A-Z0-9_]+) or ([A-Z0-9_]+) not set$", r"\1 oder \2 nicht gesetzt", out)
+    out = re.sub(r"^([A-Z0-9_]+) not set$", r"\1 nicht gesetzt", out)
+    out = re.sub(r"^([a-z]+): failed reading ([^(]+) \((.+)\)$", r"\1: Lesefehler bei \2 (\3)", out)
+    out = re.sub(r"^([a-z]+): failed creating ([a-z_]+) '([^']+)' \((.+)\)$", r"\1: Fehler beim Anlegen von \2 '\3' (\4)", out)
+    out = re.sub(
+        r"^unexpected owner uid=(\d+) \(mapped into local subuid range ([^;]+); likely rootless Docker user-namespace mapping — owner check stays fail-closed; enter API keys locally in 0600 \.env\): (.+)$",
+        r"unerwarteter Eigentümer uid=\1 (liegt im lokalen Subuid-Bereich \2; wahrscheinlich Rootless-Docker-User-Namespace — Eigentümerprüfung bleibt fail-closed; API-Keys lokal in 0600-.env eintragen): \3",
+        out,
+    )
+    out = re.sub(
+        r"^unexpected owner uid=(\d+) \(expected (\d+) or 0\): (.+)$",
+        r"unerwarteter Eigentümer uid=\1 (erwartet \2 oder 0): \3",
+        out,
+    )
+    out = re.sub(
+        r"^permission denied \(([A-Z]+)\) reading (.+) \(likely rootless Docker subuid ownership or restrictive 0600 mode; enter API keys locally in 0600 \.env, never chmod 777\)$",
+        r"Zugriff verweigert (\1) beim Lesen von \2 (wahrscheinlich Rootless-Docker-Subuid-Besitz oder restriktiver 0600-Modus; API-Keys lokal in 0600-.env eintragen, niemals chmod 777)",
+        out,
+    )
+    out = re.sub(r"^refused symlink: (.+)$", r"Symlink verweigert: \1", out)
+    out = re.sub(r"^not a directory: (.+)$", r"kein Verzeichnis: \1", out)
+    out = re.sub(
+        r"^CONFIG_DIR (.+) is outside authorized root (.+); key discovery refused\.$",
+        r"CONFIG_DIR \1 liegt außerhalb des autorisierten Root-Verzeichnisses \2; Key-Discovery verweigert.",
+        out,
+    )
+    out = re.sub(
+        r"^Key discovery requested, but no CONFIG_DIR was provided\.$",
+        r"Key-Discovery angefordert, aber kein CONFIG_DIR angegeben.",
+        out,
+    )
+    return out
 
 
 def _print_human_report(report: dict[str, Any], *, lang: str) -> None:

@@ -240,4 +240,4 @@ jobs:
       - name: Isolated real-container update_stack.py E2E (dry-run, healthy update, health-failure rollback)
         run: |
           ./tests/update_stack_e2e.sh
-          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images registry:2 python:3.12-alpine
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images registry:2 --manifest-dual python:3.12-alpine

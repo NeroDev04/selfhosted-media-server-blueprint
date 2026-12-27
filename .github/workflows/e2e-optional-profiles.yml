@@ -124,7 +124,6 @@ jobs:
             if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
             if [ "$attempt" -eq 24 ]; then
               "${COMPOSE[@]}" ps
-          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
               "${COMPOSE[@]}" logs --tail 50
               exit 1
             fi
@@ -291,14 +290,12 @@ jobs:
             if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
             if [ "$attempt" -eq 36 ]; then
               "${COMPOSE[@]}" ps
-          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
               "${COMPOSE[@]}" logs --tail 50
               exit 1
             fi
             sleep 5
           done
           "${COMPOSE[@]}" ps
-          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
           echo "AUTOHEAL_HEALTHY_NONROOT_OK"
 
       - name: Verify autoheal restarts ONLY labeled unhealthy containers

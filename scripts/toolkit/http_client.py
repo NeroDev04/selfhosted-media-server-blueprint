@@ -115,6 +115,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NO_REDIRECT_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 
 
 class HttpClient:
@@ -144,6 +146,7 @@ class HttpClient:
         backoff_base: float = 0.4,
         backoff_max: float = 4.0,
         allow_redirects: bool = True,
+        disable_proxy: bool = False,
     ) -> tuple[Optional[int], Any, Optional[str]]:
         """Execute an HTTP request and return (status_code, parsed_json_or_none, sanitized_error)."""
         method_u = method.upper()
@@ -164,7 +167,10 @@ class HttpClient:
         for attempt in range(max_retries + 1):
             req = urllib.request.Request(url, data=body, headers=req_headers, method=method_u)
             try:
-                open_fn = urllib.request.urlopen if allow_redirects else _NO_REDIRECT_OPENER.open
+                if disable_proxy:
+                    open_fn = _NO_PROXY_OPENER.open if allow_redirects else _NO_REDIRECT_NO_PROXY_OPENER.open
+                else:
+                    open_fn = urllib.request.urlopen if allow_redirects else _NO_REDIRECT_OPENER.open
                 with open_fn(req, timeout=timeout) as resp:
                     status = int(resp.status)
                     raw = resp.read().decode("utf-8", errors="replace") if method_u != "HEAD" else ""

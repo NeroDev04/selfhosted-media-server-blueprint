@@ -27,6 +27,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,44 @@ UNSAFE_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 DEFAULT_RADARR_CATEGORIES = [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060]
 DEFAULT_SONARR_CATEGORIES = [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5090]
+
+DEFAULT_SERVICE_PORTS: dict[str, int] = {
+    "jellyfin": 8096,
+    "radarr": 7878,
+    "sonarr": 8989,
+    "prowlarr": 9696,
+    "sabnzbd": 8080,
+}
+PORT_ENV_KEYS: dict[str, str] = {
+    "jellyfin": "JELLYFIN_PORT",
+    "radarr": "RADARR_PORT",
+    "sonarr": "SONARR_PORT",
+    "prowlarr": "PROWLARR_PORT",
+    "sabnzbd": "SABNZBD_PORT",
+}
+
+HINT_TEXT: dict[str, dict[str, str]] = {
+    "en": {
+        "auth_failed": "Authentication rejected (401/403). Verify the service API key in local .env or enable key discovery from CONFIG_DIR.",
+        "timeout": "Request timed out. Verify the container is running and healthy (`python3 scripts/install.py --doctor`).",
+        "unreachable": "Service not reachable on loopback. Start the selected stack first and wait until containers are healthy.",
+        "redirect_blocked": "HTTP redirect blocked for credential safety. Verify the local service base URL and reverse-proxy settings.",
+        "missing_key": "API key missing. Set it locally in .env or opt into safe local key discovery from authorized CONFIG_DIR (Jellyfin keys are created manually).",
+        "path_blocked": "CONFIG_DIR rejected by symlink or authorized-root safety check. Verify local paths without symlinks.",
+        "recovery_incomplete": "Installer recovery state is incomplete/invalid. Run `python3 scripts/install.py --doctor` first.",
+        "error": "Inspect service health and logs locally (`python3 scripts/install.py --doctor`).",
+    },
+    "de": {
+        "auth_failed": "Authentifizierung abgelehnt (401/403). API-Key lokal in .env prüfen oder sichere Key-Erkennung aus CONFIG_DIR aktivieren.",
+        "timeout": "Zeitüberschreitung. Prüfen, ob der Container läuft und healthy ist (`python3 scripts/install.py --doctor`).",
+        "unreachable": "Dienst auf Loopback nicht erreichbar. Zuerst den gewählten Stack starten und warten, bis die Container healthy sind.",
+        "redirect_blocked": "HTTP-Weiterleitung zum Schutz von Zugangsdaten blockiert. Lokale Dienst-URL und Proxy-Einstellungen prüfen.",
+        "missing_key": "API-Key fehlt. Lokal in .env eintragen oder sichere Key-Erkennung aus autorisiertem CONFIG_DIR aktivieren (Jellyfin-Keys manuell anlegen).",
+        "path_blocked": "CONFIG_DIR durch Symlink- oder Root-Sicherheitsprüfung abgelehnt. Lokale Pfade ohne Symlinks prüfen.",
+        "recovery_incomplete": "Installer-Recovery-Zustand ist unvollständig/ungültig. Zuerst `python3 scripts/install.py --doctor` ausführen.",
+        "error": "Dienst-Status und Logs lokal prüfen (`python3 scripts/install.py --doctor`).",
+    },
+}
 
 KEY_FILE_SPECS: dict[str, tuple[str, str, str, str]] = {
     # env_key: (subdir, filename, kind, service)
@@ -345,6 +384,100 @@ def save_discovered_keys_to_env(
     return sorted(to_add)
 
 
+def resolve_service_ports(env: dict[str, str]) -> dict[str, int]:
+    """Resolve and strictly validate local loopback service ports from server-side .env."""
+    ports: dict[str, int] = dict(DEFAULT_SERVICE_PORTS)
+    for svc, env_key in PORT_ENV_KEYS.items():
+        raw = str(env.get(env_key) or "").strip()
+        if not raw:
+            continue
+        if not raw.isdigit():
+            raise ValueError(f"Invalid port value for {env_key}.")
+        port = int(raw)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Port out of range for {env_key} (must be 1..65535).")
+        ports[svc] = port
+    return ports
+
+
+def classify_bootstrap_hint(text: str) -> str:
+    """Map sanitized error/detail text to a stable remediation hint code."""
+    low = (text or "").lower()
+    if any(t in low for t in ("http 401", "http 403", "unauthorized", "forbidden")):
+        return "auth_failed"
+    if any(t in low for t in ("timeout", "timed out")):
+        return "timeout"
+    if any(t in low for t in ("http 301", "http 302", "http 303", "http 307", "http 308", "redirect")):
+        return "redirect_blocked"
+    if any(t in low for t in ("connection refused", "connectionreset", "urlerror", "broken pipe", "remote disconnected", "eoferror")):
+        return "unreachable"
+    if any(t in low for t in ("outside authorized root", "symlink", "traversal")):
+        return "path_blocked"
+    if "recovery" in low:
+        return "recovery_incomplete"
+    if any(t in low for t in ("not set", "missing")):
+        return "missing_key"
+    return "error"
+
+
+def get_hint_text(code: str, lang: str = "en") -> str:
+    table = HINT_TEXT.get(lang, HINT_TEXT["en"])
+    return table.get(code, HINT_TEXT["en"].get("error", ""))
+
+
+def summarize_bootstrap_actions(report: dict[str, Any]) -> dict[str, int]:
+    """Summarize action statuses (splitting missing-key skips for beginner-friendly UI)."""
+    counts = {
+        "exists": 0,
+        "planned": 0,
+        "created": 0,
+        "missing_key": 0,
+        "skipped": 0,
+        "manual_step_required": 0,
+        "error": 0,
+    }
+    for act in report.get("actions", []):
+        st = str(act.get("status") or "")
+        detail = str(act.get("detail") or "").lower()
+        if st == "skipped" and ("not set" in detail or "missing" in detail):
+            counts["missing_key"] += 1
+        elif st in counts:
+            counts[st] += 1
+    if not counts["error"] and report.get("errors"):
+        counts["error"] = len(report["errors"])
+    return counts
+
+
+def compute_bootstrap_plan_sha256(
+    report: dict[str, Any],
+    *,
+    profiles: set[str] | None = None,
+    discover_keys: bool = False,
+) -> str:
+    """Compute canonical SHA-256 binding previewed bootstrap actions, scope, and service state."""
+    canonical = {
+        "profiles": sorted(profiles) if profiles is not None else None,
+        "discover_keys": bool(discover_keys),
+        "configured_services": list(report.get("configured_services") or []),
+        "discovered_key_names": list(report.get("discovered_key_names") or []),
+        "actions": [
+            {
+                "service": str(a.get("service") or ""),
+                "kind": str(a.get("kind") or ""),
+                "target": str(a.get("target") or ""),
+                "status": str(a.get("status") or ""),
+                "detail": str(a.get("detail") or ""),
+            }
+            for a in (report.get("actions") or [])
+        ],
+        "warnings": list(report.get("warnings") or []),
+        "errors": list(report.get("errors") or []),
+        "next_steps": list(report.get("next_steps") or []),
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def _arr_fields(mapping: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"name": k, "value": v} for k, v in mapping.items()]
 
@@ -488,6 +621,7 @@ def _plan_and_apply_arr(
             service=app,
             max_retries=0,
             allow_redirects=False,
+            disable_proxy=True,
         )
         if err is not None or st is None or st >= 400 or not isinstance(body, list):
             errors.append(f"{app}: failed reading {label} ({sanitize_text(err or f'HTTP {st}')})")
@@ -507,6 +641,7 @@ def _plan_and_apply_arr(
             service=app,
             max_retries=0,
             allow_redirects=False,
+            disable_proxy=True,
         )
         if err is not None or st is None or st >= 400:
             msg = sanitize_text(err or f"HTTP {st}")
@@ -616,6 +751,7 @@ def _plan_and_apply_prowlarr(
         service="prowlarr",
         max_retries=0,
         allow_redirects=False,
+        disable_proxy=True,
     )
     if err is not None or st is None or st >= 400 or not isinstance(apps, list):
         errors.append(f"prowlarr: failed reading applications ({sanitize_text(err or f'HTTP {st}')})")
@@ -631,6 +767,7 @@ def _plan_and_apply_prowlarr(
         service="prowlarr",
         max_retries=0,
         allow_redirects=False,
+        disable_proxy=True,
     )
     if p_err is None and p_st == 200 and isinstance(profiles, list):
         first_id = next(
@@ -675,6 +812,7 @@ def _plan_and_apply_prowlarr(
             service="prowlarr",
             max_retries=0,
             allow_redirects=False,
+            disable_proxy=True,
         )
         if err_p is not None or st_p is None or st_p >= 400:
             msg = sanitize_text(err_p or f"HTTP {st_p}")
@@ -716,14 +854,22 @@ def run_bootstrap(
     authorized_config_root: Path | None = None,
     save_discovered_env: bool = False,
     env_file_path: Path | None = None,
+    use_os_env: bool = True,
+    service_ports: dict[str, int] | None = None,
+    force_internal_urls: bool = False,
+    http_timeout: float = 8.0,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
     client = http_client or HttpClient(user_agent="mediaserver-bootstrap/2.0")
     tag_list = tags if tags is not None else ["keep", "favorite", "protected"]
     selected_services = _selected_services_from_profiles(profiles)
+    ports = {**DEFAULT_SERVICE_PORTS, **(service_ports or {})}
+    timeout_val = max(1.0, min(float(http_timeout), 15.0))
 
     def _val(key: str) -> str:
-        return (os.getenv(key) or env.get(key) or "").strip()
+        if use_os_env:
+            return (os.getenv(key) or env.get(key) or "").strip()
+        return str(env.get(key) or "").strip()
 
     def _svc_enabled(name: str) -> bool:
         return selected_services is None or name in selected_services
@@ -765,9 +911,9 @@ def run_bootstrap(
     configured: list[str] = []
     next_steps: list[str] = []
 
-    sab_url = _val("SABNZBD_URL") or "http://sabnzbd:8080"
+    sab_url = "http://sabnzbd:8080" if force_internal_urls else (_val("SABNZBD_URL") or "http://sabnzbd:8080")
     sab_key = _key("SABNZBD_API_KEY") if _svc_enabled("sabnzbd") else ""
-    jf_url = _val("JELLYFIN_URL") or "http://jellyfin:8096"
+    jf_url = "http://jellyfin:8096" if force_internal_urls else (_val("JELLYFIN_URL") or "http://jellyfin:8096")
     jf_key = _key("JELLYFIN_API_KEY") if _svc_enabled("jellyfin") else ""
 
     if not jf_key and (_svc_enabled("radarr") or _svc_enabled("sonarr")) and (_key("RADARR_API_KEY") or _key("SONARR_API_KEY")):
@@ -779,8 +925,8 @@ def run_bootstrap(
     sonarr_key = _key("SONARR_API_KEY") if _svc_enabled("sonarr") else ""
 
     for app, key_prefix, default_port, root_path, category, api_key in (
-        ("radarr", "RADARR", 7878, movies_root, movies_category, radarr_key),
-        ("sonarr", "SONARR", 8989, tv_root, tv_category, sonarr_key),
+        ("radarr", "RADARR", ports["radarr"], movies_root, movies_category, radarr_key),
+        ("sonarr", "SONARR", ports["sonarr"], tv_root, tv_category, sonarr_key),
     ):
         if not _svc_enabled(app):
             continue
@@ -816,6 +962,7 @@ def run_bootstrap(
                 protection_tags=tag_list,
                 apply=apply,
                 client=client,
+                timeout=timeout_val,
             )
             actions.extend(a)
             errors.extend(e)
@@ -824,9 +971,9 @@ def run_bootstrap(
 
     # 2. Prowlarr -> Radarr / Sonarr app connections ONLY (ZERO indexers!)
     prowlarr_key = _key("PROWLARR_API_KEY") if _svc_enabled("prowlarr") else ""
-    prowlarr_explicit = bool(prowlarr_key or _val("PROWLARR_URL") or (profiles is not None and "usenet" in profiles))
+    prowlarr_explicit = bool(prowlarr_key or (not force_internal_urls and _val("PROWLARR_URL")) or (profiles is not None and "usenet" in profiles))
     if _svc_enabled("prowlarr") and prowlarr_explicit:
-        raw_p_url = _app_url("PROWLARR", "prowlarr", 9696)
+        raw_p_url = _app_url("PROWLARR", "prowlarr", ports["prowlarr"])
         if not prowlarr_key:
             actions.append(
                 {
@@ -858,6 +1005,7 @@ def run_bootstrap(
                             targets=p_targets,
                             apply=apply,
                             client=client,
+                            timeout=timeout_val,
                         )
                         actions.extend(pa)
                         errors.extend(pe)

@@ -166,6 +166,32 @@
             </div>
           </div>
         </div>
+        <div class="panel-card" id="bootstrap-panel">
+          <div class="row-between">
+            <h3 id="bootstrap-panel-heading">Step 3 — Optional Local API Linking (bootstrap_stack.py v2)</h3>
+            <span class="pill pill-info" id="bootstrap-mode-badge">PREVIEW ONLY (READ-ONLY)</span>
+          </div>
+          <p class="muted" id="bootstrap-panel-desc">Run only after your selected services are started and healthy. Configures root folders, protection tags, SABnzbd/Jellyfin links, and Prowlarr app links with 0 indexers and 0 Usenet servers. Seerr and Bazarr stay guided manual steps.</p>
+          <label class="option-toggle">
+            <input type="checkbox" id="bootstrap-discover-cb">
+            <span id="bootstrap-discover-lbl">Opt-in: allow safe local API-key discovery from authorized CONFIG_DIR (kept in backend memory only, never saved to .env or sent to the browser)</span>
+          </label>
+          <div class="bootstrap-actions">
+            <button type="button" class="btn btn-secondary" id="preview-bootstrap-btn">Preview API Links</button>
+          </div>
+          <div id="bootstrap-summary" class="badge-row hidden"></div>
+          <div id="bootstrap-result" class="alert hidden" role="status"></div>
+          <div id="bootstrap-table-wrap" class="hidden"></div>
+          <div id="bootstrap-next-steps" class="hidden"></div>
+          <div id="bootstrap-confirm-box" class="confirm-box hidden">
+            <p class="tiny" id="bootstrap-hash-display"></p>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-confirm-cb">
+              <span id="bootstrap-confirm-lbl">I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)</span>
+            </label>
+            <button type="button" class="btn btn-primary" id="execute-bootstrap-btn">Apply Exact API Links</button>
+          </div>
+        </div>
       </section>
 
       <section id="view-export" class="view hidden">

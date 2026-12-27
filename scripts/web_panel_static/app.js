@@ -37,6 +37,32 @@ const WEB_UI = {
     start_blocked: "Start blocked — prerequisites not met:",
     start_ok: "Started exact selected stack: {cmd}",
     start_err_prefix: "Start blocked/failed: {err}",
+    bootstrap_heading: "Step 3 — Optional Local API Linking (bootstrap_stack.py v2)",
+    bootstrap_badge_off: "PREVIEW ONLY (READ-ONLY)",
+    bootstrap_badge_on: "APPLY ENABLED (--enable-apply)",
+    bootstrap_desc: "Run only after your selected services are started and healthy. Links root folders, protection tags, SABnzbd/Jellyfin, and Prowlarr apps with 0 indexers and 0 Usenet servers. Seerr and Bazarr stay guided manual steps.",
+    bootstrap_discover_lbl: "Opt-in: allow safe local API-key discovery from authorized CONFIG_DIR (kept in backend memory only, never saved to .env or sent to the browser)",
+    preview_bootstrap_btn: "Preview API Links",
+    bootstrap_confirm_lbl: "I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)",
+    execute_bootstrap_btn: "Apply Exact API Links",
+    bootstrap_preview_ok: "Preview ready — {planned} planned, {exists} existing, {missing} missing keys, {manual} manual, {err} errors. Zero changes made.",
+    bootstrap_preview_none: "Preview complete — 0 changes pending ({exists} existing, {missing} missing keys, {manual} manual, {err} errors).",
+    bootstrap_apply_ok: "Applied exact previewed links — {created} created, {exists} existing, 0 indexers, .env unchanged.",
+    bootstrap_apply_partial: "Completed with partial errors — {created} created, {err} error(s). Inspect per-connection hints below (.env unchanged).",
+    bootstrap_err_prefix: "API linking blocked/failed: {err}",
+    bootstrap_next_steps_lbl: "Guided next steps:",
+    bs_exists: "EXISTS",
+    bs_planned: "PLANNED",
+    bs_created: "CREATED",
+    bs_missing_key: "MISSING KEY",
+    bs_skipped: "SKIPPED",
+    bs_manual_step_required: "MANUAL STEP",
+    bs_error: "ERROR",
+    col_service: "Service",
+    col_kind: "Type",
+    col_target: "Target",
+    col_status: "Status",
+    col_detail: "Details / Next Step",
     valid_ok: "CONFIG VALID",
     valid_err: "NEEDS FIX",
     title_dashboard: "Dashboard",
@@ -133,6 +159,32 @@ const WEB_UI = {
     start_blocked: "Start blockiert — Voraussetzungen nicht erfüllt:",
     start_ok: "Exakten ausgewählten Stack gestartet: {cmd}",
     start_err_prefix: "Start blockiert/fehlgeschlagen: {err}",
+    bootstrap_heading: "Schritt 3 — Optionale lokale API-Verdrahtung (bootstrap_stack.py v2)",
+    bootstrap_badge_off: "NUR VORSCHAU (READ-ONLY)",
+    bootstrap_badge_on: "APPLY AKTIV (--enable-apply)",
+    bootstrap_desc: "Erst ausführen, wenn die gewählten Dienste gestartet und healthy sind. Verknüpft Root-Ordner, Schutz-Tags, SABnzbd/Jellyfin und Prowlarr-Apps mit 0 Indexern und 0 Usenet-Servern. Seerr und Bazarr bleiben geführte manuelle Schritte.",
+    bootstrap_discover_lbl: "Opt-in: sichere lokale Key-Erkennung aus autorisiertem CONFIG_DIR erlauben (nur im Backend-RAM, nie in .env gespeichert, nie an den Browser gesendet)",
+    preview_bootstrap_btn: "API-Verknüpfungen prüfen (Vorschau)",
+    bootstrap_confirm_lbl: "Alle geplanten Verknüpfungen oben geprüft — Anwendung autorisieren (0 Indexer, .env unverändert)",
+    execute_bootstrap_btn: "Geprüfte API-Verknüpfungen anwenden",
+    bootstrap_preview_ok: "Vorschau bereit — {planned} geplant, {exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {err} Fehler. Keine Änderungen ausgeführt.",
+    bootstrap_preview_none: "Vorschau abgeschlossen — 0 offene Änderungen ({exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {err} Fehler).",
+    bootstrap_apply_ok: "Geprüfte Verknüpfungen angewandt — {created} angelegt, {exists} vorhanden, 0 Indexer, .env unverändert.",
+    bootstrap_apply_partial: "Mit Teilfehlern abgeschlossen — {created} angelegt, {err} Fehler. Hinweise pro Verbindung prüfen (.env unverändert).",
+    bootstrap_err_prefix: "API-Verdrahtung blockiert/fehlgeschlagen: {err}",
+    bootstrap_next_steps_lbl: "Geführte nächste Schritte:",
+    bs_exists: "VORHANDEN",
+    bs_planned: "GEPLANT",
+    bs_created: "ANGELEGT",
+    bs_missing_key: "KEY FEHLT",
+    bs_skipped: "ÜBERSPRUNGEN",
+    bs_manual_step_required: "MANUELL",
+    bs_error: "FEHLER",
+    col_service: "Dienst",
+    col_kind: "Typ",
+    col_target: "Ziel",
+    col_status: "Status",
+    col_detail: "Details / Nächster Schritt",
     valid_ok: "KONFIGURATION GÜLTIG",
     valid_err: "PRÜFUNG NÖTIG",
     title_dashboard: "Dashboard",
@@ -211,6 +263,9 @@ const state = {
   appliedPlanSha: "",
   startNonce: "",
   startPlanSha: "",
+  bootstrapNonce: "",
+  bootstrapPlanSha: "",
+  bootstrapLastData: null,
 };
 
 function ui(key) {
@@ -340,6 +395,15 @@ function applyStaticLabels() {
   document.getElementById("prepare-start-btn").textContent = ui("prepare_start_btn");
   document.getElementById("start-confirm-lbl").textContent = ui("start_confirm_lbl");
   document.getElementById("execute-start-btn").textContent = ui("execute_start_btn");
+  document.getElementById("bootstrap-panel-heading").textContent = ui("bootstrap_heading");
+  const bsBadge = document.getElementById("bootstrap-mode-badge");
+  bsBadge.textContent = state.applyEnabled ? ui("bootstrap_badge_on") : ui("bootstrap_badge_off");
+  bsBadge.className = state.applyEnabled ? "pill pill-warn" : "pill pill-info";
+  document.getElementById("bootstrap-panel-desc").textContent = ui("bootstrap_desc");
+  document.getElementById("bootstrap-discover-lbl").textContent = ui("bootstrap_discover_lbl");
+  document.getElementById("preview-bootstrap-btn").textContent = ui("preview_bootstrap_btn");
+  document.getElementById("bootstrap-confirm-lbl").textContent = ui("bootstrap_confirm_lbl");
+  document.getElementById("execute-bootstrap-btn").textContent = ui("execute_bootstrap_btn");
   document.getElementById("dash-prereq-heading").textContent = ui("dash_prereq");
   document.getElementById("dash-selected-heading").textContent = ui("dash_selected");
   document.getElementById("dash-roadmap-heading").textContent = ui("dash_roadmap");
@@ -404,12 +468,16 @@ function resetPendingNonces() {
   state.applyPlanSha = "";
   state.startNonce = "";
   state.startPlanSha = "";
+  state.bootstrapNonce = "";
+  state.bootstrapPlanSha = "";
   document.getElementById("apply-confirm-box").classList.add("hidden");
   document.getElementById("start-confirm-box").classList.add("hidden");
+  document.getElementById("bootstrap-confirm-box").classList.add("hidden");
   document.getElementById("apply-confirm-cb").checked = false;
   document.getElementById("apply-overwrite-cb").checked = false;
   document.getElementById("apply-risk-input").value = "";
   document.getElementById("start-confirm-cb").checked = false;
+  document.getElementById("bootstrap-confirm-cb").checked = false;
   const curSha = state.plan ? state.plan.plan_sha256 : "";
   document.getElementById("prepare-start-btn").disabled = !(state.applyEnabled && state.appliedPlanSha && curSha === state.appliedPlanSha);
 }
@@ -696,11 +764,110 @@ function renderPlan() {
   }
 }
 
+function renderBootstrapReport(data, isApplyResult) {
+  const sumEl = document.getElementById("bootstrap-summary");
+  const tblWrap = document.getElementById("bootstrap-table-wrap");
+  const stepsWrap = document.getElementById("bootstrap-next-steps");
+  clear(sumEl);
+  clear(tblWrap);
+  clear(stepsWrap);
+  if (!data || !data.summary) {
+    sumEl.classList.add("hidden");
+    tblWrap.classList.add("hidden");
+    stepsWrap.classList.add("hidden");
+    return;
+  }
+  const s = data.summary;
+  const pills = [
+    ["exists", "pill-ok", s.exists || 0],
+    ["planned", "pill-info", s.planned || 0],
+    ["created", "pill-ok", s.created || 0],
+    ["missing_key", "pill-warn", s.missing_key || 0],
+    ["skipped", "pill-muted", s.skipped || 0],
+    ["manual_step_required", "pill-info", s.manual_step_required || 0],
+    ["error", "pill-danger", s.error || 0],
+  ];
+  for (const [key, cls, cnt] of pills) {
+    if (cnt > 0 || key === "planned" || key === "exists") {
+      sumEl.appendChild(el("span", { class: `pill ${cls}`, text: `${ui(`bs_${key}`)}: ${cnt}` }));
+    }
+  }
+  sumEl.classList.remove("hidden");
+
+  const statusClass = (u) => {
+    if (u === "exists" || u === "created") return "pill pill-ok";
+    if (u === "planned" || u === "manual_step_required") return "pill pill-info";
+    if (u === "missing_key") return "pill pill-warn";
+    if (u === "error") return "pill pill-danger";
+    return "pill pill-muted";
+  };
+
+  const tbody = el("tbody");
+  for (const act of data.actions || []) {
+    const u = act.ui_status || act.status;
+    const msg = [act.detail || "", act.hint || ""].filter(Boolean).join(" — ");
+    tbody.appendChild(el("tr", {}, [
+      el("td", { text: act.service || "" }),
+      el("td", { text: act.kind || "" }),
+      el("td", { text: act.target || "" }),
+      el("td", {}, [el("span", { class: statusClass(u), text: ui(`bs_${u}`) || String(u).toUpperCase() })]),
+      el("td", { text: msg }),
+    ]));
+  }
+  for (const err of data.errors || []) {
+    const msg = [err.message || "", err.hint || ""].filter(Boolean).join(" — ");
+    tbody.appendChild(el("tr", {}, [
+      el("td", { text: "—" }),
+      el("td", { text: "error" }),
+      el("td", { text: "—" }),
+      el("td", {}, [el("span", { class: "pill pill-danger", text: ui("bs_error") })]),
+      el("td", { text: msg }),
+    ]));
+  }
+  tblWrap.appendChild(el("table", {}, [
+    el("thead", {}, [el("tr", {}, [
+      el("th", { text: ui("col_service") }),
+      el("th", { text: ui("col_kind") }),
+      el("th", { text: ui("col_target") }),
+      el("th", { text: ui("col_status") }),
+      el("th", { text: ui("col_detail") }),
+    ])]),
+    tbody,
+  ]));
+  tblWrap.classList.remove("hidden");
+
+  const notes = [].concat(data.warnings || [], data.next_steps || []);
+  if (notes.length) {
+    stepsWrap.appendChild(el("strong", { class: "tiny", text: ui("bootstrap_next_steps_lbl") }));
+    stepsWrap.appendChild(el("ul", { class: "roadmap-list" }, notes.map((n) => el("li", { text: String(n) }))));
+    stepsWrap.classList.remove("hidden");
+  } else {
+    stepsWrap.classList.add("hidden");
+  }
+
+  const fmt = (tpl) => tpl
+    .replace("{planned}", String(s.planned || 0))
+    .replace("{exists}", String(s.exists || 0))
+    .replace("{created}", String(s.created || 0))
+    .replace("{missing}", String(s.missing_key || 0))
+    .replace("{manual}", String(s.manual_step_required || 0))
+    .replace("{err}", String(s.error || 0));
+  if (isApplyResult) {
+    if (data.ok) showResultBox("bootstrap-result", "ok", fmt(ui("bootstrap_apply_ok")), "");
+    else showResultBox("bootstrap-result", "warn", fmt(ui("bootstrap_apply_partial")), "");
+  } else if ((s.planned || 0) > 0) {
+    showResultBox("bootstrap-result", (s.error || 0) > 0 ? "warn" : "ok", fmt(ui("bootstrap_preview_ok")), "");
+  } else {
+    showResultBox("bootstrap-result", (s.error || 0) > 0 ? "warn" : "ok", fmt(ui("bootstrap_preview_none")), "");
+  }
+}
+
 function renderAll() {
   applyStaticLabels();
   renderDashboard();
   renderWizard();
   renderPlan();
+  if (state.bootstrapLastData) renderBootstrapReport(state.bootstrapLastData, Boolean(state.bootstrapLastData.applied));
 }
 
 function showLogin() {
@@ -879,6 +1046,63 @@ function bindEvents() {
     }
     showResultBox("start-result", "ok", ui("start_ok").replace("{cmd}", res.data.compose_command_display || ""), "");
   });
+  document.getElementById("bootstrap-discover-cb").addEventListener("change", () => {
+    state.bootstrapNonce = "";
+    state.bootstrapPlanSha = "";
+    document.getElementById("bootstrap-confirm-box").classList.add("hidden");
+    document.getElementById("bootstrap-confirm-cb").checked = false;
+  });
+  document.getElementById("preview-bootstrap-btn").addEventListener("click", async () => {
+    state.bootstrapNonce = "";
+    state.bootstrapPlanSha = "";
+    document.getElementById("bootstrap-confirm-box").classList.add("hidden");
+    document.getElementById("bootstrap-confirm-cb").checked = false;
+    const res = await apiFetch("/api/bootstrap/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        config: state.config,
+        discover_keys: document.getElementById("bootstrap-discover-cb").checked,
+        lang: state.lang,
+      }),
+    });
+    if (!res.ok) {
+      state.bootstrapLastData = null;
+      renderBootstrapReport(null, false);
+      showResultBox("bootstrap-result", "error", ui("bootstrap_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    state.bootstrapLastData = res.data;
+    renderBootstrapReport(res.data, false);
+    const plannedCnt = (res.data.summary && res.data.summary.planned) || 0;
+    if (state.applyEnabled && res.data.nonce && plannedCnt > 0) {
+      state.bootstrapNonce = res.data.nonce;
+      state.bootstrapPlanSha = res.data.plan_sha256 || "";
+      document.getElementById("bootstrap-hash-display").textContent = `bootstrap plan_sha256: ${state.bootstrapPlanSha}`;
+      document.getElementById("bootstrap-confirm-box").classList.remove("hidden");
+    }
+  });
+  document.getElementById("execute-bootstrap-btn").addEventListener("click", async () => {
+    const res = await apiFetch("/api/bootstrap/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        config: state.config,
+        discover_keys: document.getElementById("bootstrap-discover-cb").checked,
+        nonce: state.bootstrapNonce,
+        plan_sha256: state.bootstrapPlanSha,
+        confirm_bootstrap: document.getElementById("bootstrap-confirm-cb").checked,
+        lang: state.lang,
+      }),
+    });
+    state.bootstrapNonce = "";
+    document.getElementById("bootstrap-confirm-box").classList.add("hidden");
+    document.getElementById("bootstrap-confirm-cb").checked = false;
+    if (!res.ok) {
+      showResultBox("bootstrap-result", "error", ui("bootstrap_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    state.bootstrapLastData = res.data;
+    renderBootstrapReport(res.data, true);
+  });
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST", body: "{}" });
     state.csrf = "";
@@ -889,7 +1113,13 @@ function bindEvents() {
     state.plan = null;
     state.applyEnabled = false;
     state.appliedPlanSha = "";
+    state.bootstrapLastData = null;
     resetPendingNonces();
+    document.getElementById("bootstrap-discover-cb").checked = false;
+    document.getElementById("bootstrap-result").classList.add("hidden");
+    document.getElementById("bootstrap-summary").classList.add("hidden");
+    document.getElementById("bootstrap-table-wrap").classList.add("hidden");
+    document.getElementById("bootstrap-next-steps").classList.add("hidden");
     document.getElementById("global-alert").classList.add("hidden");
     document.getElementById("login-error").classList.add("hidden");
     document.getElementById("export-status").classList.add("hidden");

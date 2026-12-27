@@ -17,7 +17,7 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 - **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **164/164** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **166/166** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 
@@ -69,7 +69,7 @@ Mount-Canary-Einrichtung steht in [QUICKSTART.md](QUICKSTART.md); Dienstverdraht
 | Bereich | Voraussetzung / Garantie |
 | :--- | :--- |
 | **Host** | Linux `x86_64` in CI verifiziert (`arm64` / macOS / Windows nicht CI-verifiziert); Python `3.10+`, GNU Bash, Docker Engine + Compose v2 |
-| **Web-Panel** | **Standardmäßig read-only / nur Planung** (`404` auf ändernden Routen). Optionales CLI-Flag `--enable-apply` schaltet nonce- & `plan_sha256`-gebundenes lokales Apply (`0600`) und separaten Stack-Start frei — weiterhin keine Stop-, Down-, Prune-, Update-, Bootstrap-Apply-, Shell- oder Docker-Socket-Endpunkte; strikt Loopback `127.0.0.1` / `::1`; kein CORS; Token + `HttpOnly; SameSite=Strict` + CSRF + strikte `Host`/`Origin`/CSP (ohne CDNs) |
+| **Web-Panel** | **Standardmäßig read-only / nur Planung & Bootstrap-Vorschau** (`404` auf ändernden Routen). Optionales CLI-Flag `--enable-apply` schaltet nonce- & `plan_sha256`-gebundenes lokales Apply (`0600`), separaten Stack-Start sowie opt-in `bootstrap_stack.py`-v2-API-Verdrahtung frei (Key-Discovery nur im RAM, `.env` unverändert, 0 Indexer, Seerr/Bazarr manuell) — weiterhin keine Stop-, Down-, Prune-, Update-, Shell- oder Docker-Socket-Endpunkte; strikt Loopback `127.0.0.1` / `::1`; kein CORS; Token + `HttpOnly; SameSite=Strict` + CSRF + strikte `Host`/`Origin`/CSP (ohne CDNs) |
 | **Geheimnisse** | Werden manuell in die lokale `.env` eingetragen (nie abgefragt, gespeichert oder geloggt); `.env` standardmäßig von Backups ausgeschlossen |
 | **Speicherschutz** | Medien `:ro,rslave` in Jellyfin/Maintainerr/`media-sync`; startet fail-closed nicht ohne `.mount_ok`-Canary (bzw. auf dem Root-Dateisystem) |
 | **Destruktive Aktionen** | Retention, Pruning, Deletion-Sync und Auto-Updates standardmäßig **AUS / Dry-run**; Details zu den drei Speichermodi in [FEATURES.de.md](FEATURES.de.md#drei-unterschiedliche-speichermodi-alle-standardmäßig-aus--dry-run) |
@@ -168,10 +168,10 @@ python3 scripts/media_sync.py --mock-demo
 ## Roadmap
 
 1. **Diagnose & sicheres Recovery (#1 + #7 — Umgesetzt):** Read-only-`--doctor`-Modus (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) kombiniert mit atomarem `0600`-`install_in_progress`-Recovery-Journal, exklusivem Apply-Lock und explizitem `--resume`.
-2. **Plug-and-play-Verdrahtung & autorisiertes Panel (`#2` + `#3` Umgesetzt; `#4` Geplant):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr bewusst manuell geführt) sowie explizites Opt-in `--enable-apply` im Web-Panel sind umgesetzt; Browser-Bootstrap-Vorschau/Apply bleibt geplant.
+2. **Plug-and-play-Verdrahtung & autorisiertes Panel (`#2`, `#3`, `#4` — Umgesetzt):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr bewusst manuell geführt), explizites Opt-in `--enable-apply` im Web-Panel sowie Browser-Bootstrap-Vorschau/Apply (Key-Discovery nur im RAM, `.env` unverändert) sind umgesetzt.
 3. **Zuverlässigkeit & Multi-Arch (#5, #6, #8 + QS):** Kontrolliertes `update_stack.py` (Health-Check & Rollback), Mount-Ausfall-Schutz, synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix, Jellyfin-12-Timing-Test und echter Installer-E2E.
 
-Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Die Punkte #4–#6, #8 und die QS-Aufgaben sind weiterhin geplant.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Die Punkte #5, #6, #8 und die QS-Aufgaben sind weiterhin geplant.)*
 
 ## Über dieses Projekt
 

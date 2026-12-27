@@ -373,7 +373,106 @@ def main() -> int:
         assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key) == s_state1
         print("BOOTSTRAP_IDEMPOTENCY_OK (0 changes on 2nd apply)")
 
-        # ---- PART A2: bootstrap_stack.py v2 --discover-keys + Prowlarr -> Radarr/Sonarr (0 indexers!) ----
+        # ---- PART A1.5: Web Control Panel (#4) bootstrap preview -> confirmed apply -> idempotent re-check (Prowlarr -> Radarr/Sonarr, 0 indexers!) ----
+        import http.client
+        import threading
+        import web_panel as wp_mod
+        from toolkit import installer_core as ic_mod
+
+        wp_dir = Path(td) / "web_panel_iso"
+        wp_dir.mkdir()
+        wp_env = wp_dir / ".env"
+        wp_state = wp_dir / "installer-state.json"
+        wp_env_text = f"CONFIG_DIR={cfg_dir}\nMOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false\n"
+        fd_wp = os.open(str(wp_env), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd_wp, "w", encoding="utf-8") as fh:
+            fh.write(wp_env_text)
+        wp_env_orig = wp_env.read_bytes()
+        wp_cfg = ic_mod.default_config(ic_mod.load_schema())
+        wp_cfg["base"].update({
+            "config_dir": str(cfg_dir),
+            "data_root": str(data_dir),
+            "media_dir": str(media_dir),
+            "transcode_dir": str(e2e_root / "transcode"),
+            "backup_dir": str(e2e_root / "backups"),
+            "mount_guard_require_separate_device": False,
+        })
+        wp_cfg["profiles"] = ["media-management", "usenet"]
+        wp_state.write_text(json.dumps(wp_cfg), encoding="utf-8")
+        os.chmod(wp_state, 0o600)
+
+        wp_tok = secrets.token_urlsafe(24)
+        all_secrets_wp = [*all_secrets, wp_tok]
+        wp_pstate = wp_mod.PanelState(
+            auth_token=wp_tok,
+            repo_root=REPO_ROOT,
+            static_dir=REPO_ROOT / "scripts" / "web_panel_static",
+            env_status_path=wp_env,
+            state_output_path=wp_state,
+            authorized_data_root=e2e_root,
+            enable_apply=True,
+        )
+        wp_srv = wp_mod.create_server("127.0.0.1", 0, wp_pstate)
+        wp_port = int(wp_srv.server_address[1])
+        wp_thr = threading.Thread(target=wp_srv.serve_forever, daemon=True)
+        wp_thr.start()
+
+        def _wp_req(method: str, path: str, body: object, hdrs: dict[str, str] | None = None) -> tuple[int, dict[str, str], str]:
+            c = http.client.HTTPConnection("127.0.0.1", wp_port, timeout=30)
+            h = {"Host": f"127.0.0.1:{wp_port}", "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{wp_port}", "Sec-Fetch-Site": "same-origin"}
+            if hdrs:
+                h.update(hdrs)
+            raw_b = json.dumps(body).encode("utf-8")
+            h["Content-Length"] = str(len(raw_b))
+            c.request(method, path, body=raw_b, headers=h)
+            r = c.getresponse()
+            txt = r.read().decode("utf-8", errors="replace")
+            rh = {k.lower(): v for k, v in r.getheaders()}
+            c.close()
+            return r.status, rh, txt
+
+        try:
+            st_l, rh_l, raw_l = _wp_req("POST", "/api/auth/login", {"token": wp_tok})
+            assert st_l == 200, (st_l, raw_l)
+            _assert_no_secrets(raw_l, all_secrets_wp, "web-panel login")
+            wp_auth = {"Cookie": rh_l["set-cookie"].split(";", 1)[0], "X-CSRF-Token": json.loads(raw_l)["csrf_token"]}
+
+            st_bp1, _, raw_bp1 = _wp_req("POST", "/api/bootstrap/preview", {"config": wp_cfg, "discover_keys": True, "lang": "en"}, wp_auth)
+            _assert_no_secrets(raw_bp1, all_secrets_wp, "web-panel bootstrap preview #1")
+            assert st_bp1 == 200, raw_bp1
+            bp1 = json.loads(raw_bp1)
+            assert bp1["ok"] and bp1["dry_run"] and bp1["indexers_configured"] == 0 and not bp1["env_modified"], bp1
+            assert bp1["summary"]["planned"] == 2, f"Expected 2 planned Prowlarr links in Web preview, got {bp1}"
+            st_apps_pre, body_apps_pre = _http_req("GET", "http://127.0.0.1:9696/api/v1/applications", headers={"X-Api-Key": prowlarr_key})
+            assert st_apps_pre == 200 and json.loads(body_apps_pre) == [], "Web preview must NOT mutate Prowlarr!"
+
+            st_ba1, _, raw_ba1 = _wp_req("POST", "/api/bootstrap/apply", {"config": wp_cfg, "discover_keys": True, "nonce": bp1["nonce"], "plan_sha256": bp1["plan_sha256"], "confirm_bootstrap": True, "lang": "en"}, wp_auth)
+            _assert_no_secrets(raw_ba1, all_secrets_wp, "web-panel bootstrap apply #1")
+            assert st_ba1 == 200, raw_ba1
+            ba1 = json.loads(raw_ba1)
+            assert ba1["ok"] and ba1["applied"] and not ba1["env_modified"] and ba1["summary"]["created"] == 2, ba1
+            assert wp_env.read_bytes() == wp_env_orig, "Web bootstrap apply must NOT modify .env!"
+
+            # Re-preview & re-apply MUST be fully idempotent with 0 extra changes and 0 indexers
+            st_bp2, _, raw_bp2 = _wp_req("POST", "/api/bootstrap/preview", {"config": wp_cfg, "discover_keys": True, "lang": "en"}, wp_auth)
+            _assert_no_secrets(raw_bp2, all_secrets_wp, "web-panel bootstrap preview #2")
+            assert st_bp2 == 200, raw_bp2
+            bp2 = json.loads(raw_bp2)
+            assert bp2["summary"]["planned"] == 0 and bp2["summary"]["exists"] >= 14, bp2
+
+            st_ba2, _, raw_ba2 = _wp_req("POST", "/api/bootstrap/apply", {"config": wp_cfg, "discover_keys": True, "nonce": bp2["nonce"], "plan_sha256": bp2["plan_sha256"], "confirm_bootstrap": True, "lang": "en"}, wp_auth)
+            _assert_no_secrets(raw_ba2, all_secrets_wp, "web-panel bootstrap apply #2")
+            assert st_ba2 == 200, raw_ba2
+            ba2 = json.loads(raw_ba2)
+            assert ba2["ok"] and ba2["summary"]["created"] == 0 and ba2["summary"]["planned"] == 0, ba2
+            assert wp_env.read_bytes() == wp_env_orig, "2nd web bootstrap apply must NOT modify .env!"
+            print("WEB_PANEL_BOOTSTRAP_E2E_OK (preview 2 planned -> apply 2 created -> re-preview/apply 0 changes, .env untouched, 0 secrets)")
+        finally:
+            wp_srv.shutdown()
+            wp_srv.server_close()
+            wp_thr.join(timeout=5)
+
+        # ---- PART A2: bootstrap_stack.py v2 CLI interop & idempotency (Prowlarr -> Radarr/Sonarr, 0 indexers!) ----
         empty_env = Path(td) / "empty.env"
         empty_env.write_text("", encoding="utf-8")
         p_dry_cp = subprocess.run(
@@ -391,8 +490,8 @@ def main() -> int:
         p_dry = json.loads(p_dry_cp.stdout)
         assert p_dry["ok"] and p_dry["dry_run"], p_dry
         assert set(p_dry["discovered_key_names"]) >= {"RADARR_API_KEY", "SONARR_API_KEY", "PROWLARR_API_KEY", "SABNZBD_API_KEY"}, p_dry
-        p_planned = [a for a in p_dry["actions"] if a["service"] == "prowlarr" and a["status"] == "planned"]
-        assert len(p_planned) == 2, f"Expected 2 planned Prowlarr app links, got {p_dry}"
+        p_dry_statuses = {a["status"] for a in p_dry["actions"] if a["service"] == "prowlarr"}
+        assert p_dry_statuses == {"exists"}, f"Expected Prowlarr links already created by Web Panel, got {p_dry}"
 
         p_app1_cp = subprocess.run(
             [
@@ -408,8 +507,8 @@ def main() -> int:
         _assert_no_secrets(p_app1_cp.stdout + p_app1_cp.stderr, all_secrets, "bootstrap v2 prowlarr apply #1")
         assert p_app1_cp.returncode == 0, f"Prowlarr bootstrap failed: {p_app1_cp.stdout} {p_app1_cp.stderr}"
         p_app1 = json.loads(p_app1_cp.stdout)
-        p_created = [a for a in p_app1["actions"] if a["service"] == "prowlarr" and a["status"] == "created"]
-        assert len(p_created) == 2, p_app1
+        p_statuses_1 = {a["status"] for a in p_app1["actions"] if a["service"] == "prowlarr"}
+        assert p_statuses_1 == {"exists"}, p_app1
         st_idx, body_idx = _http_req("GET", "http://127.0.0.1:9696/api/v1/indexer", headers={"X-Api-Key": prowlarr_key})
         assert st_idx == 200 and json.loads(body_idx) == [], f"Expected 0 Prowlarr indexers, got HTTP {st_idx}"
 

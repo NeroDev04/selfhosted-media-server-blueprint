@@ -393,6 +393,33 @@ class BootstrapStackTests(unittest.TestCase):
             self.assertIn("Lokale API-Verdrahtung", out_de_h.getvalue())
             self.assertIn("Seerr erfordert zuerst", out_de_h.getvalue())
 
+    def test_disable_proxy_ports_summary_and_plan_hash(self) -> None:
+        # Invalid port strings fail closed
+        with self.assertRaises(ValueError):
+            bootstrap_stack.resolve_service_ports({"RADARR_PORT": "not-a-port"})
+        with self.assertRaises(ValueError):
+            bootstrap_stack.resolve_service_ports({"SONARR_PORT": "70000"})
+        ports = bootstrap_stack.resolve_service_ports({"RADARR_PORT": "17878"})
+        self.assertEqual(ports["radarr"], 17878)
+        self.assertEqual(ports["prowlarr"], 9696)
+
+        # Even with a poisoned HTTP_PROXY env var, loopback calls bypass proxies completely
+        state = _FakeArrState()
+        srv, url = _start_fake_arr(state, "proxy-safe-key-123")
+        try:
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}, clear=False):
+                res = bootstrap_stack.run_bootstrap({"RADARR_URL": url, "RADARR_API_KEY": "proxy-safe-key-123"}, apply=False)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(bootstrap_stack.summarize_bootstrap_actions(res)["planned"], 4)
+            h1 = bootstrap_stack.compute_bootstrap_plan_sha256(res, profiles={"media-management"}, discover_keys=False)
+            h2 = bootstrap_stack.compute_bootstrap_plan_sha256(res, profiles={"media-management"}, discover_keys=False)
+            h3 = bootstrap_stack.compute_bootstrap_plan_sha256(res, profiles={"media-management"}, discover_keys=True)
+            self.assertEqual(h1, h2)
+            self.assertNotEqual(h1, h3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

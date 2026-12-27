@@ -5,7 +5,7 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)**, **Milestone 4 (`#4` — read-only Bootstrap preview default; opt-in `--enable-apply` API linking with in-memory discovery only, `.env` untouched, 0 indexers)**, **Milestone 5 (`#5` — CLI-only `scripts/update_stack.py`, dry-run default, immutable `@sha256` digests, verified pre-update backup, `--no-deps` sequential update, DE/EN rollback guide)**, and the **Jellyfin 12 `BoxSet` timing test fix** (PR #24) are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
+> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)**, **Milestone 4 (`#4` — read-only Bootstrap preview default; opt-in `--enable-apply` API linking with in-memory discovery only, `.env` untouched, 0 indexers)**, **Milestone 5 (`#5` — CLI-only `scripts/update_stack.py`, dry-run default, immutable `@sha256` digests, verified pre-update backup, `--no-deps` sequential update, DE/EN rollback guide)**, **Milestone 6 (`#6` — opt-in Storage-outage Scan Guard in `scripts/toolkit/scan_guard.py`, atomic `0600` state, mount-identity pinning, hysteresis, deduplicated opt-in alerts, live-verified reversible Jellyfin `RefreshLibrary` trigger pause/restore, read-only doctor status)**, and the **Jellyfin 12 `BoxSet` timing test fix** (PR #24) are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 
@@ -24,7 +24,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 | **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | **Implemented** *(opt-in `--enable-apply`)* | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
 | **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | **Implemented** *(opt-in `--enable-apply`)* | Complete first-run flow inside the loopback UI without exposing any secret values |
 | **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | **Implemented** *(CLI-only)* | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
-| **6. Mount-Outage Scan Guard** | **#6** Opt-in library-scan inhibition in `media-sync` | Planned | Protect library metadata when storage mounts disappear or flap |
+| **6. Mount-Outage Scan Guard** | **#6** Opt-in library-scan inhibition in `media-sync` | **Implemented** *(opt-in)* | Protect library metadata when storage mounts disappear or flap |
 | **7. Visual E2E & ARM64 Matrix** | **#8** Reproducible synthetic screenshots / browser E2E + ARM64 CI workflow | Planned | Verified UI regressions, honest anonymized previews, and first-class ARM64 coverage |
 
 ## Detailed Roadmap Items
@@ -103,7 +103,8 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Simulated post-update health failure exits non-zero and prints exact rollback steps using the previous pinned image references.
 
 ### #6 — Opt-In Mount-Outage Protection for Library Scans *(Milestone 6)*
-- **Status:** Planned
+- **Status:** **Implemented** *(opt-in `MEDIA_SYNC_ENABLE_SCAN_GUARD=false`; existing `StorageGuard` fail-closed checks remain ON)* (`scripts/toolkit/scan_guard.py`, `StorageGuard.snapshot_identity()`, atomic `0600` state inside `media_sync_state.json`, baseline `st_dev`/`st_ino`/canary hash identity pinning with manual confirmation hash on mismatch, stabilization hysteresis `MEDIA_SYNC_SCAN_GUARD_STABLE_CYCLES=3`, deduplicated opt-in outage/recovery webhook alerts, read-only doctor integration, and optional live-verified reversible Jellyfin 12 `RefreshLibrary` scheduled task trigger pause/restore via `MEDIA_SYNC_SCAN_GUARD_PAUSE_JELLYFIN_TASK=false`).
+- **Honest scope:** Cannot stop Jellyfin's real-time `LibraryMonitor` (inotify), manual UI-triggered scans, or `*arr` internal scheduled disk rescans (Radarr/Sonarr expose no safe per-task trigger-pause API equivalent to Jellyfin); blocks all Blueprint-triggered scans, refreshes, imports, deletions, backlog searches, and Maintainerr/retention mutations fail-closed without creating fallback canaries or directories.
 - **Value:** Prevents `media-sync` from triggering media-server library refreshes when a storage mount disappears or changes device, helping avoid accidental metadata churn during transient outages.
 - **Effort:** Small
 - **Dependencies:** None.

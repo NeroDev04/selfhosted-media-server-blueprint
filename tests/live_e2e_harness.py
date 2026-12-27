@@ -770,6 +770,40 @@ def main() -> int:
         )
         assert c_prev["ok"] and c_prev["dry_run"], c_prev
 
+        # 6b. Live Jellyfin 12 Scan Guard reversible RefreshLibrary trigger pause/restore
+        from toolkit.scan_guard import default_scan_guard_state, evaluate_scan_guard  # noqa: PLC0415
+        from toolkit.storage import StorageGuard as _SG_SCAN  # noqa: PLC0415
+        sg_tasks_orig = jf_client.scheduled_tasks()
+        assert isinstance(sg_tasks_orig, list), sg_tasks_orig
+        sg_ref_orig = next((t for t in sg_tasks_orig if isinstance(t, dict) and t.get("Key") == "RefreshLibrary"), None)
+        assert sg_ref_orig is not None and isinstance(sg_ref_orig.get("Triggers"), list), sg_tasks_orig
+        sg_orig_triggers = list(sg_ref_orig["Triggers"])
+        with tempfile.TemporaryDirectory() as sg_td:
+            sg_data = Path(sg_td) / "data"
+            sg_media = Path(sg_td) / "media"
+            sg_data.mkdir()
+            sg_media.mkdir()
+            (sg_data / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            (sg_media / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            sg_guard = _SG_SCAN(data_dir=str(sg_data), media_dir=str(sg_media), require_separate_device=False)
+            sg_state = default_scan_guard_state()
+            r_sg0 = evaluate_scan_guard(guard=sg_guard, state=sg_state, required_stable_cycles=2, pause_jellyfin_task=True, jellyfin=jf_client, apply_actions=True, now=1.0)
+            assert r_sg0["status"] == "healthy" and not r_sg0["blocked"], r_sg0
+            sg_media_bak = Path(sg_td) / "media_bak"
+            sg_media.rename(sg_media_bak)
+            r_sg1 = evaluate_scan_guard(guard=sg_guard, state=sg_state, required_stable_cycles=2, pause_jellyfin_task=True, jellyfin=jf_client, apply_actions=True, now=2.0)
+            assert r_sg1["status"] == "outage" and r_sg1["jellyfin_refresh_paused"], r_sg1
+            sg_ref_mid = next((t for t in (jf_client.scheduled_tasks() or []) if t.get("Key") == "RefreshLibrary"), {})
+            assert sg_ref_mid.get("Triggers") == [], f"Expected empty RefreshLibrary triggers during outage, got {sg_ref_mid}"
+            sg_media_bak.rename(sg_media)
+            r_sg2 = evaluate_scan_guard(guard=sg_guard, state=sg_state, required_stable_cycles=2, pause_jellyfin_task=True, jellyfin=jf_client, apply_actions=True, now=3.0)
+            assert r_sg2["status"] == "stabilizing" and r_sg2["blocked"], r_sg2
+            r_sg3 = evaluate_scan_guard(guard=sg_guard, state=sg_state, required_stable_cycles=2, pause_jellyfin_task=True, jellyfin=jf_client, apply_actions=True, now=4.0)
+            assert r_sg3["status"] == "healthy" and not r_sg3["jellyfin_refresh_paused"], r_sg3
+            sg_ref_end = next((t for t in (jf_client.scheduled_tasks() or []) if t.get("Key") == "RefreshLibrary"), {})
+            assert sg_ref_end.get("Triggers") == sg_orig_triggers, (sg_orig_triggers, sg_ref_end.get("Triggers"))
+        print("JELLYFIN_LIVE_SCAN_GUARD_TRIGGER_ROUNDTRIP_OK")
+
         sab_misc = sab.get_misc_config()
         tun_prev = run_sab_tuning_apply_task(sab=sab, misc_cfg=sab_misc, backup_store={}, apply_actions=False)
         assert tun_prev["dry_run"] is True and not tun_prev["blocked"], tun_prev

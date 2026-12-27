@@ -5,10 +5,12 @@ Intentionally contains NO file-deletion helpers.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import stat
 import time
-from typing import Optional
+from typing import Any, Optional
 
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".iso", ".vob", ".m4v", ".mov", ".wmv",
@@ -137,6 +139,89 @@ class StorageGuard:
                 errors.append(f"stat() failed during separate-device check: {exc}")
 
         return len(errors) == 0, errors
+
+    def snapshot_identity(
+        self,
+        *,
+        extra_paths: Optional[dict[str, str]] = None,
+        max_canary_bytes: int = 128,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Read-only mount & canary identity snapshot (O_NOFOLLOW, never creates files)."""
+        errors: list[str] = []
+
+        def _dir_id(label: str, path: str) -> Optional[dict[str, Any]]:
+            if not path:
+                errors.append(f"{label}: path empty")
+                return None
+            try:
+                lst = os.lstat(path)
+                if stat.S_ISLNK(lst.st_mode):
+                    errors.append(f"{label}: symlink refused ({path})")
+                    return None
+                if not stat.S_ISDIR(lst.st_mode):
+                    errors.append(f"{label}: not a directory ({path})")
+                    return None
+                # Touch directory listing lightly to catch stale/disconnected mounts (EIO/ESTALE)
+                with os.scandir(path) as it:
+                    next(it, None)
+                return {
+                    "dev": int(lst.st_dev),
+                    "ino": int(lst.st_ino),
+                    "is_mount": bool(os.path.ismount(path)),
+                }
+            except OSError as exc:
+                errors.append(f"{label}: I/O or stat error ({type(exc).__name__})")
+                return None
+
+        def _canary_id(label: str, path: str) -> Optional[dict[str, Any]]:
+            if not path:
+                errors.append(f"{label}: path empty")
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = -1
+            try:
+                fd = os.open(path, flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    errors.append(f"{label}: canary is not a regular file ({path})")
+                    return None
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(max(1, int(max_canary_bytes)))
+                return {
+                    "dev": int(st.st_dev),
+                    "ino": int(st.st_ino),
+                    "sha256_prefix": hashlib.sha256(raw).hexdigest()[:16],
+                }
+            except OSError as exc:
+                errors.append(f"{label}: canary unreadable or symlink ({type(exc).__name__})")
+                return None
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        snap: dict[str, Any] = {
+            "data_dir": _dir_id("data_dir", self.data_dir),
+            "media_dir": _dir_id("media_dir", self.media_dir),
+            "data_canary": _canary_id("data_canary", self.data_canary_path) if self.require_data_canary else None,
+            "media_canary": _canary_id("media_canary", self.media_canary_path),
+            "extra_paths": {},
+        }
+        for key, ep in sorted((extra_paths or {}).items()):
+            if not ep:
+                continue
+            snap["extra_paths"][key] = _dir_id(f"extra:{key}", ep)
+
+        if self.require_separate_device and snap["data_dir"] and snap["media_dir"]:
+            if not snap["media_dir"]["is_mount"] and snap["data_dir"]["dev"] == snap["media_dir"]["dev"]:
+                errors.append(
+                    f"Media directory ({self.media_dir}) shares device ID with data directory ({self.data_dir})"
+                )
+
+        return snap, errors
 
     def jit_write_probe(self, *, write_targets: Optional[list[str]] = None) -> tuple[bool, list[str]]:
         """Explicit write+fsync probe for maintenance tooling that requires writable storage."""

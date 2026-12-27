@@ -105,6 +105,74 @@ class ShellAndThermalTests(unittest.TestCase):
             self.assertIn("usenet/complete", cp_prof.stdout)
             self.assertFalse((Path(td) / "cfg").exists())
 
+    def test_setup_host_create_canary_both_dirs_dedup_and_mount_safety(self) -> None:
+        script = SCRIPTS / "setup_host.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            media_dir = root / "media"
+            base_env = {
+                **os.environ,
+                "CONFIG_DIR": str(root / "cfg"),
+                "DATA_ROOT": str(data_dir),
+                "MEDIA_DIR": str(media_dir),
+                "TRANSCODE_DIR": str(root / "transcode"),
+                "BACKUP_DIR": str(root / "backups"),
+            }
+            # 1. Dry-run previews both canaries without creating files
+            cp_dry = subprocess.run(
+                [str(script), "--dry-run", "--create-canary"],
+                env={**base_env, "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertIn(str(data_dir / ".mount_ok"), cp_dry.stdout)
+            self.assertIn(str(media_dir / ".mount_ok"), cp_dry.stdout)
+            self.assertFalse((data_dir / ".mount_ok").exists())
+            self.assertFalse((media_dir / ".mount_ok").exists())
+
+            # 2. Separate-device required on same filesystem (unmounted fallback) MUST refuse
+            cp_refuse = subprocess.run(
+                [str(script), "--apply", "--create-canary"],
+                env={**base_env, "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "true"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(cp_refuse.returncode, 0)
+            self.assertIn("separate mounted device", cp_refuse.stderr)
+            self.assertFalse((data_dir / ".mount_ok").exists())
+            self.assertFalse((media_dir / ".mount_ok").exists())
+
+            # 3. Single-disk opt-out creates BOTH sibling canaries
+            cp_ok = subprocess.run(
+                [str(script), "--apply", "--create-canary"],
+                env={**base_env, "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr + cp_ok.stdout)
+            self.assertTrue((data_dir / ".mount_ok").is_file())
+            self.assertTrue((media_dir / ".mount_ok").is_file())
+
+            # 4. Same path deduplicates to single touch
+            cp_dedup = subprocess.run(
+                [str(script), "--dry-run", "--create-canary"],
+                env={**base_env, "MEDIA_DIR": str(data_dir), "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(cp_dedup.returncode, 0)
+            self.assertEqual(cp_dedup.stdout.count(f"touch {data_dir}/.mount_ok"), 1)
+
+            # 5. Symlink canary path is refused
+            sym_root = root / "symdata"
+            sym_root.mkdir()
+            (sym_root / ".mount_ok").symlink_to(root / "target")
+            cp_sym = subprocess.run(
+                [str(script), "--apply", "--create-canary"],
+                env={**base_env, "DATA_ROOT": str(sym_root), "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(cp_sym.returncode, 0)
+            self.assertIn("symlink", cp_sym.stderr.lower())
+
     def test_cpu_thermal_limit_with_synthetic_sysfs_dry_run(self) -> None:
         self.assertEqual(
             ctl.compute_limits(68000, 1800000, 5, min_khz=800000, max_khz=2000000, high_mc=68000, soft_mc=66000, cool_mc=64000),

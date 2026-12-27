@@ -341,6 +341,7 @@ class InstallerCleanHostTests(unittest.TestCase):
         self.assertTrue((self.root / "config" / "radarr").is_dir())
         self.assertTrue((self.root / "config" / "sabnzbd").is_dir())
         self.assertTrue((self.root / "data" / ".mount_ok").is_file())
+        self.assertTrue((self.root / "media" / ".mount_ok").is_file())
         self.assertIn("MEDIA_SYNC_ENABLE_FAVORITE_SYNC=true", self.env_out.read_text(encoding="utf-8"))
         self.assertIn("JELLYFIN_API_KEY=\n", self.env_out.read_text(encoding="utf-8"))
         self.assertNotIn("API_KEY", self.state_out.read_text(encoding="utf-8"))
@@ -733,6 +734,17 @@ class InstallerOptionalStartTests(unittest.TestCase):
         self.assertIn("boom", st_fail["error"])
         self.assertNotIn("SECRET_XYZ99", st_fail["error"])
         self.assertTrue(st_fail["manual_next_steps"])
+
+    def test_env_numeric_equality_avoids_false_float_diffs(self) -> None:
+        self.assertTrue(ic._env_values_equal("80", "80.0"))
+        self.assertTrue(ic._env_values_equal("90.0", "90"))
+        self.assertFalse(ic._env_values_equal("007", "7"))
+        self.assertFalse(ic._env_values_equal("true", "1"))
+        self.assertFalse(ic._env_values_equal("80", "85"))
+        plan = ic.build_plan(ic.default_config(ic.load_schema()), ic.load_schema(), env_example=REPO_ROOT / ".env.example")
+        self.assertNotIn("STORAGE_STAGE1_TRIGGER_PCT", plan["env_changes_vs_example"])
+        self.assertNotIn("STORAGE_STAGE2_TRIGGER_PCT", plan["env_changes_vs_example"])
+        self.assertNotIn("STORAGE_STAGE3_TRIGGER_PCT", plan["env_changes_vs_example"])
 
     def test_interactive_start_defaults_no_and_opt_in_starts_only_after_apply(self) -> None:
         base_answers = [

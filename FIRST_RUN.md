@@ -36,7 +36,7 @@ DATA_ROOT (/data inside containers)
 > ./scripts/setup_host.sh --dry-run --profiles media-management,usenet,automation
 > ./scripts/setup_host.sh --apply --profiles media-management,usenet,automation
 > ```
-> Add `--create-canary` only **after** verifying that your real media disk is mounted.
+> Add `--create-canary` only **after** verifying that your real media disk is mounted (`setup_host.sh` creates both `DATA_ROOT/.mount_ok` and `MEDIA_DIR/.mount_ok`, deduplicates identical paths, and refuses to run when `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true` detects an unmounted fallback on the same filesystem).
 
 ## 2. Internal Docker URLs vs. Host Loopback URLs
 
@@ -58,7 +58,7 @@ Containers on `media-net` reach each other by **service name**. Your browser rea
 ## 3. Recommended First-Run Wiring Order
 
 1. **Jellyfin (`default`):** Open `http://127.0.0.1:8096`, complete the wizard, add libraries pointing to `/data/media/movies` and `/data/media/tv` (read-only mount). Create an API key if you enable `seerr`, `healthcheck.py --jellyfin-url`, `bootstrap_stack.py`, or `media-sync`.
-2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, define categories (e.g. `movies`, `tv`), and add `sabnzbd` to **Config → Special → `host_whitelist`** (otherwise Radarr, Sonarr, and `media-sync` receive `HTTP 403 Forbidden` when connecting to `http://sabnzbd:8080`).
+2. **SABnzbd (`usenet`, optional):** Open `http://127.0.0.1:8080`, set temporary folder to `/data/usenet/incomplete`, completed folder to `/data/usenet/complete`, configure **only your own authorized Usenet server** locally, define categories (e.g. `movies`, `tv`), and add `sabnzbd` to **Config → Special → `host_whitelist`** (e.g. `sabnzbd,localhost,127.0.0.1`). By default SABnzbd only trusts its container ID, so `*arr` apps and `media-sync` connecting to `http://sabnzbd:8080` otherwise hit `HTTP 403 hostname verification failed` (surfaced as HTTP 400 in `*arr` validation). Keep host checking and authentication **enabled** — do not disable them or clear the whitelist.
 3. **Prowlarr (`usenet`, optional):** Open `http://127.0.0.1:9696`, add only authorized indexers locally, then connect Apps:
    - Radarr URL: `http://radarr:7878` (Prowlarr Server: `http://prowlarr:9696`)
    - Sonarr URL: `http://sonarr:8989` (Prowlarr Server: `http://prowlarr:9696`)
@@ -158,3 +158,14 @@ The base `docker-compose.yml` does **not** mount integrity hooks by default. To 
 4. **Optional host watcher (`watch`):**
    - See the commented example in `host/crontab.example` running `scripts/media_integrity_guard.py watch` with explicit paths (no hardcoded defaults).
    - Alerts are sent only when `--alert` is passed and `NOTIFY_WEBHOOK_URL` is configured (`NOTIFY_FORMAT=generic` default or `discord` opt-in). First run seeds log/API/JSONL offsets silently so existing history does not spam alerts.
+
+## 9. Rootless Docker Notes & Upstream Log Hygiene
+
+- **How UID/GID mapping behaves under rootless Docker:** Rootless Docker maps container `0:0` to your unprivileged host user, while container `PUID > 0` maps into your host `/etc/subuid` range (for example, `PUID=501` mapping to host `st_uid=524788`). As a result:
+  - `bootstrap_stack.py --discover-keys` and the Web Panel keep owner checks **strictly fail-closed** (refusing subuid-owned `config.xml` / `0600` `sabnzbd.ini` with `EACCES` rather than relaxing ownership checks).
+  - Host-created `/data/media/movies` or `/data/media/tv` directories appear owned by `0:0` inside the container, so LinuxServer images running as `PUID > 0` may lack write permission (`HTTP 400` in Radarr/Sonarr).
+- **Safe options (never use `chmod 777` or automatic `chown`):**
+  1. Enter API keys manually in your local `0600` `.env` file (works cleanly with key discovery left OFF).
+  2. For rootless Docker specifically, set `PUID=0` and `PGID=0` *inside the rootless daemon* (maps directly to your unprivileged host user — **do not** use `PUID=0` on rootful Docker!), **or** intentionally adjust ownership of dedicated empty media dirs via `docker unshare chown` after reviewing the exact paths.
+  3. Or run standard rootful Docker where `PUID:PGID` matches your host user directly.
+- **Upstream log hygiene:** Some upstream `*arr` releases (observed on Sonarr `4.0.20` during validation failures) can log `apikey` query parameters unredacted inside container logs on errors. Treat container logs as sensitive, never share raw log bundles publicly, and rotate API keys if they were ever exposed. The Blueprint's own `http_client.py` never returns raw upstream error bodies to the Web Panel UI.

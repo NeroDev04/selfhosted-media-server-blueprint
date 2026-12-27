@@ -3,6 +3,7 @@
 const WEB_UI = {
   en: {
     login_subtitle: "Local Read-Only Control Panel",
+    login_subtitle_apply: "Local Control Panel (Apply Enabled)",
     login_label: "Local session token",
     login_placeholder: "Paste token printed in terminal",
     login_hint: "The one-time token is printed only to the local terminal running scripts/web_panel.py. It is never stored in browser storage.",
@@ -26,8 +27,16 @@ const WEB_UI = {
     apply_risk_lbl: "Type CONFIRM to acknowledge risky/security-sensitive options",
     apply_confirm_lbl: "I reviewed the plan and authorize writing .env and state files (0600)",
     execute_apply_btn: "Apply Exact Plan",
-    apply_ok: "Applied exact plan ({hash}). Check readiness below before optionally starting.",
+    apply_ok: "Applied exact plan ({hash}). Check readiness in Step 2 before optionally starting.",
+    apply_actions_lbl: "Applied actions:",
     apply_err_prefix: "Apply blocked/failed: {err}",
+    busy_preparing: "Checking…",
+    busy_applying: "Applying configuration…",
+    busy_starting: "Starting stack (image pull may take 1–2 min)…",
+    busy_previewing: "Inspecting local services…",
+    busy_bootstrapping: "Applying API links…",
+    busy_exporting: "Preparing export…",
+    free_on_root: "free on /",
     start_step2_heading: "Step 2 — Optional Stack Start (Default OFF)",
     start_step2_desc: "Available only after the exact current plan is applied. Re-checks Docker, Compose config, mount canaries, and secret presence.",
     prepare_start_btn: "Check Readiness & Prepare Start",
@@ -45,10 +54,11 @@ const WEB_UI = {
     preview_bootstrap_btn: "Preview API Links",
     bootstrap_confirm_lbl: "I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)",
     execute_bootstrap_btn: "Apply Exact API Links",
-    bootstrap_preview_ok: "Preview ready — {planned} planned, {exists} existing, {missing} missing keys, {manual} manual, {err} errors. Zero changes made.",
-    bootstrap_preview_none: "Preview complete — 0 changes pending ({exists} existing, {missing} missing keys, {manual} manual, {err} errors).",
+    bootstrap_preview_ok: "Preview ready — {planned} planned, {exists} existing, {missing} missing keys, {manual} manual, {warn} warnings, {err} errors. Zero changes made.",
+    bootstrap_preview_none: "Preview complete — 0 changes pending ({exists} existing, {missing} missing keys, {manual} manual, {warn} warnings, {err} errors).",
     bootstrap_apply_ok: "Applied exact previewed links — {created} created, {exists} existing, 0 indexers, .env unchanged.",
-    bootstrap_apply_partial: "Completed with partial errors — {created} created, {err} error(s). Inspect per-connection hints below (.env unchanged).",
+    bootstrap_apply_partial: "Completed with warnings/partial errors — {created} created, {warn} warnings, {err} error(s). Inspect details below (.env unchanged).",
+    bootstrap_warnings_lbl: "Discovery / safety warnings:",
     bootstrap_err_prefix: "API linking blocked/failed: {err}",
     bootstrap_next_steps_lbl: "Guided next steps:",
     bs_exists: "EXISTS",
@@ -57,7 +67,16 @@ const WEB_UI = {
     bs_missing_key: "MISSING KEY",
     bs_skipped: "SKIPPED",
     bs_manual_step_required: "MANUAL STEP",
+    bs_warnings: "WARNINGS",
     bs_error: "ERROR",
+    kind_root_folder: "Root folder",
+    kind_tag: "Tag",
+    kind_download_client: "Download client",
+    kind_notification: "Notification",
+    kind_application: "App link",
+    kind_service: "Service",
+    kind_integration: "Integration",
+    kind_error: "Error",
     col_service: "Service",
     col_kind: "Type",
     col_target: "Target",
@@ -75,7 +94,7 @@ const WEB_UI = {
     sub_export: "Download secret-free JSON files for repeatable CLI runs.",
     dash_prereq: "Host & Docker Prerequisites",
     dash_selected: "Current Selection",
-    dash_roadmap: "Planned Next Phases (Not Active Yet)",
+    dash_roadmap: "Status & Roadmap",
     stat_host: "Host OS",
     stat_resources: "Host Resources",
     stat_docker: "Docker / Compose",
@@ -119,12 +138,13 @@ const WEB_UI = {
     export_plan_desc: "Includes command preview, overrides, warnings, and manual next steps — zero secrets or private absolute paths.",
     export_plan_btn: "Download installer-plan.json",
     export_prepared: "Download prepared: {file} ({bytes} bytes). Check your browser download prompt or folder.",
-    export_note: "Local CLI Usage (No Auto-Apply in Phase 1)",
+    export_note: "Local CLI Usage",
     col_key: "Env Key",
     col_value: "Value",
   },
   de: {
     login_subtitle: "Lokales Read-only Control Panel",
+    login_subtitle_apply: "Lokales Control Panel (Apply aktiv)",
     login_label: "Lokales Sitzungs-Token",
     login_placeholder: "Token aus dem Terminal einfügen",
     login_hint: "Das Einmal-Token wird nur im lokalen Terminal beim Start von scripts/web_panel.py ausgegeben und nie im Browser-Storage gespeichert.",
@@ -148,8 +168,16 @@ const WEB_UI = {
     apply_risk_lbl: "CONFIRM eintippen, um riskante/sicherheitsrelevante Optionen zu bestätigen",
     apply_confirm_lbl: "Plan geprüft — Schreiben von .env und State-Dateien (0600) autorisieren",
     execute_apply_btn: "Exakten Plan anwenden",
-    apply_ok: "Exakter Plan angewandt ({hash}). Vor einem optionalen Start unten die Bereitschaft prüfen.",
+    apply_ok: "Exakter Plan angewandt ({hash}). Du kannst jetzt in Schritt 2 die Bereitschaft prüfen, bevor du optional startest.",
+    apply_actions_lbl: "Ausgeführte Schritte:",
     apply_err_prefix: "Apply blockiert/fehlgeschlagen: {err}",
+    busy_preparing: "Prüfe…",
+    busy_applying: "Konfiguration wird angewendet…",
+    busy_starting: "Stack wird gestartet (Image-Pull kann 1–2 Min. dauern)…",
+    busy_previewing: "Prüfe lokale Dienste…",
+    busy_bootstrapping: "API-Verknüpfungen werden angewendet…",
+    busy_exporting: "Export wird vorbereitet…",
+    free_on_root: "frei auf /",
     start_step2_heading: "Schritt 2 — Optionaler Stack-Start (Standard AUS)",
     start_step2_desc: "Erst nach erfolgreichem Apply des exakten Plans verfügbar. Prüft erneut Docker, Compose-Konfiguration, Mount-Canaries und Secret-Präsenz.",
     prepare_start_btn: "Bereitschaft prüfen & Start vorbereiten",
@@ -167,10 +195,11 @@ const WEB_UI = {
     preview_bootstrap_btn: "API-Verknüpfungen prüfen (Vorschau)",
     bootstrap_confirm_lbl: "Alle geplanten Verknüpfungen oben geprüft — Anwendung autorisieren (0 Indexer, .env unverändert)",
     execute_bootstrap_btn: "Geprüfte API-Verknüpfungen anwenden",
-    bootstrap_preview_ok: "Vorschau bereit — {planned} geplant, {exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {err} Fehler. Keine Änderungen ausgeführt.",
-    bootstrap_preview_none: "Vorschau abgeschlossen — 0 offene Änderungen ({exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {err} Fehler).",
+    bootstrap_preview_ok: "Vorschau bereit — {planned} geplant, {exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {warn} Warnungen, {err} Fehler. Keine Änderungen ausgeführt.",
+    bootstrap_preview_none: "Vorschau abgeschlossen — 0 offene Änderungen ({exists} vorhanden, {missing} fehlende Keys, {manual} manuell, {warn} Warnungen, {err} Fehler).",
     bootstrap_apply_ok: "Geprüfte Verknüpfungen angewandt — {created} angelegt, {exists} vorhanden, 0 Indexer, .env unverändert.",
-    bootstrap_apply_partial: "Mit Teilfehlern abgeschlossen — {created} angelegt, {err} Fehler. Hinweise pro Verbindung prüfen (.env unverändert).",
+    bootstrap_apply_partial: "Mit Warnungen/Teilfehlern abgeschlossen — {created} angelegt, {warn} Warnungen, {err} Fehler. Details unten prüfen (.env unverändert).",
+    bootstrap_warnings_lbl: "Discovery- / Sicherheitswarnungen:",
     bootstrap_err_prefix: "API-Verdrahtung blockiert/fehlgeschlagen: {err}",
     bootstrap_next_steps_lbl: "Geführte nächste Schritte:",
     bs_exists: "VORHANDEN",
@@ -179,7 +208,16 @@ const WEB_UI = {
     bs_missing_key: "KEY FEHLT",
     bs_skipped: "ÜBERSPRUNGEN",
     bs_manual_step_required: "MANUELL",
+    bs_warnings: "WARNUNGEN",
     bs_error: "FEHLER",
+    kind_root_folder: "Root-Ordner",
+    kind_tag: "Tag",
+    kind_download_client: "Download-Client",
+    kind_notification: "Benachrichtigung",
+    kind_application: "App-Link",
+    kind_service: "Dienst",
+    kind_integration: "Integration",
+    kind_error: "Fehler",
     col_service: "Dienst",
     col_kind: "Typ",
     col_target: "Ziel",
@@ -197,7 +235,7 @@ const WEB_UI = {
     sub_export: "Secret-freie JSON-Dateien für wiederholbare CLI-Läufe herunterladen.",
     dash_prereq: "Host- & Docker-Voraussetzungen",
     dash_selected: "Aktuelle Auswahl",
-    dash_roadmap: "Geplante nächste Phasen (noch nicht aktiv)",
+    dash_roadmap: "Status & Roadmap",
     stat_host: "Host-System",
     stat_resources: "Host-Ressourcen",
     stat_docker: "Docker / Compose",
@@ -241,7 +279,7 @@ const WEB_UI = {
     export_plan_desc: "Enthält Befehlsvorschau, Änderungen, Warnungen und nächste Schritte — ohne Secrets oder private absolute Pfade.",
     export_plan_btn: "installer-plan.json herunterladen",
     export_prepared: "Download vorbereitet: {file} ({bytes} Bytes). Browser-Freigabe oder Download-Ordner prüfen.",
-    export_note: "Lokale CLI-Nutzung (kein Auto-Apply in Phase 1)",
+    export_note: "Lokale CLI-Nutzung",
     col_key: "Env-Schlüssel",
     col_value: "Wert",
   },
@@ -266,7 +304,46 @@ const state = {
   bootstrapNonce: "",
   bootstrapPlanSha: "",
   bootstrapLastData: null,
+  applyResult: null,
+  startReadiness: null,
+  startResult: null,
+  exportStatus: null,
+  bootstrapError: null,
+  savedServerApplyEnabled: false,
 };
+
+function stripTicks(text) {
+  return String(text || "").replace(/`/g, "");
+}
+
+function locDetail(detail) {
+  const txt = stripTicks(detail || "");
+  if (state.lang !== "de" || !txt) return txt;
+  return txt
+    .replace(/^([A-Z0-9_]+) or ([A-Z0-9_]+) not set$/i, "$1 oder $2 nicht gesetzt")
+    .replace(/^([A-Z0-9_]+) not set$/i, "$1 nicht gesetzt")
+    .replace(/failed reading ([^(]+)/i, "Lesefehler bei $1")
+    .replace(/failed creating ([^(]+)/i, "Fehler beim Anlegen von $1");
+}
+
+function locKind(kind) {
+  const k = String(kind || "").toLowerCase();
+  const key = `kind_${k}`;
+  return (WEB_UI[state.lang] && WEB_UI[state.lang][key]) || WEB_UI.en[key] || kind || "";
+}
+
+async function withBusyButton(btn, busyKey, fn) {
+  if (!btn || btn.disabled) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = ui(busyKey);
+  try {
+    return await fn();
+  } finally {
+    btn.textContent = orig;
+    btn.disabled = false;
+  }
+}
 
 function ui(key) {
   return (WEB_UI[state.lang] && WEB_UI[state.lang][key]) || WEB_UI.en[key] || key;
@@ -355,7 +432,7 @@ function setLang(lang) {
   applyStaticLabels();
   if (state.schema) {
     if (lang === "de" && (!state.plan || !state.plan.localized)) {
-      refreshPlan();
+      refreshPlan(true);
     } else {
       renderAll();
     }
@@ -363,7 +440,12 @@ function setLang(lang) {
 }
 
 function applyStaticLabels() {
-  document.getElementById("login-subtitle").textContent = ui("login_subtitle");
+  document.getElementById("login-subtitle").textContent = state.applyEnabled ? ui("login_subtitle_apply") : ui("login_subtitle");
+  const loginPill = document.getElementById("login-mode-pill");
+  if (loginPill) {
+    loginPill.textContent = state.applyEnabled ? ui("mode_apply_pill") : ui("mode_pill");
+    loginPill.className = state.applyEnabled ? "pill pill-warn" : "pill pill-info";
+  }
   document.getElementById("login-label").textContent = ui("login_label");
   document.getElementById("token-input").setAttribute("placeholder", ui("login_placeholder"));
   document.getElementById("login-hint").textContent = ui("login_hint");
@@ -439,8 +521,9 @@ function showView(name) {
   applyStaticLabels();
 }
 
-async function refreshPlan() {
+async function refreshPlan(preserveUiState = false) {
   const errBox = document.getElementById("global-alert");
+  const prevSha = state.plan ? state.plan.plan_sha256 : "";
   const res = await apiFetch("/api/plan", {
     method: "POST",
     body: JSON.stringify({ config: state.config, lang: state.lang }),
@@ -456,11 +539,15 @@ async function refreshPlan() {
   }
   errBox.classList.add("hidden");
   state.plan = res.data;
-  resetPendingNonces();
+  if (!(preserveUiState && prevSha && res.data.plan_sha256 === prevSha)) {
+    state.startReadiness = null;
+    resetPendingNonces();
+  }
   updateValidPill();
   renderDashboard();
   renderPlan();
   renderWizardValidation();
+  renderStoredBanners();
 }
 
 function resetPendingNonces() {
@@ -500,7 +587,7 @@ function renderDashboard() {
   clear(stats);
 
   const ram = host.mem_total_mib ? `${host.mem_total_mib} MiB` : ui("unknown");
-  const free = host.root_free_gib !== null && host.root_free_gib !== undefined ? `${host.root_free_gib} GiB /` : ui("unknown");
+  const free = host.root_free_gib !== null && host.root_free_gib !== undefined ? `${host.root_free_gib} GiB ${ui("free_on_root")}` : ui("unknown");
   const dockerTxt = host.docker_available && host.docker_compose_available ? ui("available") : ui("missing");
   const envTxt = st.env_status.exists ? ui("present") : ui("absent");
 
@@ -552,7 +639,7 @@ function renderDashboard() {
   const rlist = document.getElementById("roadmap-list");
   clear(rlist);
   for (const item of st.roadmap || []) {
-    rlist.appendChild(el("li", { text: item[state.lang] || item.en }));
+    rlist.appendChild(el("li", { text: stripTicks(item[state.lang] || item.en) }));
   }
 }
 
@@ -764,20 +851,71 @@ function renderPlan() {
   }
 }
 
+function renderStoredBanners() {
+  if (state.applyResult) {
+    const r = state.applyResult;
+    const text = r.ok ? ui("apply_ok").replace("{hash}", r.hash.slice(0, 12)) : ui("apply_err_prefix").replace("{err}", r.err);
+    showResultBox("apply-result", r.ok ? "ok" : "error", text, stripTicks(r.hint || ""));
+    if (r.ok && Array.isArray(r.actions) && r.actions.length) {
+      const box = document.getElementById("apply-result");
+      box.appendChild(el("div", { class: "tiny", text: ui("apply_actions_lbl") }));
+      box.appendChild(el("ul", { class: "tiny" }, r.actions.map((a) => el("li", { text: stripTicks(a) }))));
+    }
+  }
+  if (state.startReadiness) {
+    const sr = state.startReadiness;
+    const det = document.getElementById("start-readiness-details");
+    clear(det);
+    if (!sr.ready) {
+      det.appendChild(el("strong", { text: ui("start_blocked") }));
+      det.appendChild(el("ul", {}, (sr.blockers || []).map((b) => el("li", { text: stripTicks(b) }))));
+      document.getElementById("start-confirm-wrap").classList.add("hidden");
+      document.getElementById("execute-start-btn").classList.add("hidden");
+    } else {
+      det.appendChild(el("div", { class: "alert alert-ok", text: ui("start_ready") }));
+      if ((sr.warnings || []).length) {
+        det.appendChild(el("ul", {}, sr.warnings.map((w) => el("li", { text: stripTicks(w) }))));
+      }
+      document.getElementById("start-confirm-wrap").classList.remove("hidden");
+      document.getElementById("execute-start-btn").classList.remove("hidden");
+    }
+    document.getElementById("start-confirm-box").classList.remove("hidden");
+  }
+  if (state.startResult) {
+    const r = state.startResult;
+    const text = r.ok ? ui("start_ok").replace("{cmd}", r.cmd) : ui("start_err_prefix").replace("{err}", r.err);
+    showResultBox("start-result", r.ok ? "ok" : "error", text, stripTicks(r.hint || ""));
+  }
+  if (state.exportStatus) {
+    const es = state.exportStatus;
+    const statusEl = document.getElementById("export-status");
+    statusEl.textContent = ui("export_prepared").replace("{file}", es.file).replace("{bytes}", String(es.bytes));
+    statusEl.classList.remove("hidden");
+  }
+  if (state.bootstrapError) {
+    const be = state.bootstrapError;
+    showResultBox("bootstrap-result", "error", ui("bootstrap_err_prefix").replace("{err}", be.err), stripTicks(be.hint || ""));
+  }
+}
+
 function renderBootstrapReport(data, isApplyResult) {
   const sumEl = document.getElementById("bootstrap-summary");
+  const warnEl = document.getElementById("bootstrap-warnings");
   const tblWrap = document.getElementById("bootstrap-table-wrap");
   const stepsWrap = document.getElementById("bootstrap-next-steps");
   clear(sumEl);
+  clear(warnEl);
   clear(tblWrap);
   clear(stepsWrap);
   if (!data || !data.summary) {
     sumEl.classList.add("hidden");
+    warnEl.classList.add("hidden");
     tblWrap.classList.add("hidden");
     stepsWrap.classList.add("hidden");
     return;
   }
   const s = data.summary;
+  const warnCnt = Number(s.warnings !== undefined ? s.warnings : (data.warnings || []).length);
   const pills = [
     ["exists", "pill-ok", s.exists || 0],
     ["planned", "pill-info", s.planned || 0],
@@ -785,6 +923,7 @@ function renderBootstrapReport(data, isApplyResult) {
     ["missing_key", "pill-warn", s.missing_key || 0],
     ["skipped", "pill-muted", s.skipped || 0],
     ["manual_step_required", "pill-info", s.manual_step_required || 0],
+    ["warnings", "pill-warn", warnCnt],
     ["error", "pill-danger", s.error || 0],
   ];
   for (const [key, cls, cnt] of pills) {
@@ -793,6 +932,14 @@ function renderBootstrapReport(data, isApplyResult) {
     }
   }
   sumEl.classList.remove("hidden");
+
+  if ((data.warnings || []).length) {
+    warnEl.appendChild(el("strong", { text: ui("bootstrap_warnings_lbl") }));
+    warnEl.appendChild(el("ul", {}, data.warnings.map((w) => el("li", { text: stripTicks(w) }))));
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.classList.add("hidden");
+  }
 
   const statusClass = (u) => {
     if (u === "exists" || u === "created") return "pill pill-ok";
@@ -803,22 +950,28 @@ function renderBootstrapReport(data, isApplyResult) {
   };
 
   const tbody = el("tbody");
+  const actionErrorDetails = new Set();
   for (const act of data.actions || []) {
     const u = act.ui_status || act.status;
-    const msg = [act.detail || "", act.hint || ""].filter(Boolean).join(" — ");
+    if (u === "error" && act.detail) actionErrorDetails.add(String(act.detail).trim().toLowerCase());
+    const msg = [locDetail(act.detail), stripTicks(act.hint || "")].filter(Boolean).join(" — ");
     tbody.appendChild(el("tr", {}, [
       el("td", { text: act.service || "" }),
-      el("td", { text: act.kind || "" }),
+      el("td", { text: locKind(act.kind) }),
       el("td", { text: act.target || "" }),
       el("td", {}, [el("span", { class: statusClass(u), text: ui(`bs_${u}`) || String(u).toUpperCase() })]),
       el("td", { text: msg }),
     ]));
   }
   for (const err of data.errors || []) {
-    const msg = [err.message || "", err.hint || ""].filter(Boolean).join(" — ");
+    const rawMsg = String(err.message || "").trim();
+    const lowMsg = rawMsg.toLowerCase();
+    // Deduplicate top-level errors already shown inside an action error row
+    if (Array.from(actionErrorDetails).some((d) => d && (lowMsg.includes(d) || d.includes(lowMsg)))) continue;
+    const msg = [locDetail(rawMsg), stripTicks(err.hint || "")].filter(Boolean).join(" — ");
     tbody.appendChild(el("tr", {}, [
       el("td", { text: "—" }),
-      el("td", { text: "error" }),
+      el("td", { text: locKind("error") }),
       el("td", { text: "—" }),
       el("td", {}, [el("span", { class: "pill pill-danger", text: ui("bs_error") })]),
       el("td", { text: msg }),
@@ -836,29 +989,31 @@ function renderBootstrapReport(data, isApplyResult) {
   ]));
   tblWrap.classList.remove("hidden");
 
-  const notes = [].concat(data.warnings || [], data.next_steps || []);
+  const notes = data.next_steps || [];
   if (notes.length) {
     stepsWrap.appendChild(el("strong", { class: "tiny", text: ui("bootstrap_next_steps_lbl") }));
-    stepsWrap.appendChild(el("ul", { class: "roadmap-list" }, notes.map((n) => el("li", { text: String(n) }))));
+    stepsWrap.appendChild(el("ul", { class: "roadmap-list" }, notes.map((n) => el("li", { text: stripTicks(n) }))));
     stepsWrap.classList.remove("hidden");
   } else {
     stepsWrap.classList.add("hidden");
   }
 
+  const hasIssues = (s.error || 0) > 0 || warnCnt > 0;
   const fmt = (tpl) => tpl
     .replace("{planned}", String(s.planned || 0))
     .replace("{exists}", String(s.exists || 0))
     .replace("{created}", String(s.created || 0))
     .replace("{missing}", String(s.missing_key || 0))
     .replace("{manual}", String(s.manual_step_required || 0))
+    .replace("{warn}", String(warnCnt))
     .replace("{err}", String(s.error || 0));
   if (isApplyResult) {
-    if (data.ok) showResultBox("bootstrap-result", "ok", fmt(ui("bootstrap_apply_ok")), "");
+    if (data.ok && warnCnt === 0) showResultBox("bootstrap-result", "ok", fmt(ui("bootstrap_apply_ok")), "");
     else showResultBox("bootstrap-result", "warn", fmt(ui("bootstrap_apply_partial")), "");
   } else if ((s.planned || 0) > 0) {
-    showResultBox("bootstrap-result", (s.error || 0) > 0 ? "warn" : "ok", fmt(ui("bootstrap_preview_ok")), "");
+    showResultBox("bootstrap-result", hasIssues ? "warn" : "ok", fmt(ui("bootstrap_preview_ok")), "");
   } else {
-    showResultBox("bootstrap-result", (s.error || 0) > 0 ? "warn" : "ok", fmt(ui("bootstrap_preview_none")), "");
+    showResultBox("bootstrap-result", hasIssues ? "warn" : "ok", fmt(ui("bootstrap_preview_none")), "");
   }
 }
 
@@ -867,6 +1022,7 @@ function renderAll() {
   renderDashboard();
   renderWizard();
   renderPlan();
+  renderStoredBanners();
   if (state.bootstrapLastData) renderBootstrapReport(state.bootstrapLastData, Boolean(state.bootstrapLastData.applied));
 }
 
@@ -891,6 +1047,7 @@ async function loadBootstrap() {
   state.status = res.data.status;
   state.config = res.data.defaults;
   state.applyEnabled = Boolean(res.data.apply_enabled);
+  state.savedServerApplyEnabled = state.applyEnabled;
   state.appliedPlanSha = "";
   applyStaticLabels();
   showApp();
@@ -923,6 +1080,7 @@ async function downloadExport(kind) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
   const statusEl = document.getElementById("export-status");
+  state.exportStatus = { file: filename, bytes: blob.size };
   statusEl.textContent = ui("export_prepared").replace("{file}", filename).replace("{bytes}", String(blob.size));
   statusEl.classList.remove("hidden");
 }
@@ -949,19 +1107,21 @@ function bindEvents() {
       setTimeout(() => { b.textContent = ui("copy"); }, 1500);
     }
   });
-  document.getElementById("download-config-btn").addEventListener("click", () => downloadExport("config"));
-  document.getElementById("download-plan-btn").addEventListener("click", () => downloadExport("plan"));
-  document.getElementById("prepare-apply-btn").addEventListener("click", async () => {
+  document.getElementById("download-config-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_exporting", () => downloadExport("config")));
+  document.getElementById("download-plan-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_exporting", () => downloadExport("plan")));
+  document.getElementById("prepare-apply-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_preparing", async () => {
     const res = await apiFetch("/api/apply/prepare", {
       method: "POST",
       body: JSON.stringify({ config: state.config }),
     });
     if (!res.ok) {
-      showResultBox("apply-result", "error", ui("apply_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      state.applyResult = { ok: false, err: res.data.error || `HTTP ${res.status}`, hint: res.data.hint || "" };
+      renderStoredBanners();
       return;
     }
     state.applyNonce = res.data.nonce || "";
     state.applyPlanSha = res.data.plan_sha256 || "";
+    state.applyResult = null;
     document.getElementById("apply-hash-display").textContent = `plan_sha256: ${state.applyPlanSha}`;
     document.getElementById("apply-overwrite-wrap").classList.toggle("hidden", !res.data.requires_overwrite);
     document.getElementById("apply-risk-wrap").classList.toggle("hidden", !res.data.requires_confirm_risky);
@@ -970,8 +1130,8 @@ function bindEvents() {
     document.getElementById("apply-risk-input").value = "";
     document.getElementById("apply-result").classList.add("hidden");
     document.getElementById("apply-confirm-box").classList.remove("hidden");
-  });
-  document.getElementById("execute-apply-btn").addEventListener("click", async () => {
+  }));
+  document.getElementById("execute-apply-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_applying", async () => {
     const res = await apiFetch("/api/apply", {
       method: "POST",
       body: JSON.stringify({
@@ -987,48 +1147,42 @@ function bindEvents() {
     document.getElementById("apply-confirm-box").classList.add("hidden");
     if (!res.ok || !res.data.applied) {
       state.appliedPlanSha = "";
+      state.applyResult = { ok: false, err: res.data.error || `HTTP ${res.status}`, hint: res.data.hint || "" };
       document.getElementById("prepare-start-btn").disabled = true;
-      showResultBox("apply-result", "error", ui("apply_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      renderStoredBanners();
       return;
     }
     state.appliedPlanSha = res.data.plan_sha256 || "";
+    state.applyResult = { ok: true, hash: state.appliedPlanSha, actions: res.data.actions_taken || [] };
     document.getElementById("prepare-start-btn").disabled = false;
-    showResultBox("apply-result", "ok", ui("apply_ok").replace("{hash}", state.appliedPlanSha.slice(0, 12)), "");
+    renderStoredBanners();
     const stRes = await apiFetch("/api/status");
     if (stRes.ok) { state.status = stRes.data; renderDashboard(); }
-  });
-  document.getElementById("prepare-start-btn").addEventListener("click", async () => {
+  }));
+  document.getElementById("prepare-start-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_preparing", async () => {
     const res = await apiFetch("/api/start/prepare", {
       method: "POST",
       body: JSON.stringify({ config: state.config }),
     });
     if (!res.ok) {
-      showResultBox("start-result", "error", ui("start_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      state.startResult = { ok: false, err: res.data.error || `HTTP ${res.status}`, hint: res.data.hint || "" };
+      renderStoredBanners();
       return;
     }
-    const det = document.getElementById("start-readiness-details");
-    clear(det);
     if (!res.data.ready) {
       state.startNonce = "";
-      det.appendChild(el("strong", { text: ui("start_blocked") }));
-      det.appendChild(el("ul", {}, (res.data.blockers || []).map((b) => el("li", { text: b }))));
-      document.getElementById("start-confirm-wrap").classList.add("hidden");
-      document.getElementById("execute-start-btn").classList.add("hidden");
+      state.startReadiness = { ready: false, blockers: res.data.blockers || [], warnings: [] };
     } else {
       state.startNonce = res.data.nonce || "";
       state.startPlanSha = res.data.plan_sha256 || "";
-      det.appendChild(el("div", { class: "alert alert-ok", text: ui("start_ready") }));
-      if ((res.data.warnings || []).length) {
-        det.appendChild(el("ul", {}, res.data.warnings.map((w) => el("li", { text: w }))));
-      }
-      document.getElementById("start-confirm-wrap").classList.remove("hidden");
-      document.getElementById("execute-start-btn").classList.remove("hidden");
+      state.startReadiness = { ready: true, blockers: [], warnings: res.data.warnings || [] };
     }
+    state.startResult = null;
     document.getElementById("start-confirm-cb").checked = false;
-    document.getElementById("start-confirm-box").classList.remove("hidden");
     document.getElementById("start-result").classList.add("hidden");
-  });
-  document.getElementById("execute-start-btn").addEventListener("click", async () => {
+    renderStoredBanners();
+  }));
+  document.getElementById("execute-start-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_starting", async () => {
     const res = await apiFetch("/api/start", {
       method: "POST",
       body: JSON.stringify({
@@ -1039,22 +1193,26 @@ function bindEvents() {
       }),
     });
     state.startNonce = "";
+    state.startReadiness = null;
     document.getElementById("start-confirm-box").classList.add("hidden");
     if (!res.ok || !res.data.started) {
-      showResultBox("start-result", "error", ui("start_err_prefix").replace("{err}", res.data.error || res.data.reason || `HTTP ${res.status}`), res.data.hint || "");
+      state.startResult = { ok: false, err: res.data.error || res.data.reason || `HTTP ${res.status}`, hint: res.data.hint || "" };
+      renderStoredBanners();
       return;
     }
-    showResultBox("start-result", "ok", ui("start_ok").replace("{cmd}", res.data.compose_command_display || ""), "");
-  });
+    state.startResult = { ok: true, cmd: res.data.compose_command_display || "" };
+    renderStoredBanners();
+  }));
   document.getElementById("bootstrap-discover-cb").addEventListener("change", () => {
     state.bootstrapNonce = "";
     state.bootstrapPlanSha = "";
     document.getElementById("bootstrap-confirm-box").classList.add("hidden");
     document.getElementById("bootstrap-confirm-cb").checked = false;
   });
-  document.getElementById("preview-bootstrap-btn").addEventListener("click", async () => {
+  document.getElementById("preview-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_previewing", async () => {
     state.bootstrapNonce = "";
     state.bootstrapPlanSha = "";
+    state.bootstrapError = null;
     document.getElementById("bootstrap-confirm-box").classList.add("hidden");
     document.getElementById("bootstrap-confirm-cb").checked = false;
     const res = await apiFetch("/api/bootstrap/preview", {
@@ -1068,7 +1226,8 @@ function bindEvents() {
     if (!res.ok) {
       state.bootstrapLastData = null;
       renderBootstrapReport(null, false);
-      showResultBox("bootstrap-result", "error", ui("bootstrap_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      state.bootstrapError = { err: res.data.error || `HTTP ${res.status}`, hint: res.data.hint || "" };
+      renderStoredBanners();
       return;
     }
     state.bootstrapLastData = res.data;
@@ -1080,8 +1239,9 @@ function bindEvents() {
       document.getElementById("bootstrap-hash-display").textContent = `bootstrap plan_sha256: ${state.bootstrapPlanSha}`;
       document.getElementById("bootstrap-confirm-box").classList.remove("hidden");
     }
-  });
-  document.getElementById("execute-bootstrap-btn").addEventListener("click", async () => {
+  }));
+  document.getElementById("execute-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_bootstrapping", async () => {
+    state.bootstrapError = null;
     const res = await apiFetch("/api/bootstrap/apply", {
       method: "POST",
       body: JSON.stringify({
@@ -1097,12 +1257,13 @@ function bindEvents() {
     document.getElementById("bootstrap-confirm-box").classList.add("hidden");
     document.getElementById("bootstrap-confirm-cb").checked = false;
     if (!res.ok) {
-      showResultBox("bootstrap-result", "error", ui("bootstrap_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      state.bootstrapError = { err: res.data.error || `HTTP ${res.status}`, hint: res.data.hint || "" };
+      renderStoredBanners();
       return;
     }
     state.bootstrapLastData = res.data;
     renderBootstrapReport(res.data, true);
-  });
+  }));
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST", body: "{}" });
     state.csrf = "";
@@ -1111,12 +1272,18 @@ function bindEvents() {
     state.status = null;
     state.config = null;
     state.plan = null;
-    state.applyEnabled = false;
+    state.applyEnabled = state.savedServerApplyEnabled;
     state.appliedPlanSha = "";
     state.bootstrapLastData = null;
+    state.applyResult = null;
+    state.startReadiness = null;
+    state.startResult = null;
+    state.exportStatus = null;
+    state.bootstrapError = null;
     resetPendingNonces();
     document.getElementById("bootstrap-discover-cb").checked = false;
     document.getElementById("bootstrap-result").classList.add("hidden");
+    document.getElementById("bootstrap-warnings").classList.add("hidden");
     document.getElementById("bootstrap-summary").classList.add("hidden");
     document.getElementById("bootstrap-table-wrap").classList.add("hidden");
     document.getElementById("bootstrap-next-steps").classList.add("hidden");
@@ -1125,6 +1292,7 @@ function bindEvents() {
     document.getElementById("export-status").classList.add("hidden");
     document.getElementById("apply-result").classList.add("hidden");
     document.getElementById("start-result").classList.add("hidden");
+    applyStaticLabels();
     updateValidPill();
     showLogin();
   });
@@ -1150,8 +1318,12 @@ function bindEvents() {
 
 (async function init() {
   bindEvents();
-  setLang("en");
   const sess = await apiFetch("/api/auth/session");
+  if (sess.ok) {
+    state.applyEnabled = Boolean(sess.data.apply_enabled);
+    state.savedServerApplyEnabled = state.applyEnabled;
+  }
+  setLang("en");
   if (sess.ok && sess.data.authenticated) {
     state.csrf = sess.data.csrf_token || "";
     await loadBootstrap();

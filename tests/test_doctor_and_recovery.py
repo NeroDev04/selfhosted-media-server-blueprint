@@ -482,6 +482,42 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(rep["install_state"], "healthy")
         self.assertFalse(rep["recovery"]["exists"])
 
+    def test_http_probe_semantics_and_rootless_warning(self) -> None:
+        # No service uses bare "/" HTML probe anymore
+        for svc, (_pk, _port, path, _expect) in doctor.LOCAL_HTTP_PROBES.items():
+            self.assertNotEqual(path, "/", f"Service {svc} must not use bare '/' probe")
+
+        # Strict response validation rejects HTML 200 / error payloads
+        self.assertFalse(doctor._evaluate_probe_response(200, "text/html", "<html>login</html>", None, "json")[0])
+        self.assertFalse(doctor._evaluate_probe_response(200, "application/json", '{"status":"error"}', None, "json")[0])
+        self.assertFalse(doctor._evaluate_probe_response(200, "application/json", '{"code":500}', None, "json")[0])
+        self.assertTrue(doctor._evaluate_probe_response(200, "application/json", '{"status":"OK"}', None, "json")[0])
+        self.assertTrue(doctor._evaluate_probe_response(200, "application/json", '{"version":"5.2.0"}', None, "json")[0])
+        self.assertTrue(doctor._evaluate_probe_response(200, "application/json", '{"code":200,"message":"API is healthy."}', None, "json")[0])
+        self.assertFalse(doctor._evaluate_probe_response(200, "text/html", "<!doctype html>", None, "text_health")[0])
+        self.assertTrue(doctor._evaluate_probe_response(200, "text/plain", "Healthy", None, "text_health")[0])
+        self.assertFalse(doctor._evaluate_probe_response(200, "text/html", "<!doctype html>", None, "empty_or_text")[0])
+        self.assertTrue(doctor._evaluate_probe_response(200, "text/plain", "", None, "empty_or_text")[0])
+
+        # Rootless Docker warning surfaces read-only without blocking or mutating files
+        self._install_clean(profiles=["media-management"])
+        (self.media_dir / "movies").mkdir(exist_ok=True)
+        (self.media_dir / "movies").chmod(0o775)
+        def rl_runner(argv, **_kw):
+            if any("SecurityOptions" in a for a in argv):
+                return _fake_cp(0, '["name=seccomp","name=rootless"]')
+            if "ps" in argv:
+                return _fake_cp(0, json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}))
+            return _fake_cp(0, "29.10.2")
+
+        _LocalHealthHandler.status_map = {"/health": 200}
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=rl_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertTrue(any("rootless" in w.lower() for w in rep["warnings"]), rep["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

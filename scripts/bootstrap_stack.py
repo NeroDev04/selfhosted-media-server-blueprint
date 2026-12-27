@@ -27,6 +27,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -73,6 +74,10 @@ PORT_ENV_KEYS: dict[str, str] = {
 HINT_TEXT: dict[str, dict[str, str]] = {
     "en": {
         "auth_failed": "Authentication rejected (401/403). Verify the service API key in local .env or enable key discovery from CONFIG_DIR.",
+        "unwritable": "Folder is not writable by the container user (common under rootless Docker with PUID>0). Verify ownership safely (see FIRST_RUN.md; never chmod 777).",
+        "host_whitelist": "SABnzbd rejected hostname 'sabnzbd' (403/400). In SABnzbd Config -> Special -> host_whitelist, add 'sabnzbd' locally (keep host checking ON).",
+        "category_missing": "Download category missing in SABnzbd. Create matching categories (e.g. 'movies', 'tv') under Config -> Categories.",
+        "permission_denied": "Host permission denied reading service config (often rootless Docker subuid mapping). Enter API keys locally in 0600 .env (never chmod 777).",
         "timeout": "Request timed out. Verify the container is running and healthy (`python3 scripts/install.py --doctor`).",
         "unreachable": "Service not reachable on loopback. Start the selected stack first and wait until containers are healthy.",
         "redirect_blocked": "HTTP redirect blocked for credential safety. Verify the local service base URL and reverse-proxy settings.",
@@ -83,6 +88,10 @@ HINT_TEXT: dict[str, dict[str, str]] = {
     },
     "de": {
         "auth_failed": "Authentifizierung abgelehnt (401/403). API-Key lokal in .env prüfen oder sichere Key-Erkennung aus CONFIG_DIR aktivieren.",
+        "unwritable": "Ordner ist für den Container-Benutzer nicht beschreibbar (häufig bei rootless Docker mit PUID>0). Besitz sicher prüfen (siehe FIRST_RUN.md; niemals chmod 777).",
+        "host_whitelist": "SABnzbd hat den Hostnamen 'sabnzbd' abgelehnt (403/400). Lokal unter Config -> Special -> host_whitelist 'sabnzbd' ergänzen (Host-Prüfung aktiv lassen).",
+        "category_missing": "Download-Kategorie fehlt in SABnzbd. Passende Kategorien (z. B. 'movies', 'tv') unter Config -> Categories anlegen.",
+        "permission_denied": "Leserechte auf Host-Konfigurationsdatei verweigert (häufig rootless Docker subuid-Mapping). API-Keys lokal in 0600-.env eintragen (niemals chmod 777).",
         "timeout": "Zeitüberschreitung. Prüfen, ob der Container läuft und healthy ist (`python3 scripts/install.py --doctor`).",
         "unreachable": "Dienst auf Loopback nicht erreichbar. Zuerst den gewählten Stack starten und warten, bis die Container healthy sind.",
         "redirect_blocked": "HTTP-Weiterleitung zum Schutz von Zugangsdaten blockiert. Lokale Dienst-URL und Proxy-Einstellungen prüfen.",
@@ -201,6 +210,20 @@ def _validate_service_url(url: str, *, use_loopback: bool, label: str) -> str:
     return raw.rstrip("/")
 
 
+def _describe_open_oserror(exc: OSError, label: str) -> str:
+    code = exc.errno
+    if code == errno.ELOOP:
+        return f"refused symlink: {label}"
+    if code in (errno.EACCES, errno.EPERM):
+        return (
+            f"permission denied ({errno.errorcode.get(code, 'EACCES')}) reading {label} "
+            "(likely rootless Docker subuid ownership or restrictive 0600 mode; enter API keys locally in 0600 .env, never chmod 777)"
+        )
+    if code == errno.ENOTDIR:
+        return f"not a directory: {label}"
+    return f"unreadable path ({errno.errorcode.get(code or 0, type(exc).__name__)}): {label}"
+
+
 def _open_nofollow_regular(config_dir: Path, subdir: str, filename: str, *, max_bytes: int) -> tuple[bytes | None, str]:
     """Walk config_dir/subdir/filename with O_NOFOLLOW on every segment and verify ownership/mode/size."""
     if not subdir or not filename or ".." in Path(subdir).parts or "/" in filename or ".." in Path(filename).parts:
@@ -231,29 +254,36 @@ def _open_nofollow_regular(config_dir: Path, subdir: str, filename: str, *, max_
                 os.close(cur_fd)
                 cur_fd = nxt_fd
             base_fd = cur_fd
-        except OSError:
+        except OSError as exc:
             os.close(cur_fd)
-            return None, f"symlink or unreadable directory in CONFIG_DIR path ({subdir}/{filename})"
+            return None, _describe_open_oserror(exc, f"CONFIG_DIR path ({subdir}/{filename})")
 
         try:
             sub_fd = os.open(subdir, dir_flags, dir_fd=base_fd)
         except FileNotFoundError:
             return None, ""
-        except OSError:
-            return None, f"refused symlink or unreadable directory: {subdir}"
+        except OSError as exc:
+            return None, _describe_open_oserror(exc, f"directory {subdir}")
 
         try:
             file_fd = os.open(filename, file_flags, dir_fd=sub_fd)
         except FileNotFoundError:
             return None, ""
-        except OSError:
-            return None, f"refused symlink or unreadable file: {subdir}/{filename}"
+        except OSError as exc:
+            return None, _describe_open_oserror(exc, f"{subdir}/{filename}")
 
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             return None, f"not a regular file: {subdir}/{filename}"
         uid = os.geteuid()
         if st.st_uid not in (uid, 0):
+            rng = ic.read_subuid_range()
+            if rng is not None and rng[0] <= st.st_uid < rng[0] + rng[1]:
+                return None, (
+                    f"unexpected owner uid={st.st_uid} (mapped into local subuid range {rng[0]}..{rng[0] + rng[1] - 1}; "
+                    f"likely rootless Docker user-namespace mapping — owner check stays fail-closed; enter API keys locally in 0600 .env): "
+                    f"{subdir}/{filename}"
+                )
             return None, f"unexpected owner uid={st.st_uid} (expected {uid} or 0): {subdir}/{filename}"
         if st.st_mode & 0o002:
             return None, f"world-writable file refused: {subdir}/{filename}"
@@ -403,8 +433,16 @@ def resolve_service_ports(env: dict[str, str]) -> dict[str, int]:
 def classify_bootstrap_hint(text: str) -> str:
     """Map sanitized error/detail text to a stable remediation hint code."""
     low = (text or "").lower()
-    if any(t in low for t in ("http 401", "http 403", "unauthorized", "forbidden")):
+    if any(t in low for t in ("host_whitelist", "hostname verification failed")):
+        return "host_whitelist"
+    if any(t in low for t in ("not writable", "is not writable", "read-only file system")):
+        return "unwritable"
+    if "configured category missing" in low:
+        return "category_missing"
+    if any(t in low for t in ("http 401", "http 403", "unauthorized", "forbidden", "authentication rejected")):
         return "auth_failed"
+    if any(t in low for t in ("permission denied", "eacces", "unexpected owner uid=")):
+        return "permission_denied"
     if any(t in low for t in ("timeout", "timed out")):
         return "timeout"
     if any(t in low for t in ("http 301", "http 302", "http 303", "http 307", "http 308", "redirect")):
@@ -434,6 +472,7 @@ def summarize_bootstrap_actions(report: dict[str, Any]) -> dict[str, int]:
         "missing_key": 0,
         "skipped": 0,
         "manual_step_required": 0,
+        "warnings": len(report.get("warnings") or []),
         "error": 0,
     }
     for act in report.get("actions", []):

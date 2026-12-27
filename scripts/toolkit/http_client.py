@@ -119,6 +119,31 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _NO_REDIRECT_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 
 
+def _classify_safe_http_error_detail(status: int, raw_body: bytes) -> str:
+    """Map up to 4 KiB of an HTTP error body to constant, secret-free validation causes.
+
+    Never echoes raw upstream bodies (some upstream apps embed query/API keys in error text).
+    """
+    if status == 401:
+        return "authentication rejected"
+    if not raw_body:
+        return ""
+    low = raw_body[:4096].decode("utf-8", errors="ignore").lower()
+    if any(p in low for p in ("hostname verification failed", "host_whitelist", "access denied for host")):
+        return "SABnzbd host_whitelist rejected hostname 'sabnzbd'"
+    if any(p in low for p in ("is not writable", "not writable", "read-only file system", "access to the path", "permission denied")):
+        return "folder is not writable by container user"
+    if "category" in low and any(p in low for p in ("does not exist", "invalid", "not found", "missing")):
+        return "configured category missing in download client"
+    if any(p in low for p in ("unable to connect to sabnzbd", "test was aborted due to an exception", "connection refused")):
+        return "connection test failed (verify SABnzbd host_whitelist, URL, and API key)"
+    if any(p in low for p in ("already been taken", "already exists")):
+        return "already exists"
+    if any(p in low for p in ("invalid api key", "invalid apikey", "unauthorized")):
+        return "authentication rejected"
+    return ""
+
+
 class HttpClient:
     """Minimal JSON HTTP client using stdlib urllib with bounded retries."""
 
@@ -188,7 +213,16 @@ class HttpClient:
                     self._sleep(delay)
                     continue
                 self.health.record(service, False)
-                return status, None, f"HTTP {status} for {sanitize_url(url)}"
+                raw_err = b""
+                try:
+                    raw_err = exc.read(4096)
+                except Exception:
+                    raw_err = b""
+                cause = _classify_safe_http_error_detail(status, raw_err)
+                msg = f"HTTP {status} for {sanitize_url(url)}"
+                if cause:
+                    msg = f"{msg} ({cause})"
+                return status, None, msg
             except Exception as exc:
                 if idempotent and attempt < max_retries:
                     self._sleep(backoff(attempt))
@@ -208,6 +242,39 @@ class HttpClient:
             return status, parsed, None
 
         return None, None, f"Request failed for {sanitize_url(url)}"
+
+    def request_raw(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[dict[str, str]] = None,
+        *,
+        timeout: float = 6.0,
+        allow_redirects: bool = False,
+        disable_proxy: bool = True,
+        max_bytes: int = 16384,
+    ) -> tuple[Optional[int], str, str, Optional[str]]:
+        """Execute a bounded read-only HTTP request returning (status, content_type, body_text, error)."""
+        method_u = method.upper()
+        req_headers = {"User-Agent": self.user_agent}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, headers=req_headers, method=method_u)
+        try:
+            if disable_proxy:
+                open_fn = _NO_PROXY_OPENER.open if allow_redirects else _NO_REDIRECT_NO_PROXY_OPENER.open
+            else:
+                open_fn = urllib.request.urlopen if allow_redirects else _NO_REDIRECT_OPENER.open
+            with open_fn(req, timeout=timeout) as resp:
+                status = int(resp.status)
+                ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                raw = resp.read(max_bytes).decode("utf-8", errors="replace") if method_u != "HEAD" else ""
+                return status, ctype, raw, None
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            return status, "", "", f"HTTP {status} for {sanitize_url(url)}"
+        except Exception as exc:
+            return None, "", "", f"{type(exc).__name__}: {sanitize_text(exc)}"
 
     def get_json(
         self,

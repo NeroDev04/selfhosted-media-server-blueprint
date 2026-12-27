@@ -112,19 +112,28 @@ SECURITY_HEADERS: dict[str, str] = {
 
 ROADMAP_ITEMS: tuple[dict[str, str], ...] = (
     {
+        "id": "stage1_doctor_recovery",
+        "status": "active",
+        "en": "[ACTIVE] Diagnostics & Recovery (#1 + #7): read-only `install.py --doctor`, 0600 recovery journal, exclusive lock, and explicit `--resume`.",
+        "de": "[AKTIV] Diagnose & Recovery (#1 + #7): Read-only `install.py --doctor`, 0600-Recovery-Journal, exklusives Lock und explizites `--resume`.",
+    },
+    {
         "id": "stage3_apply_start",
-        "en": "Authorized local Apply & Start: opt-in via `--enable-apply` CLI flag (default stays read-only/plan-only; zero raw Docker socket).",
-        "de": "Autorisiertes lokales Apply & Start: nur per `--enable-apply` CLI-Flag (Standard bleibt Read-only/Plan-only; kein roher Docker-Socket).",
+        "status": "active",
+        "en": "[ACTIVE] Authorized local Apply & Start (#3): opt-in via `--enable-apply` CLI flag (default stays read-only/plan-only; zero raw Docker socket).",
+        "de": "[AKTIV] Autorisiertes lokales Apply & Start (#3): nur per `--enable-apply` CLI-Flag (Standard bleibt Read-only/Plan-only; kein roher Docker-Socket).",
     },
     {
         "id": "phase2_api_linking",
-        "en": "Local API linking (#4): read-only preview default; opt-in Apply via `--enable-apply` (in-memory discovery only, 0 indexers, Seerr/Bazarr manual).",
-        "de": "Lokale API-Verdrahtung (#4): Read-only-Vorschau Standard; Opt-in-Apply per `--enable-apply` (Key-Discovery nur im RAM, 0 Indexer, Seerr/Bazarr manuell).",
+        "status": "active",
+        "en": "[ACTIVE] Local API linking (#4): read-only preview default; opt-in Apply via `--enable-apply` (in-memory discovery only, 0 indexers, Seerr/Bazarr manual).",
+        "de": "[AKTIV] Lokale API-Verdrahtung (#4): Read-only-Vorschau Standard; Opt-in-Apply per `--enable-apply` (Key-Discovery nur im RAM, 0 Indexer, Seerr/Bazarr manuell).",
     },
     {
         "id": "phase3_ops",
-        "en": "Planned (#5, #6, #8): Controlled updates, mount-outage scan guard, synthetic screenshots & ARM64 CI matrix.",
-        "de": "Geplant (#5, #6, #8): Kontrollierte Updates, Mount-Ausfall-Schutz, synthetische Screenshots & ARM64-CI-Matrix.",
+        "status": "planned",
+        "en": "[PLANNED] Next phases (#5, #6, #8): Controlled updates, mount-outage scan guard, synthetic screenshots & ARM64 CI matrix.",
+        "de": "[GEPLANT] Nächste Phasen (#5, #6, #8): Kontrollierte Updates, Mount-Ausfall-Schutz, synthetische Screenshots & ARM64-CI-Matrix.",
     },
 )
 

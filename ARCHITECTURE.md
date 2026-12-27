@@ -21,6 +21,8 @@ compose/
   integrity-hooks.yml             Optional opt-in SABnzbd/ARR EBML integrity hooks overlay
 scripts/
   install.py                      Guided Linux installer CLI & non-interactive JSON interface (dry-run default)
+  web_panel.py                    Optional loopback-only read-only / plan-only Web Control Panel (stdlib, no CDN)
+  web_panel_static/               Self-contained HTML/CSS/JS frontend (strict CSP, DE/EN live toggle)
   setup_wizard.py                 Guided English setup wizard (retained; core helpers reused by installer_core.py)
   bootstrap_stack.py              Optional local API wiring helper (dry-run default, no indexers)
   jellyfin_config.py              Optional Jellyfin branding/CSS/dashboard configurator (plan hash + snapshot)
@@ -96,6 +98,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Core streaming & default loopback posture | **Complete** | `docker-compose.yml`, `scripts/require_mount_entrypoint.sh` | `test_compose_and_env.py`, `test_scripts.py`, Single-/Two-Tier E2E |
 | Optional Compose services (19 mirrored + Caddy) | **Complete** | `docker-compose.yml` (13 profiles / 20 services), `templates/caddy/` | `test_compose_and_env.py`, `e2e-optional-profiles.yml` (`beszel-agent`, `remote-*` require external keys/tunnels) |
 | Guided setup & hardware auto-sizing | **Complete** | `scripts/install.py`, `scripts/toolkit/installer_core.py`, `scripts/toolkit/installer_schema.json`, `scripts/setup_wizard.py`, `scripts/setup_host.sh` | `test_installer.py`, `test_setup_wizard.py`, `test_scripts.py`, Clean-Host E2E |
+| Local read-only Web Control Panel (Phase 1) | **Complete (plan-only)** | `scripts/web_panel.py`, `scripts/web_panel_static/` (reuses `installer_schema.json`, `installer_core.py`, `installer_i18n.py`) | `test_web_panel.py` (loopback, auth, CSRF/Host/Origin, CSP, DE/EN, plan parity, redaction, non-mutation); Phase 2 (authorized apply/start + optional `bootstrap_stack.py` API linking) planned, not active |
 | Automated local API wiring (0 indexers) | **Complete** | `scripts/bootstrap_stack.py` | `test_bootstrap_stack.py`, `live_e2e_harness.py` |
 | Live-updated Discord progress cards | **Complete (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`) | `test_live_cards.py` (in-process HTTP contract only; zero real webhooks) |
 | Neutral event/progress cards & dedup | **Complete** | `sync_cards.py`, `notify.py` | `test_media_sync.py`, `test_toolkit.py` |

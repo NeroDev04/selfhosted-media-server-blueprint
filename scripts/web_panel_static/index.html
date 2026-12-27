@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Self-Hosted Media Server Blueprint — Control Panel</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="login-screen" class="login-shell">
+    <div class="login-card">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">◆</span>
+        <div>
+          <h1>Media Server Blueprint</h1>
+          <p class="muted" id="login-subtitle">Local Read-Only Control Panel</p>
+        </div>
+      </div>
+      <div class="badge-row">
+        <span class="pill pill-info">READ-ONLY / PLAN-ONLY</span>
+        <span class="pill pill-ok">127.0.0.1 LOOPBACK</span>
+      </div>
+      <form id="login-form" autocomplete="off">
+        <label for="token-input" id="login-label">Local session token</label>
+        <input id="token-input" type="password" autocomplete="off" spellcheck="false" required placeholder="Paste token printed in terminal">
+        <p class="hint" id="login-hint">The one-time token is printed only to the local terminal running <code>scripts/web_panel.py</code>. It is never stored in browser storage.</p>
+        <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary full-width" id="login-submit">Sign in</button>
+      </form>
+      <div class="lang-switch-login">
+        <button type="button" class="btn btn-ghost" data-lang="en">EN</button>
+        <button type="button" class="btn btn-ghost" data-lang="de">DE</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">◆</span>
+        <div>
+          <strong>Blueprint Panel</strong>
+          <div class="tiny muted">v1.0.0 schema</div>
+        </div>
+      </div>
+      <nav class="nav" aria-label="Primary">
+        <button type="button" class="nav-item active" data-view="dashboard" id="nav-dashboard">Dashboard</button>
+        <button type="button" class="nav-item" data-view="wizard" id="nav-wizard">Setup Wizard</button>
+        <button type="button" class="nav-item" data-view="plan" id="nav-plan">Plan Preview</button>
+        <button type="button" class="nav-item" data-view="export" id="nav-export">Export</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="de">DE</button>
+        </div>
+        <button type="button" class="btn btn-ghost full-width" id="logout-btn">Sign out</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h2 id="view-title">Dashboard</h2>
+          <p class="muted" id="view-subtitle">Real host prerequisites, selected stack summary, and safe defaults.</p>
+        </div>
+        <div class="topbar-badges">
+          <span class="pill pill-info" id="mode-pill">READ-ONLY / PLAN-ONLY</span>
+          <span class="pill pill-muted" id="valid-pill">—</span>
+        </div>
+      </header>
+
+      <div id="global-alert" class="alert alert-error hidden" role="alert"></div>
+
+      <section id="view-dashboard" class="view">
+        <div class="stats-grid" id="dashboard-stats"></div>
+        <div class="panel-card">
+          <h3 id="dash-prereq-heading">Host &amp; Docker Prerequisites</h3>
+          <div id="prereq-list" class="prereq-grid"></div>
+        </div>
+        <div class="two-col">
+          <div class="panel-card">
+            <h3 id="dash-selected-heading">Current Selection</h3>
+            <div id="selected-summary"></div>
+          </div>
+          <div class="panel-card">
+            <h3 id="dash-roadmap-heading">Planned Next Phases (Not Active Yet)</h3>
+            <ul id="roadmap-list" class="roadmap-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-wizard" class="view hidden">
+        <div class="wizard-steps" id="wizard-steps"></div>
+        <div id="wizard-validation-banner" class="hidden"></div>
+        <div class="panel-card" id="wizard-body"></div>
+        <div class="wizard-actions">
+          <button type="button" class="btn btn-ghost" id="wizard-prev">Back</button>
+          <button type="button" class="btn btn-primary" id="wizard-next">Next</button>
+        </div>
+      </section>
+
+      <section id="view-plan" class="view hidden">
+        <div class="panel-card">
+          <div class="row-between">
+            <h3 id="plan-cmd-heading">Compose Command Preview</h3>
+            <button type="button" class="btn btn-secondary" id="copy-cmd-btn">Copy</button>
+          </div>
+          <pre id="plan-compose-cmd" class="code-box"></pre>
+        </div>
+        <div id="plan-issues"></div>
+        <div class="two-col">
+          <div class="panel-card">
+            <h3 id="plan-overrides-heading">Changed Non-Default Settings</h3>
+            <div id="plan-overrides-table"></div>
+          </div>
+          <div class="panel-card">
+            <h3 id="plan-steps-heading">Next Steps (Run Locally)</h3>
+            <ol id="plan-steps-list" class="steps-list"></ol>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-export" class="view hidden">
+        <div class="two-col">
+          <div class="panel-card">
+            <h3 id="export-cfg-heading">Secret-Free Config JSON</h3>
+            <p class="muted" id="export-cfg-desc">Reusable directly with <code>python3 scripts/install.py --config-file installer-config.json --plan</code>.</p>
+            <button type="button" class="btn btn-primary" id="download-config-btn">Download installer-config.json</button>
+          </div>
+          <div class="panel-card">
+            <h3 id="export-plan-heading">Validated Plan JSON</h3>
+            <p class="muted" id="export-plan-desc">Includes command preview, overrides, warnings, and manual next steps — zero secrets or private absolute paths.</p>
+            <button type="button" class="btn btn-secondary" id="download-plan-btn">Download installer-plan.json</button>
+          </div>
+        </div>
+        <div id="export-status" class="alert alert-ok hidden" role="status"></div>
+        <div class="panel-card">
+          <h3 id="export-note-heading">Local CLI Usage (No Auto-Apply in Phase 1)</h3>
+          <pre class="code-box">python3 scripts/install.py --config-file installer-config.json --plan
+python3 scripts/install.py --config-file installer-config.json --apply</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

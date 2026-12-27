@@ -42,6 +42,7 @@ python3 -m py_compile \
     scripts/sab_integrity_hook.py \
     scripts/season_quarantine.py \
     scripts/setup_wizard.py \
+    scripts/web_panel.py \
     scripts/toolkit/*.py \
     tests/*.py
 echo "    Python syntax OK."

@@ -1,0 +1,664 @@
+{
+  "lang": "de",
+  "schema_version": "1.0.0",
+  "risk_levels": {
+    "low": "NIEDRIG",
+    "medium": "MITTEL",
+    "high": "HOCH",
+    "critical": "KRITISCH"
+  },
+  "badges": {
+    "ok": "[OK]      ",
+    "warn": "[WARNUNG] ",
+    "missing": "[FEHLT]   ",
+    "info": "[INFO]    ",
+    "enabled": " [AKTIV]",
+    "off": " [AUS]"
+  },
+  "ui": {
+    "welcome_title": "=== Self-Hosted Media Server Blueprint - Geführter Linux-Installer ===",
+    "safe_defaults_header": "Sichere Standardeinstellungen aktiv:",
+    "safe_bullet_1": "  - Keine Remote-Skripte, kein sudo, keine Firewall-Änderungen.",
+    "safe_bullet_2": "  - Fragt, speichert oder druckt niemals API-Keys, Passwörter oder Tokens.",
+    "safe_bullet_3": "  - Zeigt den vollständigen Plan vor jeder Bestätigung zum Schreiben.",
+    "lang_hint": "  - Sprache: Deutsch (--lang de; Englisch ist Standard mit --lang en).",
+    "step1_title": "\n=== Schritt 1: Host- & Voraussetzungsprüfung ===",
+    "host_line": "Host: {os} / {machine} | Python {python}",
+    "hw_line": "CPU: {cpu} Kerne | RAM: {ram} MiB | Frei /: {free} GiB | Empfohlene Stufe: {tier}",
+    "ids_line": "IDs: PUID={puid} PGID={pgid} DOCKER_GID={dgid} video={vgid} render={rgid} | GPU-Empfehlung: {gpu}",
+    "resume_prompt": "\nVorherigen Installer-Status unter {path} gefunden. Daraus fortsetzen?",
+    "resume_loaded": "Vorherige (secret-freie) Auswahl geladen.",
+    "resume_invalid": "[WARNUNG] Ungültige Statusdatei ignoriert ({err}); starte mit sicheren Defaults.",
+    "step2_title": "\n=== Schritt 2: Basis-Setup & Speicherpfade ===",
+    "storage_check": "  Speicherprüfung: {reason}",
+    "step3_title": "\n=== Schritt 3: Optionale Stack-Profile (Basis Jellyfin ist immer enthalten) ===",
+    "review_profiles_prompt": "Optionale Profile prüfen und auswählen?",
+    "enable_profile_prompt": "Profil '{id}' aktivieren?",
+    "step4_title": "\n=== Schritt 4: Optionale Compose-Overlays ===",
+    "review_overlays_prompt": "Optionale Overlays prüfen (GPU-Transcoding, EBML-Integritäts-Hooks, Thermo-Limiter)?",
+    "overlay_skip": "\n  [ÜBERSPRUNGEN] {title} (benötigt Profil: {req})",
+    "overlay_suggested": "\n  [EMPFOHLEN] Passende Hardware für '{id}' erkannt.",
+    "enable_overlay_prompt": "Overlay '{id}' aktivieren?",
+    "step5_title": "\n=== Schritt 5: Optionale erweiterte Einstellungen (alle riskanten Optionen bleiben AUS) ===",
+    "customize_advanced_prompt": "Erweiterte Opt-ins anpassen (Integrität, Benachrichtigungen, Automation, Speicherung, Backups, Wartung)?",
+    "set_bool_prompt": "'{id}' auf true setzen?",
+    "choose_enum_prompt": "Wert für '{id}' wählen ({choices})",
+    "value_range_prompt": "Wert für '{id}' ({min}..{max})",
+    "invalid_int_warn": "  [WARNUNG] Ungültige Ganzzahl; behalte {cur}.",
+    "invalid_float_warn": "  [WARNUNG] Ungültige Zahl; behalte {cur}.",
+    "step6_title": "\n=== Schritt 6: Lokale Verzeichnisvorbereitung ===",
+    "prepare_dirs_prompt": "Lokale Stack-Verzeichnisse beim Anwenden über scripts/setup_host.sh anlegen?",
+    "create_canary_prompt": "Auch DATA_ROOT/.mount_ok Canary anlegen? (Echten MEDIA_DIR-Mount zusätzlich prüfen!)",
+    "card_header": "\n  • {title} (id: {id}, Risiko: {risk}, Standard: {default}){state}",
+    "card_purpose": "    Zweck:           {text}",
+    "card_prereqs": "    Voraussetzungen: {text}",
+    "card_impact": "    Auswirkung:      {text}",
+    "plan_title": "\n=== Zusammenfassung des Installationsplans ===",
+    "plan_schema_version": "Schema-Version:   {val}",
+    "plan_mode_dry": "DRY-RUN (keine Dateien geändert)",
+    "plan_mode_apply": "APPLY (bestätigte Schreibvorgänge)",
+    "plan_mode": "Modus:            {val}",
+    "plan_env_exists": " (vorhanden!)",
+    "plan_env_new": " (neu)",
+    "plan_env": "Ziel-.env:        {path}{tag}",
+    "plan_preserved_secrets": "Bestehende Keys:  {count} lokale(s) Secret(s) bleiben unverändert erhalten",
+    "plan_state": "Statusdatei:      {path} (Modus 0600, keine Secrets)",
+    "plan_tier": "Ressourcenstufe:  {tier} (Jellyfin mem={mem}, cpus={cpus})",
+    "plan_none_jf": "keine (nur Basis Jellyfin)",
+    "plan_none": "keine",
+    "plan_profiles": "Profile:          {val}",
+    "plan_overlays": "Overlays:         {val}",
+    "plan_compose_cmd": "Compose-Befehl:   {cmd}",
+    "plan_dirs": "Verzeichnisse:    {count} Pfad(e) über scripts/setup_host.sh",
+    "plan_overrides": "Env-Anpassungen:  {count} nicht-standardmäßige Einstellung(en) (keine Secrets angezeigt)",
+    "plan_warnings": "\nWarnungen:",
+    "plan_confirmations": "\nRiskante / sicherheitsrelevante Optionen (Bestätigung erforderlich):",
+    "plan_errors": "\nValidierungsfehler:",
+    "validation_failed_exit": "\nDie Konfiguration enthält Validierungsfehler. Es wurden keine Änderungen geschrieben.",
+    "apply_now_prompt": "\nDiese Konfiguration jetzt anwenden? (Nein = im Dry-run-Modus beenden)",
+    "dry_run_complete": "\n[DRY-RUN] Abgeschlossen. Keine Dateien oder Verzeichnisse wurden geändert.",
+    "dry_run_no_changes": "\n[DRY-RUN] Keine Dateien oder Verzeichnisse wurden geändert.",
+    "overwrite_prompt": "\n{path} existiert bereits. 0600-Backup anlegen und unter Erhalt lokaler Secrets aktualisieren?",
+    "overwrite_refused": "Überschreiben der bestehenden .env abgelehnt. Keine Änderungen geschrieben.",
+    "confirm_risky_prompt": "Tippe 'CONFIRM' ein, um die oben aufgeführten riskanten/sicherheitsrelevanten Optionen zu bestätigen",
+    "confirm_risky_refused": "Bestätigung nicht erteilt. Keine Änderungen geschrieben.",
+    "final_confirm_prompt": "\nAbschließende Bestätigung: {env_path} und {state_path} schreiben (Modus 0600)?",
+    "aborted_no_changes": "Abgebrochen. Keine Dateien oder Verzeichnisse wurden geändert.",
+    "aborted_by_user": "\nDurch Benutzer abgebrochen. Keine Dateien oder Verzeichnisse wurden geändert.",
+    "saved_title": "\n=== Installationskonfiguration gespeichert ===",
+    "applied_title": "\n=== Angewendet ===",
+    "optional_start_prompt": "\nOptional: den ausgewählten Docker-Compose-Stack jetzt starten (nur gewählte Profile/Overlays)?",
+    "start_ok": "\n[OK] Ausgewählten Stack gestartet: {cmd}",
+    "start_aborted": "\n[ABGEBROCHEN] Stack wurde NICHT gestartet.",
+    "manual_steps_title": "\n=== Manuelle nächste Schritte ===",
+    "abort_suffix": " (oder 'q' zum Abbrechen)",
+    "unknown": "unbekannt",
+    "list_header": "Installer-Schema v{version} — Verfügbare Opt-ins:",
+    "list_profiles": "\n[Profile]",
+    "list_overlays": "\n[Overlays]",
+    "list_options": "\n[Umgebungsoptionen]",
+    "list_host_actions": "\n[Host-Aktionen]",
+    "config_valid": "Konfiguration ist gültig.",
+    "err_schema_load": "FEHLER: Installer-Schema konnte nicht geladen werden: {err}",
+    "err_non_int_apply_yes": "Non-interaktives --apply erfordert --yes (und --confirm-risky für riskante Optionen).",
+    "err_start_requires_apply": "--start-stack erfordert --apply --yes; Start im Dry-run-Modus wird verweigert.",
+    "err_prefix": "FEHLER: {msg}"
+  },
+  "prereq_checks": {
+    "os": {"title": "Betriebssystem", "detail_ok": "{os} ({machine})", "detail_warn": "{os} ({machine}) - nur unter Linux x86_64 verifiziert"},
+    "python3": {"title": "Python 3.10+", "detail_ok": "Python {python}"},
+    "docker": {"title": "Docker Engine CLI", "detail_ok": "docker im PATH gefunden", "detail_missing": "Docker Engine vor dem Start der Container installieren"},
+    "docker_compose": {"title": "Docker Compose Plugin", "detail_ok": "docker compose Plugin verfügbar", "detail_missing": "Docker Compose v2 Plugin vor dem Start der Container installieren"},
+    "bash": {"title": "GNU Bash & POSIX sh", "detail_ok": "bash/sh verfügbar", "detail_missing": "Erforderlich für Hilfsskripte (setup_host.sh, backup_configs.sh)"},
+    "tar_gzip": {"title": "tar & gzip", "detail_ok": "tar/gzip verfügbar", "detail_missing": "Erforderlich für backup_configs.sh / restore_from_backup.sh"},
+    "ffprobe": {"title": "ffprobe (optional)", "detail_ok": "verfügbar für media_audit.py --probe", "detail_warn": "nicht installiert (nur für optionale ffprobe-Prüfungen nötig)"},
+    "rclone": {"title": "rclone (optional)", "detail_ok": "verfügbar für optionale verschlüsselte Off-Site-Backups", "detail_warn": "nicht installiert (nur für optionale Off-Site-Backups nötig)"}
+  },
+  "categories": {
+    "base": {
+      "title": "Basis-Setup & Speicher",
+      "description": "Kern-Jellyfin-Medienserver, Zeitzone, Dateipfade, Mount-Schutz und Ressourcenstufen."
+    },
+    "media": {
+      "title": "Medienverwaltung & Downloads",
+      "description": "Optionale Bibliotheksmanager, autorisierte Usenet-Tools, Anfragen, Retention-UI und Profil-Sync."
+    },
+    "hardware": {
+      "title": "Hardware- & Thermo-Overlays",
+      "description": "Optionale GPU-Transcoding-Overlays und Linux-CPU-Thermo-Limiter."
+    },
+    "integrity": {
+      "title": "Integritätsschutz & Hooks",
+      "description": "Optionale leichtgewichtige EBML-Header-/Größenprüfung, SABnzbd-/ARR-Hooks und optionales ffprobe."
+    },
+    "automation": {
+      "title": "Automatisierungs-Daemon (media-sync)",
+      "description": "Optionaler Vorschlags-Daemon und einzeln freischaltbare Task-Loops (alle standardmäßig AUS)."
+    },
+    "notifications": {
+      "title": "Benachrichtigungen & Live-Cards",
+      "description": "Optionales Webhook-Format, Ausfall-Schwelle und live aktualisierte Discord-Fortschrittskarten."
+    },
+    "storage_retention": {
+      "title": "Speicher-Retention & Löschung",
+      "description": "Fail-closed-Speicherschwellen, Staffel-Quarantäne, Deletion-Sync und irreversible Auto-Retention."
+    },
+    "backups": {
+      "title": "Backups & Off-Site-Sync",
+      "description": "Lokale Konfigurations-/SQLite-Backup-Aufbewahrung, .env-Einschluss, Spiegel-Schutz und optionales rclone-Pruning."
+    },
+    "maintenance": {
+      "title": "Monitoring, Updates & Wartung",
+      "description": "Read-only-Monitoring, reine Update-Hinweise, Autoheal und opt-in Docker-Prune-Schalter."
+    },
+    "remote_access": {
+      "title": "Fernzugriff, Proxy & Tools",
+      "description": "Optionaler Reverse Proxy, ausgehende Tunnel/VPNs und Loopback-Browser-IDE."
+    }
+  },
+  "hardware_tiers": {
+    "auto": {"title": "Automatisch", "description": "Wählt compact (<8 GiB RAM), balanced (8-24 GiB) oder performance (>=24 GiB)."},
+    "compact": {"title": "Kompakt", "description": "Konservative Speicher- und CPU-Limits für Hosts mit wenig RAM (<8 GiB)."},
+    "balanced": {"title": "Ausgewogen", "description": "Standard-Compose-Limits für typische 8-24-GiB-Hosts."},
+    "performance": {"title": "Leistung", "description": "Höhere Speicher- und CPU-Limits für Hosts ab 24 GiB RAM."}
+  },
+  "base_fields": {
+    "timezone": {"title": "IANA-Zeitzone", "description": "Zeitzone für Container-Logs und geplante Jobs (z. B. UTC oder Europe/Berlin)."},
+    "config_dir": {"title": "App-Konfigurationsverzeichnis", "description": "Persistentes Verzeichnis für Datenbanken und Einstellungen (SSD empfohlen)."},
+    "data_root": {"title": "Daten- & Status-Verzeichnis", "description": "Enthält das Mount-Canary-Elternverzeichnis und den media-sync-Status."},
+    "media_dir": {"title": "Medienbibliotheksverzeichnis", "description": "Pfad zu deiner eigenen oder rechtmäßig autorisierten Medienbibliothek (in Jellyfin, Maintainerr und media-sync read-only gemountet)."},
+    "transcode_dir": {"title": "Transcode-Cache-Verzeichnis", "description": "Temporärer Speicher für Jellyfin-Transcoding."},
+    "backup_dir": {"title": "Lokales Backup-Verzeichnis", "description": "Ziel für SQLite-konsistente Konfigurations-Backups."},
+    "mirror_dir": {"title": "Optionales Backup-Spiegelverzeichnis", "description": "Optionales zweites Laufwerk/NAS für gespiegelte Backups (leer lassen zum Deaktivieren)."},
+    "bind_address": {"title": "Container-Port-Bind-Adresse", "description": "IP-Adresse für veröffentlichte Ports. Für Loopback-only 127.0.0.1 beibehalten, sofern keine eigene Firewall/TLS davorsteht."},
+    "mount_guard_require_separate_device": {"title": "Separates Medienlaufwerk erzwingen", "description": "Verhindert den Container-Start, wenn MEDIA_DIR dasselbe Dateisystem wie DATA_ROOT/Root nutzt. Nur für Ein-Platten-Tests deaktivieren."},
+    "tier": {"title": "Hardware-Ressourcenstufe", "description": "Wählt Speicher- und CPU-Limits pro Dienst aus den Compose-Presets."}
+  },
+  "profiles": {
+    "media-management": {
+      "title": "Medienverwaltung (Radarr, Sonarr, Bazarr)",
+      "description": "Bibliotheks- und Untertitelmanager mit leeren Startkonfigurationen auf Loopback-Ports 7878, 8989 und 6767.",
+      "prerequisites": ["Mount-Canary .mount_ok auf MEDIA_DIR vorhanden, sofern Mount-Guard aktiv ist."],
+      "impact": "Erteilt Lese-/Schreibzugriff auf MEDIA_DIR und DATA_ROOT zur lokalen Dateiorganisation.",
+      "manual_steps": ["Jede UI unter 127.0.0.1 öffnen, Authentifizierung aktivieren und Root-Ordner unter /data/media setzen."]
+    },
+    "usenet": {
+      "title": "Autorisierte Usenet-Tools (SABnzbd, Prowlarr)",
+      "description": "Download-Client und Indexer-Manager ohne vorkonfigurierte Provider oder Indexer (Loopback-Ports 8080, 9696).",
+      "prerequisites": ["Eigene autorisierte Usenet-Provider/Indexer lokal nach dem Start einrichten.", "Mount-Canary .mount_ok auf MEDIA_DIR vorhanden, sofern Mount-Guard aktiv ist."],
+      "impact": "Erteilt SABnzbd Lese-/Schreibzugriff auf DATA_ROOT und MEDIA_DIR.",
+      "manual_steps": ["Authentifizierung, Download-Pfade und eigene autorisierte Quellen lokal in SABnzbd und Prowlarr einrichten."]
+    },
+    "requests": {
+      "title": "Anfrage-Frontend (Seerr)",
+      "description": "Ungepatchtes Upstream-Seerr-Interface auf Loopback-Port 5055.",
+      "prerequisites": ["Basis-Jellyfin-Dienst läuft gesund."],
+      "impact": "Fügt eine optionale Web-UI für Medienanfragen hinzu; keine gebündelten Zugangsdaten oder Dritt-Patches.",
+      "manual_steps": ["http://127.0.0.1:5055 öffnen und lokal mit Jellyfin sowie optional Radarr/Sonarr verbinden."]
+    },
+    "retention": {
+      "title": "Retention-Regel-UI (Maintainerr)",
+      "description": "Optionale Maintainerr-Regel-Engine auf Loopback-Port 6246 mit read-only Medien-Mount.",
+      "prerequisites": ["Basis-Jellyfin-Dienst läuft gesund."],
+      "impact": "MEDIA_DIR bleibt in Maintainerr read-only; selbst angelegte Regeln können aber später per Radarr/Sonarr-API löschen.",
+      "manual_steps": ["Jede Maintainerr-Regel sorgfältig prüfen und testen, bevor Löschaktionen aktiviert werden."]
+    },
+    "quality-profiles": {
+      "title": "Qualitätsprofil-Sync (Recyclarr)",
+      "description": "One-Shot-Recyclarr-Container mit leerem Konfigurationsordner (keine gebündelten Profile oder TRaSH-IDs).",
+      "prerequisites": ["Eigene recyclarr.yml vor der Ausführung unter CONFIG_DIR/recyclarr ablegen."],
+      "impact": "Läuft nur bei Bedarf (`docker compose run --rm recyclarr sync`); kein dauerhafter Daemon.",
+      "manual_steps": ["Neutrale Starter-Skelette unter templates/recyclarr/ prüfen und gewünschte Konfiguration lokal kopieren."]
+    },
+    "automation": {
+      "title": "Automatisierungs-Daemon (media-sync)",
+      "description": "Stdlib-Begleit-Daemon im read-only-Betrieb (`cap_drop: ALL`), standardmäßig Dry-run und nur Vorschläge.",
+      "prerequisites": ["Interne API-Keys lokal in .env für die angebundenen Dienste eintragen."],
+      "impact": "Prüft verbundene Dienste regelmäßig und schreibt Status nach DATA_ROOT/media_sync_state.json; MEDIA_DIR ist read-only gemountet.",
+      "manual_steps": ["Zuerst mit `python3 scripts/media_sync.py --mock-demo` und `python3 scripts/media_sync.py --config-check` testen."]
+    },
+    "monitoring": {
+      "title": "Monitoring & Logs (socket-proxy, Beszel, Dozzle)",
+      "description": "Read-only Docker-Socket-Proxy, Beszel-Metrik-Hub/-Agent und Dozzle-Logviewer auf Loopback-Ports.",
+      "prerequisites": ["DOCKER_GID lokal setzen (`stat -c '%g' /var/run/docker.sock`), falls socket-proxy Gruppenzugriff benötigt.", "BESZEL_AGENT_KEY und BESZEL_AGENT_TOKEN lokal in .env für beszel-agent eintragen."],
+      "impact": "socket-proxy stellt read-only GET-Docker-Metadaten in einem internen Netz bereit (Port 2375 nur auf Loopback).",
+      "manual_steps": ["DOCKER_GID in .env prüfen und Port 2375 strikt auf 127.0.0.1 belassen."]
+    },
+    "updates": {
+      "title": "Update-Sammler (socket-proxy, Diun)",
+      "description": "Reiner Benachrichtigungs-Watcher für Container-Image-Updates. Aktualisiert oder startet Container nie automatisch.",
+      "prerequisites": ["DOCKER_GID lokal setzen, falls socket-proxy Docker-Gruppenzugriff benötigt."],
+      "impact": "Prüft Registries zeitgesteuert für gelabelte Images und schreibt deduplizierte JSONL-Hinweise.",
+      "manual_steps": ["Update-Berichte mit `python3 scripts/container_update_report.py --dry-run` prüfen."]
+    },
+    "autoheal": {
+      "title": "Container-Autoheal (Docker-Socket RW)",
+      "description": "Optionaler digest-gepinnter Container, der nur explizit mit `autoheal=true` gelabelte Container bei unhealthy neu startet.",
+      "prerequisites": ["SECURITY.md vor der Aktivierung lesen."],
+      "impact": "HOHE PRIVILEGIEN: mountet /var/run/docker.sock read-write. Eine Kompromittierung erlaubt Kontrolle über den Docker-Host.",
+      "manual_steps": ["Label `autoheal=true` nur an Containern setzen, die automatisch neu gestartet werden dürfen."]
+    },
+    "remote-cloudflare": {
+      "title": "Cloudflare Tunnel (cloudflared)",
+      "description": "Ausgehender Tunnel-Connector im Host-Netzwerk (keine offenen eingehenden Firewall-Ports).",
+      "prerequisites": ["CLOUDFLARE_TUNNEL_TOKEN nach dem Setup lokal in .env eintragen."],
+      "impact": "Öffnet einen externen Zugangspfad zu lokal im Cloudflare-Zero-Trust-Dashboard konfigurierten Diensten.",
+      "manual_steps": ["Exponierte Apps mit MFA/Zero-Trust-Richtlinien schützen und Admin-APIs nicht direkt freigeben."]
+    },
+    "remote-tailscale": {
+      "title": "Tailscale Mesh-VPN (Userspace)",
+      "description": "Userspace-Tailscale-Knoten ohne vorkonfigurierte Tailnet-Defaults.",
+      "prerequisites": ["Eigenes Tailscale-Konto/Tailnet für lokale Anmeldung nach dem Start."],
+      "impact": "Verbindet diesen Container mit deinem privaten Tailnet für Fernzugriff.",
+      "manual_steps": ["Lokal mit `docker exec -it tailscale tailscale up` anmelden und restriktive Tailnet-ACLs setzen."]
+    },
+    "proxy": {
+      "title": "Reverse Proxy (Caddy)",
+      "description": "Caddy Reverse Proxy auf Loopback-Ports 8088/8448 mit eigenem Caddyfile.",
+      "prerequisites": ["templates/caddy/Caddyfile.example nach CONFIG_DIR/caddy/Caddyfile kopieren und PROXY_DOMAIN lokal setzen."],
+      "impact": "Terminiert HTTP/HTTPS und leitet bei Freigabe über Loopback hinaus an interne Dienste weiter.",
+      "manual_steps": ["CONFIG_DIR/caddy/Caddyfile vor dem Start anlegen und Admin-UIs privat halten."]
+    },
+    "tools": {
+      "title": "Browser-IDE (code-server)",
+      "description": "Loopback-only Code-Editor im Browser; Projektverzeichnis read-only gemountet.",
+      "prerequisites": ["Starkes CODE_SERVER_PASSWORD lokal in .env setzen (Container startet sonst nicht)."],
+      "impact": "Stellt eine IDE-Web-UI auf 127.0.0.1:8443 bereit; bei Nichtnutzung stoppen.",
+      "manual_steps": ["CODE_SERVER_PASSWORD lokal in .env setzen, bevor code-server gestartet wird."]
+    }
+  },
+  "overlays": {
+    "gpu-intel": {
+      "title": "Intel QuickSync / VA-API GPU-Overlay",
+      "description": "Reicht /dev/dri mit VIDEO_GID/RENDER_GID und LIBVA_DRIVER_NAME=iHD an Jellyfin durch.",
+      "prerequisites": ["Intel-GPU mit /dev/dri/renderD* und passenden VIDEO_GID/RENDER_GID."],
+      "impact": "Gibt Jellyfin Zugriff auf das Host-DRI-Render-Gerät (in CI nur syntaxgeprüft)."
+    },
+    "gpu-vaapi-generic": {
+      "title": "Generisches VA-API / DRI GPU-Overlay",
+      "description": "Reicht /dev/dri mit VIDEO_GID/RENDER_GID an Jellyfin durch, ohne LIBVA_DRIVER_NAME zu erzwingen.",
+      "prerequisites": ["GPU mit /dev/dri und passenden VIDEO_GID/RENDER_GID."],
+      "impact": "Gibt Jellyfin Zugriff auf das Host-DRI-Render-Gerät (in CI nur syntaxgeprüft)."
+    },
+    "gpu-nvidia": {
+      "title": "NVIDIA NVENC GPU-Overlay (ungetestetes Beispiel)",
+      "description": "Reserviert eine NVIDIA-GPU für Jellyfin-Hardware-Transcoding.",
+      "prerequisites": ["Installierte NVIDIA-Host-Treiber und NVIDIA Container Toolkit."],
+      "impact": "Macht GPU-Compute-/Video-Funktionen für Jellyfin nutzbar (ungetestetes Beispieltemplate)."
+    },
+    "integrity-hooks": {
+      "title": "EBML-Medienintegritäts-Hooks (SABnzbd / Radarr / Sonarr)",
+      "description": "Read-only-Overlay für leichtgewichtige Pre-Import- (SABnzbd) und Post-Import-Hooks (Radarr/Sonarr).",
+      "prerequisites": ["Profil `usenet` und/oder `media-management` aktivieren."],
+      "impact": "Nicht-destruktiv: löscht niemals Medien oder Downloads. Bestätigt abgeschnittene MKVs erhalten `.media_integrity_blocked` und Exit 2 in SABnzbd; unklare Header Exit 0.",
+      "manual_steps": [
+        "In SABnzbd `script_can_fail = 1` setzen und `/scripts/sab_integrity_hook.py` auswählen.",
+        "In Radarr/Sonarr ein Custom-Script (`On Download` / `On Upgrade`) auf `/scripts/arr_post_import_hook.sh` einrichten.",
+        "Optional den auskommentierten `scripts/media_integrity_guard.py watch`-Cron-Eintrag aus `host/crontab.example` übernehmen."
+      ]
+    },
+    "thermal-linux": {
+      "title": "Linux-CPU-Thermo-Limiter-Overlay",
+      "description": "Startet cpu_thermal_limit.py in einem netzlosen Container zum Lesen von hwmon-Temperaturen (Standard Dry-run).",
+      "prerequisites": ["Linux-Host mit /sys/class/hwmon und passenden /sys/devices/system/cpu/cpufreq/policy*-Pfaden."],
+      "impact": "Bleibt read-only Dry-run, solange THERMAL_APPLY=true nicht zusätzlich aktiviert wird.",
+      "manual_steps": ["Prüfen, ob die policy0/policy1-Mounts in compose/thermal-linux-example.yml zur CPU-Topologie passen."]
+    }
+  },
+  "options": {
+    "media_sync_install_ffmpeg": {
+      "title": "ffprobe im media-sync-Image mitinstallieren",
+      "description": "Installiert ffmpeg/ffprobe beim Container-Build im media-sync-Image.",
+      "prerequisites": ["Profil `automation` aktiv."],
+      "impact": "Vergrößert das media-sync-Image; erforderlich für MEDIA_SYNC_REQUIRE_FFPROBE."
+    },
+    "media_sync_require_ffprobe": {
+      "title": "ffprobe für Integritätsprüfungen erzwingen",
+      "description": "Bricht fail-closed ab, wenn ffprobe fehlt, statt tiefe Prüfungen zu überspringen.",
+      "prerequisites": ["Profil `automation` und `media_sync_install_ffmpeg` aktiv."],
+      "impact": "Blockiert Medienprüfungen in Umgebungen ohne ffprobe."
+    },
+    "notify_format": {
+      "title": "Webhook-Benachrichtigungsformat",
+      "description": "Wählt generisches JSON-Payload (Standard) oder Discord-Embed-Format für optionale Webhook-Alerts.",
+      "prerequisites": ["NOTIFY_WEBHOOK_URL lokal in .env eintragen, um Alerts tatsächlich zu senden."],
+      "impact": "Solange NOTIFY_WEBHOOK_URL leer ist, werden keine Alerts gesendet."
+    },
+    "service_alert_fail_threshold": {
+      "title": "Ausfall-Schwelle für Service-Alerts",
+      "description": "Aufeinanderfolgende API-Fehler bis zum Alert (0 deaktiviert Ausfallmeldungen).",
+      "prerequisites": ["Profil `automation` und lokale NOTIFY_WEBHOOK_URL."],
+      "impact": "Höhere Werte reduzieren Meldungen bei kurzen Neustarts."
+    },
+    "media_sync_live_cards": {
+      "title": "Live aktualisierte Discord-Fortschrittskarten",
+      "description": "Bearbeitet Discord-Embeds für aktive Queue-Jobs laufend (ohne Redirects, Host-Allowlist).",
+      "prerequisites": ["Profil `automation`, `notify_format=discord` und lokale Discord-NOTIFY_WEBHOOK_URL in .env."],
+      "impact": "Sendet und bearbeitet Webhook-Nachrichten bei aktiven Downloads."
+    },
+    "media_sync_live_cards_minimize_data": {
+      "title": "Datenminimierung in Discord-Fortschrittskarten",
+      "description": "Entfernt rohe Release-Dateinamen und Dateipfade aus Discord-Fortschrittskarten.",
+      "prerequisites": [],
+      "impact": "Aus Datenschutzgründen aktiviert lassen; Deaktivierung legt Release-Namen und Pfade gegenüber Webhook-Empfängern offen."
+    },
+    "media_sync_live_cards_delete_on_complete": {
+      "title": "Live-Cards nach Abschluss löschen",
+      "description": "Entfernt fertige Fortschrittskarten aus dem Discord-Kanal, statt sie als abgeschlossen zu markieren.",
+      "prerequisites": ["`media_sync_live_cards` aktiv."],
+      "impact": "Löscht vom Webhook erstellte Discord-Nachrichten nach Fertigstellung."
+    },
+    "media_sync_dry_run": {
+      "title": "media-sync im Dry-run-Modus belassen",
+      "description": "Bei true (Standard) erzeugt media-sync nur Vorschläge und verändert keine externen Dienste.",
+      "prerequisites": ["Profil `automation` aktiv."],
+      "impact": "false schaltet schreibende API-Aufrufe für einzeln aktivierte Tasks frei (erfordert weiterhin `--apply`)."
+    },
+    "sab_throttle_enabled": {
+      "title": "Dynamische SABnzbd-Drosselung",
+      "description": "Senkt SABnzbd-Limits bei laufender Wiedergabe oder hoher CPU-/I/O-Last temporär und stellt sie beim Beenden wieder her.",
+      "prerequisites": ["Profile `automation` und `usenet`."],
+      "impact": "Ändert das Laufzeit-Speedlimit von SABnzbd bei aktiver Drosselung."
+    },
+    "enable_auto_import": {
+      "title": "Auto-Import-Queue-Scans",
+      "description": "Löst Radarr/Sonarr-Import-Scans für fertige Queue-Einträge aus (überspringt `.media_integrity_blocked`).",
+      "prerequisites": ["Profile `automation` und `media-management`."],
+      "impact": "Sendet Import-Scan-Befehle, sobald das Triple-Opt-in erfüllt ist."
+    },
+    "enable_queue_healing": {
+      "title": "Queue-Auto-Healing (Circuit Breaker)",
+      "description": "Entfernt und blocklistet fatale/hängende Queue-Einträge innerhalb begrenzter Retry-Budgets.",
+      "prerequisites": ["Profile `automation` und `media-management`."],
+      "impact": "Kann fehlerhafte Releases blocklisten und neue Downloads anstoßen."
+    },
+    "enable_backlog_search": {
+      "title": "Cooldown-gesteuerte Backlog-Suche",
+      "description": "Startet in Abständen Radarr/Sonarr-Suchen nach fehlenden überwachten Einträgen.",
+      "prerequisites": ["Profile `automation` und `media-management`."],
+      "impact": "Erzeugt API-/Indexer-Traffic innerhalb der eingestellten Cooldowns."
+    },
+    "enable_favorite_sync": {
+      "title": "Jellyfin-Favoriten-zu-Tag-Sync",
+      "description": "Schützt Jellyfin-Favoriten aller Nicht-Service-Nutzer per Favoriten-Tag in Radarr/Sonarr.",
+      "prerequisites": ["Profile `automation` und `media-management`."],
+      "impact": "Setzt Schutz-Tags in Radarr/Sonarr (fail-closed bei nicht lesbarer Favoriten-API)."
+    },
+    "favorite_sync_remove_unfavorited": {
+      "title": "Favoriten-Tag bei Abwahl entfernen",
+      "description": "Macht den Favoriten-Sync bidirektional und entfernt das Tag, wenn kein Nutzer den Eintrag mehr favorisiert.",
+      "prerequisites": ["`enable_favorite_sync` aktiv."],
+      "impact": "Entfernt Schutz-Tags, sobald alle Nutzer den Favoriten entfernen."
+    },
+    "enable_maintainerr_guard": {
+      "title": "Maintainerr-Ausschlussschutz",
+      "description": "Schützt getaggte, junge und auf Episodenebene favorisierte Einträge vor Maintainerr-Löschlisten.",
+      "prerequisites": ["Profile `automation`, `retention` und `media-management`."],
+      "impact": "Aktualisiert Maintainerr-Ausschlusslisten im aktiven Modus."
+    },
+    "enable_request_healing": {
+      "title": "Heilung fehlgeschlagener Seerr-Anfragen",
+      "description": "Wiederholt fehlgeschlagene Seerr-Anfragen innerhalb eines begrenzten Circuit Breakers.",
+      "prerequisites": ["Profile `automation` und `requests`."],
+      "impact": "Löst Seerr-Retry-Anfragen im aktiven Modus aus."
+    },
+    "enable_unfound_movies": {
+      "title": "Monitor für nicht gefundene Filme (Read-only)",
+      "description": "Sendet einmalige Hinweise für veröffentlichte, nicht eingereihte fehlende Filme nach Ablauf der Schonfrist.",
+      "prerequisites": ["Profile `automation` und `media-management`."],
+      "impact": "Reine Überwachung und optionale Benachrichtigung."
+    },
+    "enable_sab_queue_control": {
+      "title": "SABnzbd-Queue-Prioritätssteuerung",
+      "description": "Sortiert aktive Serien-Episoden in der SABnzbd-Queue sequenziell.",
+      "prerequisites": ["Profile `automation` und `usenet`."],
+      "impact": "Passt die Reihenfolge in der Download-Queue an."
+    },
+    "sab_purge_deleted": {
+      "title": "Gelöschte Einträge aus SABnzbd-Queue entfernen",
+      "description": "Entfernt SABnzbd-Queue-Slots, deren Zielserie/-film aus Radarr/Sonarr gelöscht wurde.",
+      "prerequisites": ["`enable_sab_queue_control` aktiv."],
+      "impact": "Löscht passende Einträge dauerhaft aus der Download-Queue."
+    },
+    "enable_force_import": {
+      "title": "ManualImport-Fallback für blockierte Queue",
+      "description": "Versucht strikt eindeutigen ManualImport für blockierte Downloads (überspringt `.media_integrity_blocked`).",
+      "prerequisites": ["Profile `automation`, `media-management` und `usenet`."],
+      "impact": "Löst ManualImport nur bei bestandenen Pfad-, Größen- und Eindeutigkeitsprüfungen aus."
+    },
+    "enable_orphan_import": {
+      "title": "Alias-Import verwaister Downloads",
+      "description": "Schlägt/löst ManualImport für abgelagerte verwaiste Ordner mit genau einem Bibliotheks-Treffer aus (überspringt `.media_integrity_blocked`).",
+      "prerequisites": ["Profile `automation`, `media-management` und `usenet`."],
+      "impact": "Löst ManualImport nur bei eindeutigen Treffern innerhalb von MEDIA_SYNC_DOWNLOADS_DIR aus."
+    },
+    "enable_usenet_cleanup": {
+      "title": "Bereinigung verwaister Staging-Ordner",
+      "description": "Entfernt alte verwaiste Ordner in complete/incomplete nach Ablauf der Maximalzeit (schützt `.media_integrity_blocked`).",
+      "prerequisites": ["Profile `automation` und `usenet`; MEDIA_SYNC_DOWNLOADS_DIR lokal setzen."],
+      "impact": "DESTRUKTIV: löscht alte Staging-Ordner bei aktivem Triple-Opt-in."
+    },
+    "enable_access_sync": {
+      "title": "Expliziter Jellyfin-Benutzerzugriffs-Sync",
+      "description": "Wendet explizite Bibliotheks-Policies aus einer lokalen JSON-Map per `plan_sha256` an.",
+      "prerequisites": ["Profil `automation`, lokale Access-Map-JSON und passender Bestätigungs-Hash."],
+      "impact": "Ändert Nicht-Admin-Berechtigungen in Jellyfin nach atomarem Pre-Write-Snapshot."
+    },
+    "enable_collection_sync": {
+      "title": "Jellyfin-Collection-/BoxSet-Wächter",
+      "description": "Entfernt explizit abgelehnte Jellyfin-BoxSets per `plan_sha256` (Mediendateien bleiben unangetastet).",
+      "prerequisites": ["Profil `automation`, lokale Collections-Policy-JSON und passender Bestätigungs-Hash."],
+      "impact": "Löscht passende BoxSet-Metadaten-Gruppierungen nach atomarem Snapshot."
+    },
+    "enable_sab_tuning_apply": {
+      "title": "SABnzbd-Startup-Misc-Tuning anwenden",
+      "description": "Wendet konservative SABnzbd-Misc-Tuning-Werte nach automatischem Rollback-Snapshot an.",
+      "prerequisites": ["Profile `automation` und `usenet`."],
+      "impact": "Aktualisiert bestimmte SABnzbd-Misc-Einstellungen beim Start."
+    },
+    "retention_delete_enabled": {
+      "title": "Retention-/Löschaktionen erlauben",
+      "description": "Master-Freigabe, bevor deletion_sync oder auto_retention Änderungen ausführen dürfen.",
+      "prerequisites": ["Profil `automation` aktiv."],
+      "impact": "KRITISCH: entsperrt Lösch-Gates in Kombination mit MEDIA_SYNC_DRY_RUN=false und `--apply`."
+    },
+    "stage3_delete_favorites": {
+      "title": "Stufe-3-Notfalllöschung von Favoriten erlauben",
+      "description": "Hebt den Favoritenschutz AUSSCHLIESSLICH unter Stufe-3-Notfalldruck auf.",
+      "prerequisites": ["`retention_delete_enabled` aktiv."],
+      "impact": "KRITISCH: favorisierte Medien können unter Stufe-3-Speicherdruck endgültig gelöscht werden."
+    },
+    "retention_season_level": {
+      "title": "Retention-Vorschläge auf Staffelebene",
+      "description": "Bewertet Serien-Retention pro Staffel statt für ganze Serien (nur Vorschläge ohne Quarantäne/Auto-Retention).",
+      "prerequisites": ["Profil `automation` aktiv."],
+      "impact": "Ändert die Planungsgranularität auf einzelne Staffeln."
+    },
+    "enable_season_quarantine": {
+      "title": "Umkehrbare Staffel-Quarantäne (gleiches Gerät)",
+      "description": "Verschiebt freigegebene alte Staffeln auf demselben Gerät in einen Quarantäneordner (umkehrbar per scripts/season_quarantine.py; Speicher erst nach Purge frei).",
+      "prerequisites": ["Profile `automation` und `media-management`; separater Ordner auf demselben Gerät und RW-Mount lokal konfiguriert."],
+      "impact": "Verschiebt Dateien per `os.rename` nur nach `plan_sha256` und Live-Nachprüfung; bleibt umkehrbar."
+    },
+    "season_quarantine_purge_enabled": {
+      "title": "Hash-gesicherten Quarantäne-Purge erlauben",
+      "description": "Entsperrt das irreversible Löschen von im Manifest geführten Quarantänedateien über scripts/season_quarantine.py --action purge.",
+      "prerequisites": ["`enable_season_quarantine` aktiv."],
+      "impact": "KRITISCH: löscht Quarantänedateien dauerhaft nach Bestätigung mit passendem `purge_plan_sha256`."
+    },
+    "season_quarantine_auto_resume_sab": {
+      "title": "SABnzbd nach Quarantäne-Entlastung fortsetzen",
+      "description": "Setzt SABnzbd automatisch fort, wenn media-sync selbst pausiert hat und der Speicher wieder unter die Schwelle fällt.",
+      "prerequisites": ["`enable_season_quarantine` und Profil `usenet`."],
+      "impact": "Setzt die Download-Queue automatisch fort, sobald wieder Platz frei ist."
+    },
+    "enable_auto_retention": {
+      "title": "Automatische 3-Stufen-Dauerlöschung",
+      "description": "Löscht berechtigte alte Einträge sofort per *arr-API unter 80/90/95-%-Hysterese (KEINE Quarantäne-Wartezeit).",
+      "prerequisites": ["Profile `automation` und `media-management` sowie `retention_delete_enabled`."],
+      "impact": "KRITISCH: irreversible Speicherfreigabe (Standard max. 1 Eintrag/Zyklus). In CI nur per HTTP-Contract/Fakes getestet."
+    },
+    "auto_retention_confirm_irreversible": {
+      "title": "Irreversible Auto-Retention-Löschungen bestätigen",
+      "description": "Zweite zwingende Sicherheitsbestätigung vor dauerhaftem Löschen per *arr-API.",
+      "prerequisites": ["`enable_auto_retention` aktiv."],
+      "impact": "KRITISCH: erlaubt dauerhafte Löschung ohne vorherige manuelle Quarantäne."
+    },
+    "auto_retention_allow_delete_last_season": {
+      "title": "Löschen der letzten Staffel einer Serie erlauben",
+      "description": "Erlaubt auto_retention auch die letzte verbleibende Staffel einer Serie zu löschen.",
+      "prerequisites": ["`enable_auto_retention` aktiv."],
+      "impact": "KRITISCH: kann die gesamte heruntergeladene Serienkopie entfernen."
+    },
+    "enable_deletion_sync": {
+      "title": "Dienstübergreifender Deletion-Sync (nur Metadaten)",
+      "description": "Entfernt *arr-Bibliothekseinträge für bestätigt fehlende Medien (`deleteFiles=false`, nur Metadaten-recovery_log).",
+      "prerequisites": ["Profile `automation` und `media-management`, `retention_delete_enabled` und `plan_sha256`-Bestätigung."],
+      "impact": "Entfernt passende Radarr/Sonarr-Metadateneinträge ohne Mediendateien zu löschen."
+    },
+    "deletion_sync_seerr_requests": {
+      "title": "Passende Seerr-Anfragen ebenfalls entfernen",
+      "description": "Bereinigt passende Seerr-Anfragen, wenn deletion_sync einen Eintrag entfernt.",
+      "prerequisites": ["`enable_deletion_sync` und Profil `requests`."],
+      "impact": "Löscht passende Seerr-Anfragedatensätze."
+    },
+    "retention_min_days": {
+      "title": "Mindestalter seit Erstimport (Tage)",
+      "description": "Mindestanzahl Tage seit Erstimport, bevor Medien für Retention bewertet werden dürfen.",
+      "prerequisites": [],
+      "impact": "Kleinere Werte machen neuere Einträge früher zu Kandidaten."
+    },
+    "retention_inactive_watch_days": {
+      "title": "Inaktives Wiedergabefenster (Tage)",
+      "description": "Mindestanzahl Tage ohne Wiedergabe, bevor Medien für Retention bewertet werden dürfen.",
+      "prerequisites": [],
+      "impact": "Kleinere Werte stufen kürzlich inaktive Medien früher als berechtigt ein."
+    },
+    "storage_stage1_trigger_pct": {
+      "title": "Speicherschwelle Stufe 1 (%)",
+      "description": "Belegungsprozentsatz für den Start von Stufe 1 (muss unter Stufe 2 liegen).",
+      "prerequisites": [],
+      "impact": "Ziel-Hysterese ist standardmäßig Schwelle minus 5 Prozentpunkte (in .env anpassbar)."
+    },
+    "storage_stage2_trigger_pct": {
+      "title": "Speicherschwelle Stufe 2 (%)",
+      "description": "Belegungsprozentsatz für den Start von Stufe 2 (zwischen Stufe 1 und 3).",
+      "prerequisites": [],
+      "impact": "Steuert die Eskalationsschwelle für gesehene Medien."
+    },
+    "storage_stage3_trigger_pct": {
+      "title": "Notfall-Speicherschwelle Stufe 3 (%)",
+      "description": "Belegungsprozentsatz für Notfallstufe 3 (muss über Stufe 2 liegen).",
+      "prerequisites": [],
+      "impact": "Steuert die Notfall-Speicherschwelle."
+    },
+    "backup_include_env": {
+      "title": ".env in Backup-Archive aufnehmen",
+      "description": "Packt .env (inkl. Klartext-Secrets) in Konfigurations-Backup-Archive.",
+      "prerequisites": ["Backup-Berechtigungen einschränken (0700/0600) und Off-Site-Kopien verschlüsseln."],
+      "impact": "SICHERHEITSRELEVANT: Backup-Archive enthalten API-Keys und Passwörter im Klartext."
+    },
+    "backup_prune_enabled": {
+      "title": "Alte lokale Backup-Archive löschen",
+      "description": "Erlaubt scripts/backup_configs.sh das Löschen lokaler Archive älter als BACKUP_RETENTION_DAYS.",
+      "prerequisites": [],
+      "impact": "Löscht ältere lokale Backup-Archive automatisch."
+    },
+    "require_separate_mirror_mount": {
+      "title": "Separates Gerät für Backup-Spiegel erzwingen",
+      "description": "Verweigert Spiegeln nach MIRROR_DIR, wenn es auf demselben Dateisystem wie Root liegt.",
+      "prerequisites": [],
+      "impact": "Schützt davor, das Root-Dateisystem bei fehlendem Spiegel-Mount vollzuschreiben."
+    },
+    "offsite_prune_enabled": {
+      "title": "Alte Off-Site-rclone-Backups löschen",
+      "description": "Erlaubt scripts/backup_configs.sh das Löschen entfernter Archive älter als OFFSITE_RETENTION_DAYS.",
+      "prerequisites": ["OFFSITE_RCLONE_REMOTE lokal mit verschlüsseltem rclone-crypt-Remote konfigurieren."],
+      "impact": "Löscht ältere Backup-Archive auf dem Remote-Speicher."
+    },
+    "backup_retention_days": {
+      "title": "Lokale Backup-Aufbewahrung (Tage)",
+      "description": "Tage, die lokale Backup-Archive bei aktiviertem Pruning behalten werden.",
+      "prerequisites": [],
+      "impact": "Greift nur bei BACKUP_PRUNE_ENABLED=true."
+    },
+    "mirror_retention_days": {
+      "title": "Spiegel-Backup-Aufbewahrung (Tage)",
+      "description": "Tage, die gespiegelte Backup-Archive bei aktiviertem Pruning behalten werden.",
+      "prerequisites": [],
+      "impact": "Greift nur bei gesetztem MIRROR_DIR und aktiviertem Pruning."
+    },
+    "offsite_retention_days": {
+      "title": "Off-Site-Backup-Aufbewahrung (Tage)",
+      "description": "Tage, die entfernte rclone-Backups bei aktiviertem Off-Site-Pruning behalten werden.",
+      "prerequisites": [],
+      "impact": "Greift nur bei OFFSITE_PRUNE_ENABLED=true."
+    },
+    "docker_prune_containers": {
+      "title": "Gestoppte Docker-Container bereinigen",
+      "description": "Erlaubt scripts/docker_maintenance.sh --apply das Entfernen gestoppter Container.",
+      "prerequisites": [],
+      "impact": "Entfernt gestoppte Docker-Container im Apply-Modus der Wartung."
+    },
+    "docker_prune_images": {
+      "title": "Ungenutzte Docker-Images bereinigen",
+      "description": "Erlaubt scripts/docker_maintenance.sh --apply das Entfernen ungenutzter Docker-Images.",
+      "prerequisites": [],
+      "impact": "Entfernt gecachte Images, die von keinem laufenden Container referenziert werden."
+    },
+    "docker_prune_volumes": {
+      "title": "Ungenutzte Docker-Volumes bereinigen",
+      "description": "Erlaubt scripts/docker_maintenance.sh --apply das Löschen ungenutzter Docker-Volumes.",
+      "prerequisites": [],
+      "impact": "KRITISCH: ungenutzte benannte Volumes können persistente Daten enthalten und werden unwiderruflich gelöscht."
+    },
+    "docker_prune_build_cache": {
+      "title": "Docker-Build-Cache bereinigen",
+      "description": "Erlaubt scripts/docker_maintenance.sh --apply das Leeren des Build-Caches.",
+      "prerequisites": [],
+      "impact": "Verlängert nur spätere Rebuilds lokaler Images wie media-sync."
+    },
+    "docker_prune_networks": {
+      "title": "Ungenutzte Docker-Netzwerke bereinigen",
+      "description": "Erlaubt scripts/docker_maintenance.sh --apply das Entfernen ungenutzter Docker-Netzwerke.",
+      "prerequisites": [],
+      "impact": "Entfernt Docker-Netzwerke ohne angeschlossene Container."
+    },
+    "thermal_apply": {
+      "title": "Linux-CPU-Frequenzlimits anwenden",
+      "description": "Schaltet cpu_thermal_limit.py vom read-only Dry-run auf das Schreiben von cpufreq-Limits um.",
+      "prerequisites": ["Overlay `thermal-linux` aktiv und passende cpufreq-/hwmon-Mounts geprüft."],
+      "impact": "Ändert CPU-Governor und Maximalfrequenz bei hoher Temperatur."
+    }
+  },
+  "host_actions": {
+    "prepare_directories": {
+      "title": "Lokale Stack-Verzeichnisse anlegen",
+      "description": "Delegiert an scripts/setup_host.sh --profiles ... zum Anlegen von CONFIG_DIR, DATA_ROOT, MEDIA_DIR, TRANSCODE_DIR und BACKUP_DIR.",
+      "prerequisites": [],
+      "impact": "Erstellt nur Verzeichnisse innerhalb der konfigurierten Pfade; ändert niemals /etc, systemd, cron oder Firewall."
+    },
+    "create_mount_canary": {
+      "title": "DATA_ROOT Mount-Canary-Datei anlegen",
+      "description": "Übergibt --create-canary an scripts/setup_host.sh für DATA_ROOT/.mount_ok (Hinweis: MEDIA_DIR/.mount_ok erst nach Mount-Prüfung anlegen!).",
+      "prerequisites": ["`prepare_directories` aktiv und Speicher-Mount geprüft."],
+      "impact": "Erstellt eine leere Canary-Markierungsdatei in DATA_ROOT."
+    }
+  },
+  "exact_messages": {
+    "Review generated .env and enter any required API keys, tokens, or webhook URLs locally (never share .env).": "Generierte .env prüfen und benötigte API-Keys, Tokens oder Webhook-URLs lokal eintragen (.env niemals teilen).",
+    "Verify mount canary files (.mount_ok) exist on your mounted storage before starting containers.": "Vor dem Container-Start prüfen, ob die Mount-Canary-Dateien (.mount_ok) auf dem gemounteten Speicher liegen.",
+    "Verify media-sync config with `python3 scripts/media_sync.py --config-check`.": "media-sync-Konfiguration mit `python3 scripts/media_sync.py --config-check` prüfen.",
+    "Configuration validation failed.": "Konfigurationsvalidierung fehlgeschlagen.",
+    "Risky/destructive options require explicit confirmation (--confirm-risky).": "Riskante/destruktive Optionen erfordern eine explizite Bestätigung (--confirm-risky).",
+    "Start prerequisites not met; no containers were started.": "Start-Voraussetzungen nicht erfüllt; es wurden keine Container gestartet.",
+    "Docker CLI ('docker') not found on PATH.": "Docker-CLI ('docker') nicht im PATH gefunden.",
+    "Docker daemon is not reachable (check service status and user permissions).": "Docker-Daemon ist nicht erreichbar (Dienststatus und Benutzerrechte prüfen).",
+    "Docker Compose plugin ('docker compose') is not available.": "Docker-Compose-Plugin ('docker compose') ist nicht verfügbar.",
+    "DOCKER_GID is empty; socket-proxy falls back to 65534:65534 and may not read /var/run/docker.sock.": "DOCKER_GID ist leer; socket-proxy fällt auf 65534:65534 zurück und kann /var/run/docker.sock evtl. nicht lesen.",
+    "Profile 'automation' has no service API keys set yet; media-sync stays safe/idle until configured locally.": "Profil 'automation' hat noch keine Dienst-API-Keys; media-sync bleibt bis zur lokalen Konfiguration sicher/inaktiv.",
+    "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false may expose release names and paths in webhook messages.": "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false kann Release-Namen und Pfade in Webhook-Nachrichten offenlegen.",
+    "Storage trigger percentages must strictly increase across stages 1, 2, and 3.": "Speicherschwellen müssen über die Stufen 1, 2 und 3 streng ansteigen.",
+    "NOTIFY_FORMAT must be 'generic' or 'discord'.": "NOTIFY_FORMAT muss 'generic' oder 'discord' sein."
+  }
+}

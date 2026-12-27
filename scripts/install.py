@@ -5,6 +5,10 @@ All schema definitions, validation rules, dependency checks, and execution live
 in ``scripts/toolkit/installer_schema.json`` and ``scripts/toolkit/installer_core.py`` so
 a future web control panel can share the exact same logic without duplication.
 
+DE/EN localization lives centrally in ``scripts/toolkit/installer_i18n.py`` and
+``scripts/toolkit/installer_i18n_de.json`` (English is default; machine-readable
+``--json`` outputs, schema IDs, defaults, and safety gates stay language-independent).
+
 Safety guarantees:
   - Defaults strictly to dry-run (no files or directories modified).
   - Never prompts for, accepts, logs, or commits API keys, passwords, or tokens.
@@ -27,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from toolkit import installer_core as ic  # noqa: E402
+from toolkit import installer_i18n as i18n  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
 
@@ -35,10 +40,11 @@ class _AbortInstall(Exception):
     """Raised cleanly when the user aborts the interactive walkthrough."""
 
 
-def _ask(prompt: str, default: str = "") -> str:
+def _ask(prompt: str, default: str = "", *, lang: str = i18n.DEFAULT_LANG) -> str:
     suffix = f" [{default}]" if default != "" else ""
+    abort_txt = i18n.t("abort_suffix", lang)
     try:
-        raw = input(f"{prompt}{suffix} (or 'q' to abort): ").strip()
+        raw = input(f"{prompt}{suffix}{abort_txt}: ").strip()
     except (EOFError, KeyboardInterrupt):
         raise _AbortInstall from None
     if raw.lower() in ("q", "quit", "abort", "exit"):
@@ -46,81 +52,153 @@ def _ask(prompt: str, default: str = "") -> str:
     return raw if raw != "" else default
 
 
-def _ask_yes_no(prompt: str, default: bool = False) -> bool:
+def _ask_yes_no(prompt: str, default: bool = False, *, lang: str = i18n.DEFAULT_LANG) -> bool:
     hint = "Y/n" if default else "y/N"
+    abort_txt = i18n.t("abort_suffix", lang)
     try:
-        raw = input(f"{prompt} [{hint}] (or 'q' to abort): ").strip().lower()
+        raw = input(f"{prompt} [{hint}]{abort_txt}: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         raise _AbortInstall from None
     if raw in ("q", "quit", "abort", "exit"):
         raise _AbortInstall
     if not raw:
         return default
-    return raw in ("y", "yes", "true", "1")
+    return raw in ("y", "yes", "j", "ja", "true", "1") if lang == "de" else raw in ("y", "yes", "true", "1")
 
 
-def _print_prereqs(report: dict[str, Any]) -> None:
+def _print_prereqs(report: dict[str, Any], *, lang: str = i18n.DEFAULT_LANG) -> None:
     host = report["host"]
-    print("\n=== Step 1: Host & Prerequisite Check ===")
-    print(f"Host: {host['os']} / {host['machine']} | Python {host['python']}")
+    unk = i18n.t("unknown", lang)
+    print(i18n.t("step1_title", lang))
+    print(i18n.t("host_line", lang, os=host["os"], machine=host["machine"], python=host["python"]))
     print(
-        f"CPU: {host['cpu_count']} cores | RAM: {host['mem_total_mib'] or 'unknown'} MiB | "
-        f"Free /: {host['root_free_gib'] or 'unknown'} GiB | Recommended tier: {host['recommended_tier']}"
+        i18n.t(
+            "hw_line",
+            lang,
+            cpu=host["cpu_count"],
+            ram=host["mem_total_mib"] or unk,
+            free=host["root_free_gib"] or unk,
+            tier=host["recommended_tier"],
+        )
     )
     print(
-        f"IDs: PUID={host['puid']} PGID={host['pgid']} DOCKER_GID={host['docker_gid'] or 'n/a'} "
-        f"video={host['video_gid'] or 'n/a'} render={host['render_gid'] or 'n/a'} | "
-        f"Suggested GPU: {host['suggested_gpu_overlay']}"
+        i18n.t(
+            "ids_line",
+            lang,
+            puid=host["puid"],
+            pgid=host["pgid"],
+            dgid=host["docker_gid"] or "n/a",
+            vgid=host["video_gid"] or "n/a",
+            rgid=host["render_gid"] or "n/a",
+            gpu=host["suggested_gpu_overlay"],
+        )
     )
     for chk in report["checks"]:
-        badge = {"ok": "[OK]     ", "warn": "[WARN]   ", "missing": "[MISSING]"}.get(chk["status"], "[INFO]   ")
-        print(f"  {badge} {chk['title']}: {chk['detail']}")
+        b = i18n.badge(str(chk["status"]), lang)
+        title, detail = i18n.localize_prereq_check(chk, host, lang)
+        print(f"  {b} {title}: {detail}")
 
 
-def _print_entry_card(entry: dict[str, Any], *, selected: bool | None = None) -> None:
-    risk = str(entry.get("risk_level", "low")).upper()
+def _print_entry_card(
+    group: str,
+    entry: dict[str, Any],
+    *,
+    selected: bool | None = None,
+    lang: str = i18n.DEFAULT_LANG,
+) -> None:
+    loc = i18n.localize_entry(group, entry, lang)
+    risk = i18n.localize_risk(str(entry.get("risk_level", "low")), lang)
     default_txt = json.dumps(entry.get("default"))
     state_tag = ""
     if selected is not None:
-        state_tag = " [ENABLED]" if selected else " [OFF]"
-    print(f"\n  • {entry['title']} (id: {entry['id']}, risk: {risk}, default: {default_txt}){state_tag}")
-    print(f"    Purpose:       {entry['description']}")
-    prereqs = entry.get("prerequisites") or []
+        state_tag = i18n.badge("enabled" if selected else "off", lang)
+    print(
+        i18n.t(
+            "card_header",
+            lang,
+            title=loc["title"],
+            id=entry["id"],
+            risk=risk,
+            default=default_txt,
+            state=state_tag,
+        )
+    )
+    print(i18n.t("card_purpose", lang, text=loc["description"]))
+    prereqs = loc.get("prerequisites") or []
     if prereqs:
-        print(f"    Prerequisites: {'; '.join(prereqs)}")
-    if entry.get("impact"):
-        print(f"    Impact:        {entry['impact']}")
+        print(i18n.t("card_prereqs", lang, text="; ".join(prereqs)))
+    if loc.get("impact"):
+        print(i18n.t("card_impact", lang, text=loc["impact"]))
 
 
-def _print_plan_summary(plan: dict[str, Any]) -> None:
+def _print_plan_summary(
+    plan: dict[str, Any],
+    *,
+    schema: dict[str, Any] | None = None,
+    lang: str = i18n.DEFAULT_LANG,
+) -> None:
     val = plan["validation"]
-    print("\n=== Installation Plan Summary ===")
-    print(f"Schema version:   {plan['schema_version']}")
-    print(f"Mode:             {'DRY-RUN (no files modified)' if plan['dry_run'] else 'APPLY (confirmed writes)'}")
-    print(f"Target .env:      {plan['env_output']}" + (" (exists!)" if plan["existing_env_detected"] else " (new)"))
+    print(i18n.t("plan_title", lang))
+    print(i18n.t("plan_schema_version", lang, val=plan["schema_version"]))
+    mode_val = i18n.t("plan_mode_dry" if plan["dry_run"] else "plan_mode_apply", lang)
+    print(i18n.t("plan_mode", lang, val=mode_val))
+    env_tag = i18n.t("plan_env_exists" if plan["existing_env_detected"] else "plan_env_new", lang)
+    print(i18n.t("plan_env", lang, path=plan["env_output"], tag=env_tag))
     if plan["existing_env_preserved_secrets_count"]:
-        print(f"Existing secrets: {plan['existing_env_preserved_secrets_count']} local secret key(s) will be preserved untouched")
-    print(f"State file:       {plan['state_output']} (mode 0600, zero secrets)")
-    print(f"Resource tier:    {plan['resource_tier']} (Jellyfin mem={plan['jellyfin_limits']['memory']}, cpus={plan['jellyfin_limits']['cpus']})")
-    print(f"Profiles:         {', '.join(plan['profiles']) if plan['profiles'] else 'none (Jellyfin core only)'}")
-    print(f"Overlays:         {', '.join(plan['overlays']) if plan['overlays'] else 'none'}")
-    print(f"Compose command:  {plan['compose_command']}")
+        print(i18n.t("plan_preserved_secrets", lang, count=plan["existing_env_preserved_secrets_count"]))
+    print(i18n.t("plan_state", lang, path=plan["state_output"]))
+    print(
+        i18n.t(
+            "plan_tier",
+            lang,
+            tier=plan["resource_tier"],
+            mem=plan["jellyfin_limits"]["memory"],
+            cpus=plan["jellyfin_limits"]["cpus"],
+        )
+    )
+    profs_val = ", ".join(plan["profiles"]) if plan["profiles"] else i18n.t("plan_none_jf", lang)
+    ovs_val = ", ".join(plan["overlays"]) if plan["overlays"] else i18n.t("plan_none", lang)
+    print(i18n.t("plan_profiles", lang, val=profs_val))
+    print(i18n.t("plan_overlays", lang, val=ovs_val))
+    print(i18n.t("plan_compose_cmd", lang, cmd=plan["compose_command"]))
     if plan["directories_planned"]:
-        print(f"Directories:      {len(plan['directories_planned'])} path(s) via scripts/setup_host.sh")
+        print(i18n.t("plan_dirs", lang, count=len(plan["directories_planned"])))
     if plan["env_changes_vs_example"]:
-        print(f"Env overrides:    {len(plan['env_changes_vs_example'])} non-default setting(s) (zero secrets shown)")
+        print(i18n.t("plan_overrides", lang, count=len(plan["env_changes_vs_example"])))
     if val["warnings"]:
-        print("\nWarnings:")
+        print(i18n.t("plan_warnings", lang))
         for w in val["warnings"]:
-            print(f"  [WARN] {w}")
+            print(f"  [WARN] {i18n.localize_message(w, lang, schema=schema)}")
     if val["requires_confirmations"]:
-        print("\nRisky / Security-Sensitive Selections Requiring Confirmation:")
+        print(i18n.t("plan_confirmations", lang))
         for c in val["requires_confirmations"]:
-            print(f"  [{c['risk_level'].upper()}] {c['id']}: {c['reason']}")
+            rl = i18n.localize_risk(c["risk_level"], lang)
+            print(f"  [{rl}] {c['id']}: {i18n.localize_message(c['reason'], lang, schema=schema)}")
     if val["errors"]:
-        print("\nValidation Errors:")
+        print(i18n.t("plan_errors", lang))
         for e in val["errors"]:
-            print(f"  [ERROR] {e}")
+            print(f"  [ERROR] {i18n.localize_message(e, lang, schema=schema)}")
+
+
+def _print_start_result(
+    start_res: dict[str, Any],
+    *,
+    schema: dict[str, Any] | None = None,
+    lang: str = i18n.DEFAULT_LANG,
+) -> None:
+    if start_res.get("started"):
+        print(i18n.t("start_ok", lang, cmd=start_res["compose_command_display"]))
+        return
+    if start_res.get("skipped"):
+        return
+    readiness = start_res.get("readiness") or {}
+    print(i18n.t("start_aborted", lang))
+    for blk in readiness.get("blockers", []):
+        print(f"  [BLOCK] {i18n.localize_message(blk, lang, schema=schema)}")
+    for warn in readiness.get("warnings", []):
+        print(f"  [WARN]  {i18n.localize_message(warn, lang, schema=schema)}")
+    if start_res.get("error"):
+        print(f"  [ERROR] {i18n.localize_message(start_res['error'], lang, schema=schema)}", file=sys.stderr)
 
 
 def _parse_option_assignment(raw: str, schema: dict[str, Any]) -> tuple[str, Any]:
@@ -150,90 +228,90 @@ def _parse_option_assignment(raw: str, schema: dict[str, Any]) -> tuple[str, Any
     return key, val_s
 
 
-def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
-    print("=== Self-Hosted Media Server Blueprint - Guided Linux Installer ===")
-    print("Safe defaults enabled:")
-    print("  - Zero remote scripts, zero sudo calls, zero firewall changes.")
-    print("  - Never asks for, stores, or prints API keys, passwords, or tokens.")
-    print("  - Reviews the full plan before asking for confirmation to write anything.")
+def _run_interactive(args: argparse.Namespace, schema: dict[str, Any], *, lang: str) -> int:
+    print(i18n.t("welcome_title", lang))
+    print(i18n.t("safe_defaults_header", lang))
+    print(i18n.t("safe_bullet_1", lang))
+    print(i18n.t("safe_bullet_2", lang))
+    print(i18n.t("safe_bullet_3", lang))
+    print(i18n.t("lang_hint", lang))
 
     prereqs = ic.check_prerequisites()
-    _print_prereqs(prereqs)
+    _print_prereqs(prereqs, lang=lang)
     host = prereqs["host"]
 
     state_path = args.state_file.resolve()
     cfg = ic.default_config(schema)
     if state_path.is_file():
-        if _ask_yes_no(f"\nFound previous installer state at {state_path}. Resume from it?", default=True):
+        if _ask_yes_no(i18n.t("resume_prompt", lang, path=state_path), default=True, lang=lang):
             try:
                 cfg = ic.load_config_file(state_path, schema)
-                print("Loaded previous non-secret selections.")
+                print(i18n.t("resume_loaded", lang))
             except ValueError as exc:
-                print(f"[WARN] Ignoring invalid state file ({exc}); starting from safe defaults.")
+                print(i18n.t("resume_invalid", lang, err=exc))
                 cfg = ic.default_config(schema)
 
-    # Step 2: Base paths & sizing
-    print("\n=== Step 2: Base Setup & Storage Paths ===")
+    print(i18n.t("step2_title", lang))
     base = cfg["base"]
     for field in schema["base_fields"]:
         fid = field["id"]
         cur = base[fid]
+        loc = i18n.localize_entry("base_fields", field, lang)
         if field["type"] == "bool":
             if fid == "mount_guard_require_separate_device":
                 sep, reason = ic.setup_wizard.detect_storage_separation(base["data_root"], base["media_dir"])
-                print(f"  Storage check: {reason}")
+                print(i18n.t("storage_check", lang, reason=reason))
                 default_bool = bool(cur) if state_path.is_file() else (sep is not False)
-                base[fid] = _ask_yes_no(f"{field['title']}? ({field['description']})", default=default_bool)
+                base[fid] = _ask_yes_no(f"{loc['title']}? ({loc['description']})", default=default_bool, lang=lang)
             else:
-                base[fid] = _ask_yes_no(f"{field['title']}?", default=bool(cur))
+                base[fid] = _ask_yes_no(f"{loc['title']}?", default=bool(cur), lang=lang)
         elif field["type"] == "enum":
             choices = "/".join(field["choices"])
             hint = f"{cur}" if cur else str(field["default"])
-            ans = _ask(f"{field['title']} ({choices}) — {field['description']}", hint).lower()
+            ans = _ask(f"{loc['title']} ({choices}) — {loc['description']}", hint, lang=lang).lower()
             base[fid] = ans if ans in field["choices"] else str(field["default"])
         else:
-            ans = _ask(f"{field['title']} — {field['description']}", str(cur))
+            ans = _ask(f"{loc['title']} — {loc['description']}", str(cur), lang=lang)
             base[fid] = ans
 
-    # Step 3: Optional Compose profiles
-    print("\n=== Step 3: Optional Stack Profiles (Core Jellyfin Is Always Included) ===")
-    if _ask_yes_no("Review and select optional profiles?", default=bool(cfg["profiles"])):
+    print(i18n.t("step3_title", lang))
+    if _ask_yes_no(i18n.t("review_profiles_prompt", lang), default=bool(cfg["profiles"]), lang=lang):
         selected_profiles: list[str] = []
         for prof in schema["profiles"]:
             already = prof["id"] in cfg["profiles"]
-            _print_entry_card(prof, selected=already)
-            if _ask_yes_no(f"Enable profile '{prof['id']}'?", default=already):
+            _print_entry_card("profiles", prof, selected=already, lang=lang)
+            if _ask_yes_no(i18n.t("enable_profile_prompt", lang, id=prof["id"]), default=already, lang=lang):
                 selected_profiles.append(prof["id"])
         cfg["profiles"] = selected_profiles
 
-    # Step 4: Optional overlays (GPU, integrity hooks, thermal)
-    print("\n=== Step 4: Optional Compose Overlays ===")
-    if _ask_yes_no("Review optional overlays (GPU transcoding, EBML integrity hooks, thermal limiter)?", default=bool(cfg["overlays"])):
+    print(i18n.t("step4_title", lang))
+    if _ask_yes_no(i18n.t("review_overlays_prompt", lang), default=bool(cfg["overlays"]), lang=lang):
         selected_overlays: list[str] = []
         active_profs = set(cfg["profiles"])
         for ov in schema["overlays"]:
+            loc_ov = i18n.localize_entry("overlays", ov, lang)
             req_any = ov.get("requires_any_profiles", [])
             if req_any and not (active_profs & set(req_any)):
-                print(f"\n  [SKIP] {ov['title']} (requires profile: {' or '.join(req_any)})")
+                print(i18n.t("overlay_skip", lang, title=loc_ov["title"], req=" / ".join(req_any)))
                 continue
             already = ov["id"] in cfg["overlays"]
             if ov["id"] == host["suggested_gpu_overlay"] and not cfg["overlays"]:
-                print(f"\n  [SUGGESTED] Detected matching hardware for '{ov['id']}'.")
-            _print_entry_card(ov, selected=already)
-            if _ask_yes_no(f"Enable overlay '{ov['id']}'?", default=already):
+                print(i18n.t("overlay_suggested", lang, id=ov["id"]))
+            _print_entry_card("overlays", ov, selected=already, lang=lang)
+            if _ask_yes_no(i18n.t("enable_overlay_prompt", lang, id=ov["id"]), default=already, lang=lang):
                 selected_overlays.append(ov["id"])
         cfg["overlays"] = selected_overlays
 
-    # Step 5: Advanced opt-in options (default OFF; grouped by category)
-    print("\n=== Step 5: Optional Advanced Settings (All Risky Options Stay OFF by Default) ===")
-    if _ask_yes_no("Customize advanced opt-in features (integrity, notifications, automation, retention, backups, maintenance)?", default=False):
+    print(i18n.t("step5_title", lang))
+    if _ask_yes_no(i18n.t("customize_advanced_prompt", lang), default=False, lang=lang):
         active_profs = set(cfg["profiles"])
         active_ovs = set(cfg["overlays"])
         for cat in schema["categories"]:
             cat_opts = [o for o in schema["options"] if o["category"] == cat["id"]]
             if not cat_opts:
                 continue
-            print(f"\n--- {cat['title']}: {cat['description']} ---")
+            loc_cat = i18n.localize_entry("categories", cat, lang)
+            print(f"\n--- {loc_cat['title']}: {loc_cat['description']} ---")
             for opt in cat_opts:
                 if any(rp not in active_profs for rp in opt.get("requires_profiles", [])):
                     continue
@@ -244,41 +322,34 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
                 if any(cfg["options"].get(k) != v for k, v in opt.get("requires_option_values", {}).items()):
                     continue
                 cur = cfg["options"][opt["id"]]
-                _print_entry_card(opt, selected=(cur if isinstance(cur, bool) else None))
+                _print_entry_card("options", opt, selected=(cur if isinstance(cur, bool) else None), lang=lang)
                 if opt["type"] == "bool":
-                    cfg["options"][opt["id"]] = _ask_yes_no(f"Set '{opt['id']}' = true?", default=bool(cur))
+                    cfg["options"][opt["id"]] = _ask_yes_no(i18n.t("set_bool_prompt", lang, id=opt["id"]), default=bool(cur), lang=lang)
                 elif opt["type"] == "enum":
                     choices = "/".join(opt["choices"])
-                    ans = _ask(f"Choose '{opt['id']}' ({choices})", str(cur)).lower()
+                    ans = _ask(i18n.t("choose_enum_prompt", lang, id=opt["id"], choices=choices), str(cur), lang=lang).lower()
                     cfg["options"][opt["id"]] = ans if ans in opt["choices"] else cur
                 elif opt["type"] == "int":
-                    raw = _ask(f"Value for '{opt['id']}' ({opt.get('min')}..{opt.get('max')})", str(cur))
+                    raw = _ask(i18n.t("value_range_prompt", lang, id=opt["id"], min=opt.get("min"), max=opt.get("max")), str(cur), lang=lang)
                     try:
                         cfg["options"][opt["id"]] = int(raw)
                     except ValueError:
-                        print(f"  [WARN] Invalid integer; keeping {cur}.")
+                        print(i18n.t("invalid_int_warn", lang, cur=cur))
                 elif opt["type"] == "float":
-                    raw = _ask(f"Value for '{opt['id']}' ({opt.get('min')}..{opt.get('max')})", str(cur))
+                    raw = _ask(i18n.t("value_range_prompt", lang, id=opt["id"], min=opt.get("min"), max=opt.get("max")), str(cur), lang=lang)
                     try:
                         cfg["options"][opt["id"]] = float(raw)
                     except ValueError:
-                        print(f"  [WARN] Invalid number; keeping {cur}.")
+                        print(i18n.t("invalid_float_warn", lang, cur=cur))
 
-    # Step 6: Host actions (directory preparation via scripts/setup_host.sh)
-    print("\n=== Step 6: Local Directory Preparation ===")
+    print(i18n.t("step6_title", lang))
     prep_default = bool(cfg["host_actions"].get("prepare_directories"))
-    cfg["host_actions"]["prepare_directories"] = _ask_yes_no(
-        "Create local stack directories via scripts/setup_host.sh when applying?", default=prep_default
-    )
+    cfg["host_actions"]["prepare_directories"] = _ask_yes_no(i18n.t("prepare_dirs_prompt", lang), default=prep_default, lang=lang)
     if cfg["host_actions"]["prepare_directories"]:
-        cfg["host_actions"]["create_mount_canary"] = _ask_yes_no(
-            "Also create DATA_ROOT/.mount_ok canary? (Verify real MEDIA_DIR mount manually too!)",
-            default=False,
-        )
+        cfg["host_actions"]["create_mount_canary"] = _ask_yes_no(i18n.t("create_canary_prompt", lang), default=False, lang=lang)
     else:
         cfg["host_actions"]["create_mount_canary"] = False
 
-    # Step 7: Validate & summarize
     plan = ic.build_plan(
         cfg,
         schema,
@@ -288,36 +359,34 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
         host_info=host,
         dry_run=not args.apply,
     )
-    _print_plan_summary(plan)
+    _print_plan_summary(plan, schema=schema, lang=lang)
     if not plan["validation"]["valid"]:
-        print("\nConfiguration has validation errors. No changes were written.")
+        print(i18n.t("validation_failed_exit", lang))
         return 2
 
     if not args.apply:
-        if not _ask_yes_no("\nApply this configuration now? (No = exit in dry-run mode)", default=False):
-            print("\n[DRY-RUN] Complete. No files or directories were modified.")
+        if not _ask_yes_no(i18n.t("apply_now_prompt", lang), default=False, lang=lang):
+            print(i18n.t("dry_run_complete", lang))
             return 0
 
     allow_overwrite = args.allow_overwrite
     if plan["existing_env_detected"] and not allow_overwrite:
-        allow_overwrite = _ask_yes_no(
-            f"\n{plan['env_output']} already exists. Create a 0600 backup and update it while preserving local secrets?",
-            default=False,
-        )
+        allow_overwrite = _ask_yes_no(i18n.t("overwrite_prompt", lang, path=plan["env_output"]), default=False, lang=lang)
         if not allow_overwrite:
-            print("Refused to overwrite existing .env. No changes were written.")
+            print(i18n.t("overwrite_refused", lang))
             return 0
 
     confirm_risky = args.confirm_risky
     if plan["validation"]["requires_confirmations"] and not confirm_risky:
-        typed = _ask("Type 'CONFIRM' to acknowledge the risky/security-sensitive options listed above", "")
+        # Exact CONFIRM token stays identical across EN/DE for consistent safety gates.
+        typed = _ask(i18n.t("confirm_risky_prompt", lang), "", lang=lang)
         if typed != "CONFIRM":
-            print("Confirmation not given. No changes were written.")
+            print(i18n.t("confirm_risky_refused", lang))
             return 0
         confirm_risky = True
 
-    if not _ask_yes_no(f"\nFinal confirmation: write {plan['env_output']} and {plan['state_output']} (mode 0600)?", default=False):
-        print("Aborted. No changes were written.")
+    if not _ask_yes_no(i18n.t("final_confirm_prompt", lang, env_path=plan["env_output"], state_path=plan["state_output"]), default=False, lang=lang):
+        print(i18n.t("aborted_no_changes", lang))
         return 0
 
     res = ic.apply_plan(
@@ -334,19 +403,16 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
         run_host_setup=True,
     )
     if not res["applied"]:
-        print(f"\nERROR: {res['error']}", file=sys.stderr)
+        print("\n" + i18n.t("err_prefix", lang, msg=i18n.localize_message(res["error"], lang, schema=schema)), file=sys.stderr)
         return 1
 
-    print("\n=== Installation Configuration Saved ===")
+    print(i18n.t("saved_title", lang))
     for act in res["actions_taken"]:
         print(f"  - {act}")
 
     wants_start = bool(args.start_stack)
     if not wants_start:
-        wants_start = _ask_yes_no(
-            "\nOptional: start the selected Docker Compose stack now (only selected profiles/overlays)?",
-            default=False,
-        )
+        wants_start = _ask_yes_no(i18n.t("optional_start_prompt", lang), default=False, lang=lang)
     if wants_start:
         start_res = ic.start_stack(
             res["plan"],
@@ -355,36 +421,21 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
             dry_run=False,
             start_requested=True,
         )
-        _print_start_result(start_res)
+        _print_start_result(start_res, schema=schema, lang=lang)
         if not start_res["started"]:
             return 1
 
-    print("\n=== Manual Next Steps ===")
+    print(i18n.t("manual_steps_title", lang))
     for idx, step in enumerate(res["plan"]["manual_next_steps"], 1):
-        print(f"  {idx}. {step}")
+        print(f"  {idx}. {i18n.localize_message(step, lang, schema=schema)}")
     return 0
-
-
-def _print_start_result(start_res: dict[str, Any]) -> None:
-    if start_res.get("started"):
-        print(f"\n[OK] Started selected stack: {start_res['compose_command_display']}")
-        return
-    if start_res.get("skipped"):
-        return
-    readiness = start_res.get("readiness") or {}
-    print("\n[ABORTED] Stack was NOT started.")
-    for blk in readiness.get("blockers", []):
-        print(f"  [BLOCK] {blk}")
-    for warn in readiness.get("warnings", []):
-        print(f"  [WARN]  {warn}")
-    if start_res.get("error"):
-        print(f"  [ERROR] {start_res['error']}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Guided Linux installer and non-interactive JSON CLI (dry-run by default)."
     )
+    p.add_argument("--lang", choices=i18n.SUPPORTED_LANGS, default=i18n.DEFAULT_LANG, help="Human output language (en default, de German). JSON outputs remain canonical English.")
     p.add_argument("--schema", type=Path, default=ic.DEFAULT_SCHEMA_PATH, help="Path to installer_schema.json.")
     p.add_argument("--env-example", type=Path, default=REPO_ROOT / ".env.example")
     p.add_argument("--env-output", type=Path, default=REPO_ROOT / ".env")
@@ -392,6 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dump-schema", action="store_true", help="Output the versioned JSON schema and exit.")
+    mode.add_argument("--dump-i18n", choices=i18n.SUPPORTED_LANGS, default=None, help="Output the centralized translation catalog JSON and exit.")
     mode.add_argument("--list-options", action="store_true", help="List all supported profiles, overlays, and options.")
     mode.add_argument("--check-prereqs", action="store_true", help="Run read-only prerequisite checks and exit.")
     mode.add_argument("--validate-only", action="store_true", help="Validate configuration without writing files.")
@@ -471,10 +523,16 @@ def _load_cli_config(args: argparse.Namespace, schema: dict[str, Any]) -> dict[s
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    lang = args.lang
+
+    if args.dump_i18n:
+        print(json.dumps(i18n.load_i18n_catalog(args.dump_i18n), indent=2, ensure_ascii=False))
+        return 0
+
     try:
         schema = ic.load_schema(args.schema.resolve())
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"ERROR: Failed to load installer schema: {exc}", file=sys.stderr)
+        print(i18n.t("err_schema_load", lang, err=exc), file=sys.stderr)
         return 1
 
     if args.dump_schema:
@@ -491,19 +549,16 @@ def main(argv: list[str] | None = None) -> int:
                 "host_actions": schema["host_actions"],
             }, indent=2))
             return 0
-        print(f"Installer schema v{schema['schema_version']} — Available Opt-Ins:")
-        print("\n[Profiles]")
-        for item in schema["profiles"]:
-            _print_entry_card(item)
-        print("\n[Overlays]")
-        for item in schema["overlays"]:
-            _print_entry_card(item)
-        print("\n[Environment Options]")
-        for item in schema["options"]:
-            _print_entry_card(item)
-        print("\n[Host Actions]")
-        for item in schema["host_actions"]:
-            _print_entry_card(item)
+        print(i18n.t("list_header", lang, version=schema["schema_version"]))
+        for group, hdr_key in (
+            ("profiles", "list_profiles"),
+            ("overlays", "list_overlays"),
+            ("options", "list_options"),
+            ("host_actions", "list_host_actions"),
+        ):
+            print(i18n.t(hdr_key, lang))
+            for item in schema[group]:
+                _print_entry_card(group, item, lang=lang)
         return 0
 
     if args.check_prereqs:
@@ -511,25 +566,31 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
-            _print_prereqs(rep)
+            _print_prereqs(rep, lang=lang)
         return 0
 
-    non_interactive = args.non_interactive or args.validate_only or args.json or args.config_file is not None or args.config_json is not None or args.dry_run
+    non_interactive = (
+        args.non_interactive
+        or args.validate_only
+        or args.json
+        or args.config_file is not None
+        or args.config_json is not None
+        or args.dry_run
+    )
     if not non_interactive and sys.stdin.isatty():
         try:
-            return _run_interactive(args, schema)
+            return _run_interactive(args, schema, lang=lang)
         except _AbortInstall:
-            print("\nAborted by user. No files or directories were modified.")
+            print(i18n.t("aborted_by_user", lang))
             return 0
 
-    # Non-interactive / API-friendly flow
     try:
         cfg = _load_cli_config(args, schema)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.json:
             print(json.dumps({"valid": False, "applied": False, "error": str(exc)}, indent=2))
         else:
-            print(f"ERROR: {exc}", file=sys.stderr)
+            print(i18n.t("err_prefix", lang, msg=exc), file=sys.stderr)
         return 2
 
     if args.validate_only:
@@ -538,27 +599,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(val, indent=2))
         else:
             if val["valid"]:
-                print("Configuration is valid.")
+                print(i18n.t("config_valid", lang))
             for w in val["warnings"]:
-                print(f"[WARN] {w}")
+                print(f"[WARN] {i18n.localize_message(w, lang, schema=schema)}")
             for e in val["errors"]:
-                print(f"[ERROR] {e}", file=sys.stderr)
+                print(f"[ERROR] {i18n.localize_message(e, lang, schema=schema)}", file=sys.stderr)
         return 0 if val["valid"] else 2
 
     if args.apply and not args.yes:
-        msg = "Non-interactive --apply requires --yes (and --confirm-risky for risky options)."
+        msg = i18n.t("err_non_int_apply_yes", "en")
         if args.json:
             print(json.dumps({"applied": False, "error": msg}, indent=2))
         else:
-            print(f"ERROR: {msg}", file=sys.stderr)
+            print(i18n.t("err_prefix", lang, msg=i18n.t("err_non_int_apply_yes", lang)), file=sys.stderr)
         return 2
 
     if args.start_stack and not args.apply:
-        msg = "--start-stack requires --apply --yes; refusing to start containers in dry-run mode."
+        msg = i18n.t("err_start_requires_apply", "en")
         if args.json:
             print(json.dumps({"applied": False, "started": False, "error": msg}, indent=2))
         else:
-            print(f"ERROR: {msg}", file=sys.stderr)
+            print(i18n.t("err_prefix", lang, msg=i18n.t("err_start_requires_apply", lang)), file=sys.stderr)
         return 2
 
     res = ic.apply_plan(
@@ -592,19 +653,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(res, indent=2))
     else:
-        _print_plan_summary(res["plan"])
+        _print_plan_summary(res["plan"], schema=schema, lang=lang)
         if res["error"]:
-            print(f"\nERROR: {res['error']}", file=sys.stderr)
+            print("\n" + i18n.t("err_prefix", lang, msg=i18n.localize_message(res["error"], lang, schema=schema)), file=sys.stderr)
         elif res["dry_run"]:
-            print("\n[DRY-RUN] No files or directories were modified.")
+            print(i18n.t("dry_run_no_changes", lang))
         else:
-            print("\n=== Applied ===")
+            print(i18n.t("applied_title", lang))
             for act in res["actions_taken"]:
                 print(f"  - {act}")
-            _print_start_result(res["start_result"])
-            print("\n=== Manual Next Steps ===")
+            _print_start_result(res["start_result"], schema=schema, lang=lang)
+            print(i18n.t("manual_steps_title", lang))
             for idx, step in enumerate(res["plan"]["manual_next_steps"], 1):
-                print(f"  {idx}. {step}")
+                print(f"  {idx}. {i18n.localize_message(step, lang, schema=schema)}")
 
     if not res["plan"]["validation"]["valid"]:
         return 2

@@ -31,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from toolkit import installer_core as ic  # noqa: E402
+from toolkit import installer_doctor as doctor  # noqa: E402
 from toolkit import installer_i18n as i18n  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -180,6 +181,52 @@ def _print_plan_summary(
             print(f"  [ERROR] {i18n.localize_message(e, lang, schema=schema)}")
 
 
+def _print_doctor_report(report: dict[str, Any], *, schema: dict[str, Any] | None = None, lang: str = i18n.DEFAULT_LANG) -> None:
+    print(i18n.t("doctor_title", lang))
+    state_key = f"doctor_state_{report['install_state']}"
+    state_label = i18n.t(state_key, lang) if state_key in i18n.UI_STRINGS_EN else str(report["install_state"])
+    print(i18n.t("doctor_state_line", lang, state=state_label, code=report["exit_code"]))
+    rec = report.get("recovery") or {}
+    if rec.get("install_in_progress"):
+        print(i18n.t("doctor_recovery_line", lang, phase=rec.get("phase") or "unknown"))
+    if report.get("profiles"):
+        print(i18n.t("plan_profiles", lang, val=", ".join(report["profiles"])))
+    if report.get("overlays"):
+        print(i18n.t("plan_overlays", lang, val=", ".join(report["overlays"])))
+    if report.get("secret_presence"):
+        print(i18n.t("doctor_secrets_title", lang))
+        for key, status in sorted(report["secret_presence"].items()):
+            st_lbl = i18n.t("doctor_secret_present" if status == "present" else "doctor_secret_missing", lang)
+            print(f"  - {key}: {st_lbl}")
+    if report.get("services"):
+        print(i18n.t("doctor_services_title", lang))
+        for svc in report["services"]:
+            badge_name = "ok" if svc["status"] == "ok" else ("warn" if svc["status"] == "warn" else "missing")
+            b = i18n.badge(badge_name, lang)
+            tag = f" ({i18n.t('doctor_oneshot_tag', lang)})" if svc.get("oneshot") else ""
+            health = f" health={svc['health']}" if svc.get("health") else ""
+            print(f"  {b} {svc['service']}{tag}: {svc['state']}{health}")
+            if svc.get("hint"):
+                print(f"      -> {i18n.localize_message(svc['hint'], lang, schema=schema)}")
+    if report.get("http_checks"):
+        print(i18n.t("doctor_http_title", lang))
+        for chk in report["http_checks"]:
+            b = i18n.badge("ok" if chk["status"] == "ok" else "missing", lang)
+            print(f"  {b} {chk['service']} ({chk['url']}): {chk['detail']}")
+    if report.get("warnings"):
+        print(i18n.t("plan_warnings", lang))
+        for w in report["warnings"]:
+            print(f"  [WARN] {i18n.localize_message(w, lang, schema=schema)}")
+    if report.get("issues"):
+        print(i18n.t("doctor_issues_title", lang))
+        for iss in report["issues"]:
+            print(f"  [ERROR] {i18n.localize_message(iss, lang, schema=schema)}")
+    print(i18n.t("doctor_next_steps_title", lang))
+    for idx, step in enumerate(report.get("next_steps") or [], 1):
+        print(f"  {idx}. {i18n.localize_message(step, lang, schema=schema)}")
+    print(i18n.t("doctor_port_note", lang))
+
+
 def _print_start_result(
     start_res: dict[str, Any],
     *,
@@ -241,9 +288,19 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any], *, lang: 
     host = prereqs["host"]
 
     state_path = args.state_file.resolve()
+    rec_info = ic.read_recovery_state(state_path)
+    rec_data = rec_info["data"] if rec_info["exists"] and not rec_info["corrupt"] and not rec_info["symlink"] else None
+    if rec_info["symlink"] or rec_info["corrupt"]:
+        print(i18n.t("err_prefix", lang, msg=rec_info["error"]), file=sys.stderr)
+        return 1
+    if rec_data and rec_data.get("install_in_progress") and not args.resume:
+        print(i18n.t("recovery_incomplete_warn", lang, phase=rec_data.get("phase") or "unknown"))
+        return 2
+
     cfg = ic.default_config(schema)
-    if state_path.is_file():
-        if _ask_yes_no(i18n.t("resume_prompt", lang, path=state_path), default=True, lang=lang):
+    if state_path.is_file() and (args.resume or not (rec_data and rec_data.get("install_in_progress"))):
+        prompt_key = "resume_prompt"
+        if _ask_yes_no(i18n.t(prompt_key, lang, path=state_path), default=True, lang=lang):
             try:
                 cfg = ic.load_config_file(state_path, schema)
                 print(i18n.t("resume_loaded", lang))
@@ -401,6 +458,7 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any], *, lang: 
         allow_overwrite=allow_overwrite,
         confirm_risky=confirm_risky,
         run_host_setup=True,
+        resume=bool(args.resume),
     )
     if not res["applied"]:
         print("\n" + i18n.t("err_prefix", lang, msg=i18n.localize_message(res["error"], lang, schema=schema)), file=sys.stderr)
@@ -446,6 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dump-i18n", choices=i18n.SUPPORTED_LANGS, default=None, help="Output the centralized translation catalog JSON and exit.")
     mode.add_argument("--list-options", action="store_true", help="List all supported profiles, overlays, and options.")
     mode.add_argument("--check-prereqs", action="store_true", help="Run read-only prerequisite checks and exit.")
+    mode.add_argument("--doctor", action="store_true", help="Run strictly read-only stack/recovery diagnostics and exit.")
     mode.add_argument("--validate-only", action="store_true", help="Validate configuration without writing files.")
     mode.add_argument("--plan", "--dry-run", dest="dry_run", action="store_true", help="Preview plan without writing files (default).")
     mode.add_argument("--apply", action="store_true", help="Apply validated configuration (requires confirmation or --yes).")
@@ -569,6 +628,20 @@ def main(argv: list[str] | None = None) -> int:
             _print_prereqs(rep, lang=lang)
         return 0
 
+    if args.doctor:
+        rep = doctor.run_doctor(
+            schema=schema,
+            env_example=args.env_example.resolve(),
+            env_output=args.env_output.resolve(),
+            state_output=args.state_file.resolve(),
+            repo_root=REPO_ROOT,
+        )
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            _print_doctor_report(rep, schema=schema, lang=lang)
+        return int(rep["exit_code"])
+
     non_interactive = (
         args.non_interactive
         or args.validate_only
@@ -633,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_overwrite=args.allow_overwrite,
         confirm_risky=args.confirm_risky,
         run_host_setup=True,
+        resume=bool(args.resume),
     )
     if args.apply and res["applied"] and args.start_stack:
         res["start_result"] = ic.start_stack(

@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** Alle unten aufgeführten Punkte haben den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Etappe 1 (`#1` + `#7`) ist umgesetzt** und per synthetischer Unit-/Integrationstests sowie echtem `SIGKILL`-Crash-Recovery getestet. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
@@ -19,7 +19,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 | Etappe | Punkte | Status | Ziel |
 | :--- | :--- | :--- | :--- |
-| **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | Geplant | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
+| **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | **Umgesetzt** | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
 | **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | Geplant | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`, Seerr→Jellyfin/`*arr`) mit **0 Indexern** |
 | **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | Geplant | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | Geplant | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
@@ -30,7 +30,8 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 ## Detaillierte Roadmap-Punkte
 
 ### #1 — Read-only-`doctor`-Diagnosemodus *(Etappe 1, gemeinsam mit #7)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (`scripts/toolkit/installer_doctor.py`, `python3 scripts/install.py --doctor [--lang en|de] [--json]`; Exitcodes: `0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed)
+- **Ehrliche Grenze:** Per synthetischer Fixtures, Fake-Compose-Runner und lokalem Loopback-HTTP-Testserver verifiziert; ein vollständiger Clean-Host-Laufzeittest mit echten Containern steht weiterhin unter Qualitätsaufgaben.
 - **Nutzen:** Gibt Einsteigern einen einzigen Read-only-Befehl für Host-Voraussetzungen, unvollständige Installationszustände, Container-Health (`docker compose ps --format json`), HTTP-Erreichbarkeit und Mount-Canaries — samt konkreten Copy-Paste-Fix-Befehlen ohne Fehlalarme durch eigene laufende Ports.
 - **Aufwand:** Klein
 - **Abhängigkeiten:** Keine (gemeinsam mit #7, damit abgebrochene Zustände sofort erkannt werden).
@@ -42,7 +43,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Ausgabe funktioniert sauber auf EN und DE (`--lang en|de`) ohne Secret- oder Pfad-Leaks.
 
 ### #7 — Sicherer `install_in_progress`-Recovery-Marker & `--resume` *(Etappe 1, gemeinsam mit #1)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (paralleles `0600`-Journal `<state>.recovery.json` + exklusives `fcntl.flock` `<state>.lock` in `scripts/toolkit/installer_core.py`; volle Rückwärtskompatibilität zu bestehenden `installer-state.json`-Dateien)
 - **Nutzen:** Speichert einen atomaren `0600`-Statusübergang rund um mehrstufige Apply-Läufe, damit abgebrochene Vorgänge keinen unbemerkt halb fertigen Stack hinterlassen.
 - **Aufwand:** Klein
 - **Abhängigkeiten:** Gekoppelt mit #1 (`doctor` meldet den Marker).

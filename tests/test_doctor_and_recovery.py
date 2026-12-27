@@ -1,0 +1,486 @@
+"""Isolated synthetic tests for read-only CLI doctor (#1) and apply recovery/lock (#7)."""
+
+from __future__ import annotations
+
+import fcntl
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import install as install_cli  # noqa: E402
+from toolkit import installer_core as ic  # noqa: E402
+from toolkit import installer_doctor as doctor  # noqa: E402
+
+
+def _fake_cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=["fake"], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[int, bytes]]:
+    snap: dict[str, tuple[int, bytes]] = {}
+    if not root.exists():
+        return snap
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        if p.is_symlink():
+            snap[rel] = (-1, os.readlink(p).encode("utf-8"))
+        elif p.is_file():
+            snap[rel] = (p.stat().st_mode & 0o777, p.read_bytes())
+        else:
+            snap[rel] = (0, b"<dir>")
+    return snap
+
+
+class _LocalHealthHandler(BaseHTTPRequestHandler):
+    status_map: dict[str, int] = {}
+
+    def do_GET(self) -> None:  # noqa: N802
+        code = self.status_map.get(self.path, 200)
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Healthy" if code == 200 else b"Bad")
+
+    def log_message(self, _fmt: str, *_args: object) -> None:
+        return
+
+
+class RecoveryAndLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.schema = ic.load_schema()
+        self.env_example = REPO_ROOT / ".env.example"
+        self.env_out = self.base / ".env"
+        self.state_out = self.base / "runtime" / "installer-state.json"
+        self.rec_path = ic.recovery_path_for(self.state_out)
+        self.lock_path = ic.lock_path_for(self.state_out)
+        self.secret = "SYNTH_SUPER_SECRET_NEVER_ECHO_98765"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _base_cfg(self, *, profiles: list[str] | None = None, prepare_dirs: bool = False) -> dict:
+        cfg = ic.default_config(self.schema)
+        cfg["profiles"] = profiles or []
+        cfg["base"]["config_dir"] = str(self.base / "cfg")
+        cfg["base"]["data_root"] = str(self.base / "data")
+        cfg["base"]["media_dir"] = str(self.base / "media")
+        cfg["base"]["transcode_dir"] = str(self.base / "transcode")
+        cfg["base"]["backup_dir"] = str(self.base / "backup")
+        cfg["base"]["mount_guard_require_separate_device"] = False
+        cfg["host_actions"]["prepare_directories"] = prepare_dirs
+        cfg["host_actions"]["create_mount_canary"] = False
+        return cfg
+
+    def test_dry_run_creates_zero_files_and_fresh_apply_completes_0600(self) -> None:
+        cfg = self._base_cfg()
+        res_dry = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=True, run_host_setup=False,
+        )
+        self.assertFalse(res_dry["applied"])
+        self.assertFalse(self.env_out.exists())
+        self.assertFalse(self.state_out.exists())
+        self.assertFalse(self.rec_path.exists())
+        self.assertFalse(self.lock_path.exists())
+
+        res_ok = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, run_host_setup=False,
+        )
+        self.assertTrue(res_ok["applied"], res_ok["error"])
+        for p in (self.env_out, self.state_out, self.rec_path, self.lock_path):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, f"{p} should be 0600")
+        rec = json.loads(self.rec_path.read_text(encoding="utf-8"))
+        self.assertFalse(rec["install_in_progress"])
+        self.assertEqual(rec["phase"], "completed")
+        self.assertEqual(rec["plan_sha256"], res_ok["plan"]["plan_sha256"])
+
+        # Legacy config loader stays 100% compatible with state file
+        loaded = ic.load_config_file(self.state_out, self.schema)
+        self.assertEqual(loaded["base"]["data_root"], cfg["base"]["data_root"])
+
+    def test_real_sigkill_crash_at_env_written_and_safe_resume(self) -> None:
+        cfg = self._base_cfg(profiles=["media-management"])
+        cfg_file = self.base / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+        # Seed existing .env with a secret to verify preservation & zero leak in journal
+        self.env_out.write_text(f"JELLYFIN_API_KEY={self.secret}\n", encoding="utf-8")
+        os.chmod(self.env_out, 0o600)
+
+        crash_code = f"""
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+from toolkit import installer_core as ic
+schema = ic.load_schema()
+cfg = ic.load_config_file(Path({str(cfg_file)!r}), schema)
+def boom(phase):
+    if phase == "env_written":
+        os.kill(os.getpid(), signal.SIGKILL)
+ic.apply_plan(
+    cfg, schema,
+    env_example=Path({str(self.env_example)!r}),
+    env_output=Path({str(self.env_out)!r}),
+    state_output=Path({str(self.state_out)!r}),
+    dry_run=False, allow_overwrite=True, run_host_setup=False, step_hook=boom,
+)
+"""
+        cp = subprocess.run([sys.executable, "-c", crash_code], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, -signal.SIGKILL)
+
+        # Kernel released flock; journal stays incomplete with 0600 and zero secrets
+        rec_raw = self.rec_path.read_text(encoding="utf-8")
+        self.assertNotIn(self.secret, rec_raw)
+        rec = json.loads(rec_raw)
+        self.assertTrue(rec["install_in_progress"])
+        self.assertEqual(rec["phase"], "env_written")
+        self.assertIn("env_backed_up", rec["completed_steps"])
+        self.assertIn("env_written", rec["completed_steps"])
+        self.assertEqual(stat.S_IMODE(self.rec_path.stat().st_mode), 0o600)
+        bak_before = rec["backup_env_path"]
+        self.assertTrue(Path(bak_before).is_file())
+
+        # Doctor detects incomplete strictly read-only
+        snap_before = _snapshot_tree(self.base)
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=lambda *_a, **_k: _fake_cp(0, ""), which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertEqual(rep["install_state"], "incomplete")
+        self.assertEqual(rep["exit_code"], doctor.EXIT_INCOMPLETE)
+        self.assertEqual(snap_before, _snapshot_tree(self.base))
+        self.assertNotIn(self.secret, json.dumps(rep))
+
+        # Ordinary apply without --resume is refused!
+        res_no_resume = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, allow_overwrite=True, run_host_setup=False, resume=False,
+        )
+        self.assertFalse(res_no_resume["applied"])
+        self.assertIn("incomplete", res_no_resume["error"])
+
+        # Resume with DIFFERENT config/plan hash is refused!
+        cfg_changed = self._base_cfg(profiles=["media-management", "usenet"])
+        res_diff = ic.apply_plan(
+            cfg_changed, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, allow_overwrite=True, run_host_setup=False, resume=True,
+        )
+        self.assertFalse(res_diff["applied"])
+        self.assertIn("hash differs", res_diff["error"])
+
+        # Resume with MATCHING config skips already-written .env and completes without duplicate backup!
+        env_mtime_before = self.env_out.stat().st_mtime_ns
+        res_resume = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, allow_overwrite=False, run_host_setup=False, resume=True,
+        )
+        self.assertTrue(res_resume["applied"], res_resume["error"])
+        self.assertEqual(self.env_out.stat().st_mtime_ns, env_mtime_before)
+        self.assertIn(f"skipped_already_written_env:{self.env_out}", res_resume["actions_taken"])
+        self.assertEqual(len(list(self.base.glob(".env.bak.*"))), 1)
+        self.assertIn(self.secret, self.env_out.read_text(encoding="utf-8"))
+        self.assertFalse(json.loads(self.rec_path.read_text(encoding="utf-8"))["install_in_progress"])
+
+    def test_interrupt_external_edit_lock_and_symlink_guards(self) -> None:
+        cfg = self._base_cfg()
+
+        # 1. KeyboardInterrupt (SIGINT) keeps install_in_progress=True
+        def raise_sigint(phase: str) -> None:
+            if phase == "started":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            ic.apply_plan(
+                cfg, self.schema,
+                env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+                dry_run=False, run_host_setup=False, step_hook=raise_sigint,
+            )
+        self.assertTrue(json.loads(self.rec_path.read_text(encoding="utf-8"))["install_in_progress"])
+
+        # 2. Resume after external .env edit is refused!
+        self.env_out.write_text("JELLYFIN_PORT=9999\n", encoding="utf-8")
+        # Force env_written marker with a different recorded hash to simulate post-write external edit
+        rec = json.loads(self.rec_path.read_text(encoding="utf-8"))
+        rec["env_sha256_before"] = "0" * 64
+        rec["env_sha256_after"] = "1" * 64
+        self.rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        res_ext = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, allow_overwrite=True, run_host_setup=False, resume=True,
+        )
+        self.assertFalse(res_ext["applied"])
+        self.assertIn("modified externally", res_ext["error"])
+
+        # 3. Exclusive flock blocks concurrent apply/resume
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("w", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res_locked = ic.apply_plan(
+                cfg, self.schema,
+                env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+                dry_run=False, allow_overwrite=True, run_host_setup=False, resume=True,
+            )
+            self.assertFalse(res_locked["applied"])
+            self.assertIn("holds the lock", res_locked["error"])
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+        # 4. Symlinked recovery journal refused by both apply (ValueError) and doctor (inconsistent)
+        real_rec = self.base / "real_rec.json"
+        self.rec_path.replace(real_rec)
+        os.symlink(real_rec, self.rec_path)
+        with self.assertRaises(ValueError):
+            ic.apply_plan(
+                cfg, self.schema,
+                env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+                dry_run=False, allow_overwrite=True, run_host_setup=False, resume=True,
+            )
+        rep_sym = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=lambda *_a, **_k: _fake_cp(0, ""), which=lambda _n: None,
+        )
+        self.assertEqual(rep_sym["install_state"], "inconsistent")
+
+        # 5. Risky option still requires CONFIRM even with --resume
+        self.rec_path.unlink()
+        risky_cfg = self._base_cfg()
+        risky_cfg["profiles"] = ["autoheal"]
+        res_risky = ic.apply_plan(
+            risky_cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, allow_overwrite=True, confirm_risky=False, run_host_setup=False, resume=True,
+        )
+        self.assertFalse(res_risky["applied"])
+        self.assertIn("--confirm-risky", res_risky["error"])
+
+    def test_host_setup_failure_leaves_incomplete_and_resumes_cleanly(self) -> None:
+        cfg = self._base_cfg(prepare_dirs=True)
+        # Missing setup_host.sh under fake repo_root fails after state_written
+        res_fail = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            repo_root=self.base / "missing-repo",
+            dry_run=False, run_host_setup=True,
+        )
+        self.assertFalse(res_fail["applied"])
+        rec = json.loads(self.rec_path.read_text(encoding="utf-8"))
+        self.assertTrue(rec["install_in_progress"])
+        self.assertEqual(rec["phase"], "host_setup_failed")
+
+        # Resume with real repo_root completes directories cleanly without rewriting .env/state
+        res_ok = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            repo_root=REPO_ROOT,
+            dry_run=False, run_host_setup=True, resume=True,
+        )
+        self.assertTrue(res_ok["applied"], res_ok["error"])
+        self.assertIn("ran_setup_host_apply", res_ok["actions_taken"])
+        self.assertIn(f"skipped_already_written_env:{self.env_out}", res_ok["actions_taken"])
+        self.assertIn(f"skipped_already_written_state:{self.state_out}", res_ok["actions_taken"])
+        self.assertTrue((self.base / "data").is_dir())
+        self.assertFalse(json.loads(self.rec_path.read_text(encoding="utf-8"))["install_in_progress"])
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.schema = ic.load_schema()
+        self.env_example = REPO_ROOT / ".env.example"
+        self.env_out = self.base / ".env"
+        self.state_out = self.base / "runtime" / "installer-state.json"
+        self.data_dir = self.base / "data"
+        self.media_dir = self.base / "media"
+        self.data_dir.mkdir()
+        self.media_dir.mkdir()
+        (self.data_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        (self.media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        self.secret = "SYNTH_DOCTOR_TOKEN_NEVER_PRINT_54321"
+
+        self.srv = HTTPServer(("127.0.0.1", 0), _LocalHealthHandler)
+        self.port = int(self.srv.server_address[1])
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def _install_clean(self, *, profiles: list[str] | None = None, add_secret: bool = False) -> dict:
+        cfg = ic.default_config(self.schema)
+        cfg["profiles"] = profiles or []
+        cfg["base"]["config_dir"] = str(self.base / "cfg")
+        cfg["base"]["data_root"] = str(self.data_dir)
+        cfg["base"]["media_dir"] = str(self.media_dir)
+        cfg["base"]["transcode_dir"] = str(self.base / "transcode")
+        cfg["base"]["backup_dir"] = str(self.base / "backup")
+        cfg["base"]["mount_guard_require_separate_device"] = False
+        cfg["host_actions"]["prepare_directories"] = False
+        res = ic.apply_plan(
+            cfg, self.schema,
+            env_example=self.env_example, env_output=self.env_out, state_output=self.state_out,
+            dry_run=False, confirm_risky=bool(profiles and "tools" in profiles), run_host_setup=False,
+        )
+        self.assertTrue(res["applied"])
+        lines = self.env_out.read_text(encoding="utf-8").splitlines()
+        lines.append(f"JELLYFIN_PORT={self.port}")
+        if add_secret:
+            lines.append(f"CODE_SERVER_PASSWORD={self.secret}")
+        self.env_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return cfg
+
+    def test_parse_compose_ps_json_ndjson_and_array(self) -> None:
+        ndjson = '{"Service":"jellyfin","State":"running","Health":"healthy"}\nmalformed\n{"Service":"recyclarr","State":"exited","ExitCode":0}\n'
+        arr = '[{"Service":"jellyfin","State":"running"}]'
+        self.assertEqual(len(doctor.parse_compose_ps_json(ndjson)), 2)
+        self.assertEqual(len(doctor.parse_compose_ps_json(arr)), 1)
+        self.assertEqual(doctor.parse_compose_ps_json(""), [])
+
+    def test_not_installed_and_unknown_docker_unavailable_read_only(self) -> None:
+        rep_none = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            which=lambda _n: None,
+        )
+        self.assertEqual(rep_none["install_state"], "not_installed")
+        self.assertEqual(rep_none["exit_code"], doctor.EXIT_UNKNOWN)
+        self.assertFalse(self.env_out.exists())
+        self.assertFalse(ic.recovery_path_for(self.state_out).exists())
+
+        self._install_clean()
+        snap_before = _snapshot_tree(self.base)
+        rep_unk = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=lambda *_a, **_k: _fake_cp(1, "", "Cannot connect to Docker daemon"),
+            which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertEqual(rep_unk["install_state"], "unknown")
+        self.assertEqual(rep_unk["exit_code"], doctor.EXIT_UNKNOWN)
+        self.assertEqual(snap_before, _snapshot_tree(self.base))
+
+    def test_healthy_oneshot_allowed_no_port_conflict_and_secret_presence_only(self) -> None:
+        self._install_clean(profiles=["quality-profiles", "tools"], add_secret=True)
+        calls: list[list[str]] = []
+
+        def fake_runner(argv, **_kw):
+            calls.append(list(argv))
+            if "ps" in argv:
+                return _fake_cp(0, "\n".join([
+                    json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}),
+                    json.dumps({"Service": "recyclarr", "State": "exited", "ExitCode": 0}),
+                    json.dumps({"Service": "code-server", "State": "running", "Health": ""}),
+                ]))
+            return _fake_cp(0, "27.0.0")
+
+        _LocalHealthHandler.status_map = {"/health": 200}
+        snap_before = _snapshot_tree(self.base)
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertEqual(rep["install_state"], "healthy", rep)
+        self.assertEqual(rep["exit_code"], doctor.EXIT_HEALTHY)
+        self.assertEqual(rep["secret_presence"].get("CODE_SERVER_PASSWORD"), "present")
+        self.assertNotIn(self.secret, json.dumps(rep))
+        # Doctor never invokes mutating docker compose commands
+        for argv in calls:
+            for forbidden in ("up", "down", "rm", "pull", "prune", "restart", "stop"):
+                self.assertNotIn(forbidden, argv)
+        self.assertEqual(snap_before, _snapshot_tree(self.base))
+
+    def test_unhealthy_missing_mount_and_service_and_de_en_json_parity(self) -> None:
+        self._install_clean(profiles=["media-management"])
+        (self.media_dir / ".mount_ok").unlink()
+
+        def fake_runner(argv, **_kw):
+            if "ps" in argv:
+                return _fake_cp(0, json.dumps({"Service": "jellyfin", "State": "running", "Health": "unhealthy"}))
+            return _fake_cp(0, "27.0.0")
+
+        _LocalHealthHandler.status_map = {"/health": 503}
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertEqual(rep["install_state"], "unhealthy")
+        self.assertEqual(rep["exit_code"], doctor.EXIT_UNHEALTHY)
+        self.assertTrue(any("mount" in i.lower() or "canary" in i.lower() for i in rep["issues"]))
+        self.assertTrue(any("radarr" in i.lower() for i in rep["issues"]))
+
+        # CLI --doctor --json parity between EN and DE + localized DE human output
+        with mock.patch.object(doctor, "run_doctor", return_value=rep):
+            buf_en, buf_de, buf_de_txt = io.StringIO(), io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", buf_en):
+                rc_en = install_cli.main([
+                    "--doctor", "--json", "--lang", "en",
+                    "--env-output", str(self.env_out), "--state-file", str(self.state_out),
+                ])
+            with mock.patch("sys.stdout", buf_de):
+                rc_de = install_cli.main([
+                    "--doctor", "--json", "--lang", "de",
+                    "--env-output", str(self.env_out), "--state-file", str(self.state_out),
+                ])
+            with mock.patch("sys.stdout", buf_de_txt):
+                rc_txt = install_cli.main([
+                    "--doctor", "--lang", "de",
+                    "--env-output", str(self.env_out), "--state-file", str(self.state_out),
+                ])
+        self.assertEqual(rc_en, doctor.EXIT_UNHEALTHY)
+        self.assertEqual(rc_de, doctor.EXIT_UNHEALTHY)
+        self.assertEqual(rc_txt, doctor.EXIT_UNHEALTHY)
+        self.assertEqual(json.loads(buf_en.getvalue()), json.loads(buf_de.getvalue()))
+        self.assertIn("Installationszustand:", buf_de_txt.getvalue())
+        self.assertIn("Sichere manuelle nächste Schritte:", buf_de_txt.getvalue())
+
+    def test_legacy_state_without_recovery_journal_is_compatible(self) -> None:
+        cfg = self._install_clean()
+        ic.recovery_path_for(self.state_out).unlink()
+        self.assertEqual(ic.load_config_file(self.state_out, self.schema)["base"]["data_root"], cfg["base"]["data_root"])
+
+        def fake_runner(argv, **_kw):
+            if "ps" in argv:
+                return _fake_cp(0, json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}))
+            return _fake_cp(0, "27.0.0")
+
+        _LocalHealthHandler.status_map = {"/health": 200}
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertEqual(rep["install_state"], "healthy")
+        self.assertFalse(rep["recovery"]["exists"])
+
+
+if __name__ == "__main__":
+    unittest.main()

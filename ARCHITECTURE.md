@@ -45,7 +45,8 @@ scripts/
   run_tests.sh                    Isolated test & syntax runner
   toolkit/
     http_client.py                Stdlib HTTP client, retry/backoff, secret masking
-    installer_core.py             Pure stdlib installer engine (schema validation, plan JSON, atomic 0600 apply)
+    installer_core.py             Pure stdlib installer engine (schema validation, plan JSON, atomic 0600 apply, flock + recovery journal)
+    installer_doctor.py           Strictly read-only CLI doctor (compose ps, mounts, secret presence, local HTTP checks)
     installer_schema.json         Versioned machine-readable installer schema (v1.0.0; zero secrets)
     state.py                      Atomic JsonStore (SHA-256 dirty check, fsync timing)
     storage.py                    Fail-closed StorageGuard & read-only disk helpers

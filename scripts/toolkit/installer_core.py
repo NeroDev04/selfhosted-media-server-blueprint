@@ -12,6 +12,8 @@ Design boundaries:
 from __future__ import annotations
 
 import copy
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -651,24 +653,174 @@ def build_plan(
     }
 
 
+def recovery_path_for(state_output: Path) -> Path:
+    """Sibling 0600 recovery journal path for an installer state file."""
+    return state_output.parent / f"{state_output.name}.recovery.json"
+
+
+def lock_path_for(state_output: Path) -> Path:
+    """Sibling 0600 exclusive flock file path for concurrent apply/resume protection."""
+    return state_output.parent / f"{state_output.name}.lock"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_plan_sha256(plan: dict[str, Any]) -> str:
+    """Deterministic SHA-256 over canonical non-secret plan fields (independent of dry_run)."""
+    canonical = {
+        "schema_version": plan.get("schema_version"),
+        "resource_tier": plan.get("resource_tier"),
+        "profiles": list(plan.get("profiles") or []),
+        "overlays": list(plan.get("overlays") or []),
+        "overlay_files": list(plan.get("overlay_files") or []),
+        "compose_command": plan.get("compose_command"),
+        "env_overrides": plan.get("env_overrides") or {},
+        "host_actions": plan.get("host_actions") or {},
+        "directories_planned": list(plan.get("directories_planned") or []),
+    }
+    return _sha256_text(json.dumps(canonical, sort_keys=True, separators=(",", ":")))
+
+
+def _utc_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def _atomic_write_private(path: Path, content: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to write to symlink target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception:
-        if tmp.exists():
+        if tmp.exists() or tmp.is_symlink():
             try:
                 tmp.unlink()
             except OSError:
                 pass
         raise
+
+
+def read_recovery_state(state_output: Path) -> dict[str, Any]:
+    """Read the sibling recovery journal read-only without mutating or echoing secrets."""
+    rpath = recovery_path_for(state_output)
+    if rpath.is_symlink():
+        return {
+            "exists": True,
+            "path": str(rpath),
+            "symlink": True,
+            "corrupt": False,
+            "data": None,
+            "error": f"Recovery journal is a symlink (refused): {rpath}",
+        }
+    if not rpath.exists():
+        return {
+            "exists": False,
+            "path": str(rpath),
+            "symlink": False,
+            "corrupt": False,
+            "data": None,
+            "error": "",
+        }
+    if not rpath.is_file():
+        return {
+            "exists": True,
+            "path": str(rpath),
+            "symlink": False,
+            "corrupt": True,
+            "data": None,
+            "error": f"Recovery journal is not a regular file: {rpath}",
+        }
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(rpath), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "exists": True,
+            "path": str(rpath),
+            "symlink": False,
+            "corrupt": True,
+            "data": None,
+            "error": f"Recovery journal unreadable/corrupt: {sanitize_text(type(exc).__name__)}",
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("install_in_progress"), bool):
+        return {
+            "exists": True,
+            "path": str(rpath),
+            "symlink": False,
+            "corrupt": True,
+            "data": None,
+            "error": "Recovery journal missing required install_in_progress boolean.",
+        }
+    return {
+        "exists": True,
+        "path": str(rpath),
+        "symlink": False,
+        "corrupt": False,
+        "data": data,
+        "error": "",
+    }
+
+
+class _ApplyLock:
+    """Non-blocking exclusive 0600 flock guard preventing concurrent apply/resume runs."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_ApplyLock":
+        if self.lock_path.is_symlink():
+            raise ValueError(f"Refusing symlink lock file: {self.lock_path}")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise RuntimeError(
+                f"Another apply or resume process currently holds the lock: {self.lock_path}"
+            ) from None
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
 
 
 def _merge_preserving_existing_secrets(
@@ -699,8 +851,10 @@ def apply_plan(
     allow_overwrite: bool = False,
     confirm_risky: bool = False,
     run_host_setup: bool = True,
+    resume: bool = False,
+    step_hook: Any = None,
 ) -> dict[str, Any]:
-    """Validate and optionally apply the installation plan atomically with mode 0600."""
+    """Validate and optionally apply the installation plan atomically with mode 0600 and recovery journal."""
     plan = build_plan(
         config,
         schema,
@@ -710,12 +864,19 @@ def apply_plan(
         host_info=host_info,
         dry_run=dry_run,
     )
+    plan_hash = compute_plan_sha256(plan)
+    plan["plan_sha256"] = plan_hash
+    rpath = recovery_path_for(state_output)
+    lpath = lock_path_for(state_output)
+
     result: dict[str, Any] = {
         "applied": False,
         "dry_run": bool(dry_run),
         "plan": plan,
         "actions_taken": [],
         "backup_env_path": "",
+        "recovery_path": str(rpath),
+        "resumed": bool(resume),
         "error": "",
     }
     validation = plan["validation"]
@@ -735,61 +896,261 @@ def apply_plan(
         result["error"] = f".env.example not found at {env_example}"
         return result
 
-    env_exists = env_output.exists()
-    if env_exists and not allow_overwrite:
-        result["error"] = f"{env_output} already exists. Refusing to overwrite without --allow-overwrite."
+    for target_label, target_path in (
+        (".env", env_output),
+        ("state", state_output),
+        ("recovery journal", rpath),
+        ("lock file", lpath),
+    ):
+        if target_path.is_symlink():
+            raise ValueError(f"Refusing to write to symlink target ({target_label}): {target_path}")
+
+    def _emit_hook(phase: str) -> None:
+        if step_hook is not None:
+            step_hook(phase)
+
+    try:
+        with _ApplyLock(lpath):
+            rec_info = read_recovery_state(state_output)
+            if rec_info["symlink"] or rec_info["corrupt"]:
+                result["error"] = rec_info["error"]
+                return result
+
+            prev_data = rec_info["data"] if rec_info["exists"] else None
+            prev_incomplete = bool(prev_data and prev_data.get("install_in_progress"))
+            if prev_incomplete and not resume:
+                phase = str(prev_data.get("phase") or "unknown")
+                result["error"] = (
+                    f"Previous apply is incomplete (phase={phase}). "
+                    "Run `python3 scripts/install.py --doctor` and pass `--resume --apply` explicitly with the matching config."
+                )
+                return result
+
+            if resume and prev_incomplete:
+                if prev_data.get("plan_sha256") != plan_hash:
+                    result["error"] = (
+                        "Cannot resume: configuration/plan hash differs from the interrupted apply."
+                    )
+                    return result
+                cur_env_sha = _sha256_file(env_output)
+                allowed_env_shas = {
+                    s
+                    for s in (
+                        str(prev_data.get("env_sha256_before") or ""),
+                        str(prev_data.get("env_sha256_after") or ""),
+                    )
+                    if s
+                }
+                if env_output.exists() and allowed_env_shas and cur_env_sha not in allowed_env_shas:
+                    result["error"] = (
+                        "Cannot resume: existing .env was modified externally after the interrupted apply."
+                    )
+                    return result
+                recorded_state_sha = str(prev_data.get("state_sha256_after") or "")
+                if state_output.exists() and recorded_state_sha and _sha256_file(state_output) != recorded_state_sha:
+                    result["error"] = (
+                        "Cannot resume: existing state file was modified externally after the interrupted apply."
+                    )
+                    return result
+
+            resuming_same = bool(resume and prev_incomplete)
+            completed: list[str] = list(prev_data.get("completed_steps") or []) if resuming_same else []
+            if "lock_acquired" not in completed:
+                completed.append("lock_acquired")
+
+            env_exists = env_output.exists()
+            env_sha_before = (
+                str(prev_data.get("env_sha256_before") or "")
+                if resuming_same
+                else (_sha256_file(env_output) if env_exists else "")
+            )
+            env_already_written = (
+                resuming_same
+                and "env_written" in completed
+                and env_exists
+                and _sha256_file(env_output) == str(prev_data.get("env_sha256_after") or "")
+            )
+            if env_exists and not env_already_written and not allow_overwrite:
+                result["error"] = f"{env_output} already exists. Refusing to overwrite without --allow-overwrite."
+                return result
+
+            journal: dict[str, Any] = {
+                "schema_version": schema["schema_version"],
+                "install_in_progress": True,
+                "phase": "started",
+                "plan_sha256": plan_hash,
+                "env_output": str(env_output),
+                "env_sha256_before": env_sha_before,
+                "env_sha256_after": str(prev_data.get("env_sha256_after") or "") if resuming_same else "",
+                "state_sha256_after": str(prev_data.get("state_sha256_after") or "") if resuming_same else "",
+                "backup_env_path": str(prev_data.get("backup_env_path") or "") if resuming_same else "",
+                "completed_steps": completed,
+                "pid": os.getpid(),
+                "started_at": str(prev_data.get("started_at") or _utc_now_iso()) if resuming_same else _utc_now_iso(),
+                "updated_at": _utc_now_iso(),
+                "completed_at": None,
+                "error": "",
+            }
+
+            def _save_journal(phase: str, *, err: str = "", in_progress: bool = True) -> None:
+                journal["phase"] = phase
+                journal["install_in_progress"] = in_progress
+                journal["updated_at"] = _utc_now_iso()
+                journal["error"] = sanitize_text(err)[:240]
+                if not in_progress:
+                    journal["completed_at"] = journal["updated_at"]
+                _atomic_write_private(rpath, json.dumps(journal, indent=2, sort_keys=True) + "\n")
+
+            # Mark install_in_progress BEFORE the first mutation
+            _save_journal("started")
+            _emit_hook("started")
+
+            try:
+                # Step 1: backup existing .env once
+                existing_backup = Path(journal["backup_env_path"]) if journal["backup_env_path"] else None
+                if env_exists and allow_overwrite and not env_already_written:
+                    if (
+                        resuming_same
+                        and "env_backed_up" in completed
+                        and existing_backup is not None
+                        and existing_backup.is_file()
+                        and not existing_backup.is_symlink()
+                    ):
+                        result["backup_env_path"] = str(existing_backup)
+                        result["actions_taken"].append(f"reused_existing_backup:{existing_backup}")
+                    else:
+                        ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+                        bak_path = env_output.parent / f"{env_output.name}.bak.{ts}"
+                        _atomic_write_private(bak_path, env_output.read_text(encoding="utf-8", errors="replace"))
+                        journal["backup_env_path"] = str(bak_path)
+                        if "env_backed_up" not in completed:
+                            completed.append("env_backed_up")
+                        result["backup_env_path"] = str(bak_path)
+                        result["actions_taken"].append(f"backed_up_existing_env:{bak_path}")
+                        _save_journal("env_backed_up")
+                        _emit_hook("env_backed_up")
+                elif journal["backup_env_path"]:
+                    result["backup_env_path"] = journal["backup_env_path"]
+
+                # Step 2: write .env atomically (0600) while preserving existing local secrets
+                if env_already_written:
+                    result["actions_taken"].append(f"skipped_already_written_env:{env_output}")
+                else:
+                    rendered = setup_wizard.render_env_content(
+                        env_example.read_text(encoding="utf-8"),
+                        plan["env_overrides"],
+                    )
+                    if env_exists:
+                        rendered = _merge_preserving_existing_secrets(rendered, env_output, schema)
+                    _atomic_write_private(env_output, rendered)
+                    journal["env_sha256_after"] = _sha256_file(env_output)
+                    if "env_written" not in completed:
+                        completed.append("env_written")
+                    result["actions_taken"].append(f"wrote_env:{env_output} (0600)")
+                    _save_journal("env_written")
+                    _emit_hook("env_written")
+
+                # Step 3: persist secret-free normalized config state (0600)
+                cfg_clean = normalize_config(config, schema)
+                state_already_written = (
+                    resuming_same
+                    and "state_written" in completed
+                    and state_output.is_file()
+                    and not state_output.is_symlink()
+                    and _sha256_file(state_output) == journal["state_sha256_after"]
+                )
+                if state_already_written:
+                    result["actions_taken"].append(f"skipped_already_written_state:{state_output}")
+                else:
+                    state_text = json.dumps(cfg_clean, indent=2, sort_keys=True) + "\n"
+                    _atomic_write_private(state_output, state_text)
+                    journal["state_sha256_after"] = _sha256_file(state_output)
+                    if "state_written" not in completed:
+                        completed.append("state_written")
+                    result["actions_taken"].append(f"wrote_state:{state_output} (0600)")
+                    _save_journal("state_written")
+                    _emit_hook("state_written")
+
+                # Step 4: optional host directory & DATA_ROOT canary setup
+                ha = cfg_clean["host_actions"]
+                if run_host_setup and ha.get("prepare_directories"):
+                    if resuming_same and "host_setup_ran" in completed:
+                        result["actions_taken"].append("skipped_already_ran_host_setup")
+                    else:
+                        setup_script = repo_root / "scripts" / "setup_host.sh"
+                        if not setup_script.is_file():
+                            err_msg = f"setup_host.sh not found at {setup_script}"
+                            _save_journal("host_setup_failed", err=err_msg, in_progress=True)
+                            result["error"] = err_msg
+                            return result
+                        cmd = ["bash", str(setup_script), "--apply"]
+                        if cfg_clean["profiles"]:
+                            cmd.extend(["--profiles", ",".join(cfg_clean["profiles"])])
+                        if ha.get("create_mount_canary"):
+                            cmd.append("--create-canary")
+                        sub_env = {
+                            **os.environ,
+                            "CONFIG_DIR": cfg_clean["base"]["config_dir"],
+                            "DATA_ROOT": cfg_clean["base"]["data_root"],
+                            "MEDIA_DIR": cfg_clean["base"]["media_dir"],
+                            "TRANSCODE_DIR": cfg_clean["base"]["transcode_dir"],
+                            "BACKUP_DIR": cfg_clean["base"]["backup_dir"],
+                        }
+                        cp = subprocess.run(cmd, env=sub_env, text=True, capture_output=True, timeout=60, check=False)
+                        if cp.returncode != 0:
+                            err_msg = f"setup_host.sh failed (exit {cp.returncode}): {(cp.stderr or cp.stdout).strip()[:300]}"
+                            _save_journal("host_setup_failed", err=err_msg, in_progress=True)
+                            result["error"] = err_msg
+                            return result
+                        if "host_setup_ran" not in completed:
+                            completed.append("host_setup_ran")
+                        result["actions_taken"].append("ran_setup_host_apply")
+                        _save_journal("host_setup_ran")
+                        _emit_hook("host_setup_ran")
+
+                # Step 5: final integrity verification before clearing install_in_progress
+                if (
+                    env_output.is_symlink()
+                    or not env_output.is_file()
+                    or _sha256_file(env_output) != journal["env_sha256_after"]
+                ):
+                    err_msg = "Post-apply verification failed for .env."
+                    _save_journal("verification_failed", err=err_msg, in_progress=True)
+                    result["error"] = err_msg
+                    return result
+                if (
+                    state_output.is_symlink()
+                    or not state_output.is_file()
+                    or _sha256_file(state_output) != journal["state_sha256_after"]
+                ):
+                    err_msg = "Post-apply verification failed for state file."
+                    _save_journal("verification_failed", err=err_msg, in_progress=True)
+                    result["error"] = err_msg
+                    return result
+
+                _save_journal("completed", err="", in_progress=False)
+                _emit_hook("completed")
+                result["applied"] = True
+                return result
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    try:
+                        _save_journal(journal["phase"], err="interrupted", in_progress=True)
+                    except Exception:
+                        pass
+                    raise
+                err_msg = f"Apply interrupted ({type(exc).__name__}): {sanitize_text(str(exc))[:200]}"
+                try:
+                    _save_journal(journal["phase"], err=err_msg, in_progress=True)
+                except Exception:
+                    pass
+                result["error"] = err_msg
+                return result
+    except ValueError:
+        raise
+    except (RuntimeError, OSError) as exc:
+        result["error"] = sanitize_text(str(exc))[:240]
         return result
-
-    if env_exists and allow_overwrite:
-        ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        bak_path = env_output.parent / f"{env_output.name}.bak.{ts}"
-        _atomic_write_private(bak_path, env_output.read_text(encoding="utf-8", errors="replace"))
-        result["backup_env_path"] = str(bak_path)
-        result["actions_taken"].append(f"backed_up_existing_env:{bak_path}")
-
-    rendered = setup_wizard.render_env_content(
-        env_example.read_text(encoding="utf-8"),
-        plan["env_overrides"],
-    )
-    if env_exists:
-        rendered = _merge_preserving_existing_secrets(rendered, env_output, schema)
-
-    _atomic_write_private(env_output, rendered)
-    result["actions_taken"].append(f"wrote_env:{env_output} (0600)")
-
-    # Persist secret-free normalized config state for safe resume/repeatability
-    cfg_clean = normalize_config(config, schema)
-    _atomic_write_private(state_output, json.dumps(cfg_clean, indent=2, sort_keys=True) + "\n")
-    result["actions_taken"].append(f"wrote_state:{state_output} (0600)")
-
-    # Optionally delegate directory & DATA_ROOT canary setup to scripts/setup_host.sh
-    ha = cfg_clean["host_actions"]
-    if run_host_setup and ha.get("prepare_directories"):
-        setup_script = repo_root / "scripts" / "setup_host.sh"
-        if not setup_script.is_file():
-            result["error"] = f"setup_host.sh not found at {setup_script}"
-            return result
-        cmd = ["bash", str(setup_script), "--apply"]
-        if cfg_clean["profiles"]:
-            cmd.extend(["--profiles", ",".join(cfg_clean["profiles"])])
-        if ha.get("create_mount_canary"):
-            cmd.append("--create-canary")
-        sub_env = {
-            **os.environ,
-            "CONFIG_DIR": cfg_clean["base"]["config_dir"],
-            "DATA_ROOT": cfg_clean["base"]["data_root"],
-            "MEDIA_DIR": cfg_clean["base"]["media_dir"],
-            "TRANSCODE_DIR": cfg_clean["base"]["transcode_dir"],
-            "BACKUP_DIR": cfg_clean["base"]["backup_dir"],
-        }
-        cp = subprocess.run(cmd, env=sub_env, text=True, capture_output=True, timeout=60, check=False)
-        if cp.returncode != 0:
-            result["error"] = f"setup_host.sh failed (exit {cp.returncode}): {(cp.stderr or cp.stdout).strip()[:300]}"
-            return result
-        result["actions_taken"].append("ran_setup_host_apply")
-
-    result["applied"] = True
-    return result
 
 
 _REQUIRED_SECRETS_BY_PROFILE: dict[str, tuple[str, ...]] = {

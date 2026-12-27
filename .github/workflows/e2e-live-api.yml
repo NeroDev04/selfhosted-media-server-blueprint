@@ -15,6 +15,7 @@ on:
       - scripts/web_panel.py
       - scripts/web_panel_static/**
       - scripts/toolkit/**
+      - scripts/verify_ci_arch.sh
       - templates/recyclarr/**
       - tests/live_e2e_harness.py
       - .github/workflows/e2e-live-api.yml
@@ -30,6 +31,7 @@ on:
       - scripts/web_panel.py
       - scripts/web_panel_static/**
       - scripts/toolkit/**
+      - scripts/verify_ci_arch.sh
       - templates/recyclarr/**
       - tests/live_e2e_harness.py
       - .github/workflows/e2e-live-api.yml
@@ -39,7 +41,15 @@ permissions:
 
 jobs:
   e2e-live-bootstrap-and-sync:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
       E2E_ROOT: /tmp/bp-live-api
@@ -48,6 +58,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -151,6 +164,7 @@ jobs:
           } >> "$E2E_ROOT/.env"
           chmod 600 "$E2E_ROOT/.env"
           "${COMPOSE[@]}" up -d --no-deps recyclarr
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin sabnzbd radarr sonarr prowlarr recyclarr
           test -z "$(docker port recyclarr 2>/dev/null || true)"
           for i in $(seq 1 30); do
             if "${COMPOSE[@]}" exec -T recyclarr recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi

@@ -317,17 +317,19 @@ body {
 .e-desc .blockquote {
   border-left: 3px solid #4e5058;
   padding: 3px 0 3px 10px;
-  margin: 4px 0 2px 0;
+  margin: 8px 0 2px 0;
   color: #c9ced4;
 }
 .e-desc code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
   font-size: 12px;
+  line-height: 1;
   background: #1e1f22;
-  padding: 1px 5px;
+  padding: 2px 6px;
   border-radius: 3px;
   color: #f2f3f5;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
 }
 .e-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; margin-top: 10px; }
 .field.full { grid-column: 1 / -1; }

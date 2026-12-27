@@ -474,10 +474,7 @@ class TestLiveCards(unittest.TestCase):
         self.assertIn("2.00 GiB", emb["description"])
         self.assertNotIn("thumbnail", emb)
         field_names = [f["name"] for f in emb["fields"]]
-        self.assertIn("Stage", field_names)
-        self.assertIn("Progress", field_names)
-        self.assertIn("ETA", field_names)
-        self.assertIn("Format", field_names)
+        self.assertEqual(field_names, ["Stage", "ETA", "Format"])
         self.assertEqual(emb["color"], 0x22C5DC)
 
         fail_de = build_live_embed_payload(
@@ -491,7 +488,8 @@ class TestLiveCards(unittest.TestCase):
         self.assertEqual(femb["color"], 0xEF4444)
         self.assertIn("FEHLGESCHLAGEN", femb["author"]["name"])
         self.assertIn("> Import fehlgeschlagen.", femb["description"])
-        self.assertTrue(any(f["name"] == "Hinweis" and not f["inline"] for f in femb["fields"]))
+        self.assertEqual([f["name"] for f in femb["fields"]], ["Hinweis"])
+        self.assertFalse(femb["fields"][0]["inline"])
 
         # Status/event card and notify.build_payload share consistent structure + guard
         ev = build_event_card(

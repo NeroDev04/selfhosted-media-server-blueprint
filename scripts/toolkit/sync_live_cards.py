@@ -407,27 +407,29 @@ def build_live_embed_payload(
     meta_parts: list[str] = []
     if size_mb > 0:
         meta_parts.append(f"{lbl_size}: **{format_size_mb(size_mb)}**")
-    if quality:
-        meta_parts.append(f"**{sanitize_text(quality)[:64]}**")
     if meta_parts:
         desc_lines.append("  ·  ".join(meta_parts))
 
     clean_detail = sanitize_text(detail)[:240]
     if clean_detail:
-        desc_lines.append("")
         desc_lines.append(f"> {clean_detail}")
 
-    fields: list[dict[str, Any]] = [
-        {"name": lbl_stage, "value": stage_display, "inline": True},
-        {"name": lbl_last if stage_key == "unknown" else lbl_prog, "value": pct_txt, "inline": True},
-    ]
-    if eta:
-        fields.append({"name": "ETA", "value": sanitize_text(eta)[:24], "inline": True})
-    if quality:
-        fields.append({"name": "Format", "value": sanitize_text(quality)[:64], "inline": True})
+    fields: list[dict[str, Any]] = []
     hint_msg = _ACTION_HINTS.get(eff_lang, _ACTION_HINTS["en"]).get(stage_key, "")
     if hint_msg:
+        # Error / unknown cards stay calm and focused: hero bar + blockquote + one clear action hint.
+        if stage_key == "unknown":
+            fields.append({"name": lbl_last, "value": pct_txt, "inline": True})
         fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
+    else:
+        # Keep inline metadata strictly <= 3 balanced columns (zero orphan 4th row).
+        fields.append({"name": lbl_stage, "value": stage_display, "inline": True})
+        if eta:
+            fields.append({"name": "ETA", "value": sanitize_text(eta)[:24], "inline": True})
+        else:
+            fields.append({"name": lbl_prog, "value": pct_txt, "inline": True})
+        if quality:
+            fields.append({"name": "Format", "value": sanitize_text(quality)[:64], "inline": True})
 
     embed: dict[str, Any] = {
         "author": {"name": eyebrow[:256]},

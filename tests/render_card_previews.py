@@ -51,16 +51,13 @@ LOCAL_POSTER_DATA_URI = "data:image/svg+xml;base64," + base64.b64encode(_POSTER_
 
 def _load_toolkit_from_git(ref: str, tmp_dir: Path) -> tuple[Any, Any]:
     """Load real historical sync_cards.py & sync_live_cards.py from a git ref."""
-    pkg_dir = tmp_dir / "before_pkg"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("__init__.py", "http_client.py", "sync_cards.py", "sync_live_cards.py"):
-        out = subprocess.check_output(["git", "show", f"{ref}:scripts/toolkit/{name}"], cwd=str(REPO_ROOT))
-        (pkg_dir / name).write_bytes(out)
-    # Also copy sync_naming.py if imported by historical sync_live_cards.py
-    for opt_name in ("sync_naming.py",):
-        p = subprocess.run(["git", "show", f"{ref}:scripts/toolkit/{opt_name}"], cwd=str(REPO_ROOT), capture_output=True)
-        if p.returncode == 0:
-            (pkg_dir / opt_name).write_bytes(p.stdout)
+    import io
+    import tarfile
+
+    raw_tar = subprocess.check_output(["git", "archive", ref, "scripts/toolkit"], cwd=str(REPO_ROOT))
+    with tarfile.open(fileobj=io.BytesIO(raw_tar)) as tf:
+        tf.extractall(path=tmp_dir, filter="data")
+    pkg_dir = tmp_dir / "scripts" / "toolkit"
 
     pkg_name = "_bp_before_toolkit"
     pkg = types.ModuleType(pkg_name)
@@ -75,9 +72,6 @@ def _load_toolkit_from_git(ref: str, tmp_dir: Path) -> tuple[Any, Any]:
         spec.loader.exec_module(mod)
         return mod
 
-    _load("http_client")
-    if (pkg_dir / "sync_naming.py").exists():
-        _load("sync_naming")
     sc = _load("sync_cards")
     slc = _load("sync_live_cards")
     return sc, slc

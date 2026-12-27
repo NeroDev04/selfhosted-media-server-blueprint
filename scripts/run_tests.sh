@@ -41,6 +41,7 @@ python3 -m py_compile \
     scripts/media_audit.py \
     scripts/media_integrity_guard.py \
     scripts/media_sync.py \
+    scripts/recyclarr_presets.py \
     scripts/sab_integrity_hook.py \
     scripts/season_quarantine.py \
     scripts/setup_wizard.py \

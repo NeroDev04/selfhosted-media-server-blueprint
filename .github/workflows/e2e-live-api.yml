@@ -8,6 +8,7 @@ on:
       - docker-compose.yml
       - compose/**
       - scripts/bootstrap_stack.py
+      - scripts/recyclarr_presets.py
       - scripts/jellyfin_config.py
       - scripts/media_sync.py
       - scripts/season_quarantine.py
@@ -22,6 +23,7 @@ on:
       - docker-compose.yml
       - compose/**
       - scripts/bootstrap_stack.py
+      - scripts/recyclarr_presets.py
       - scripts/jellyfin_config.py
       - scripts/media_sync.py
       - scripts/season_quarantine.py
@@ -116,24 +118,32 @@ jobs:
       - name: Run live bootstrap_stack.py and media-sync harness (no secret echo)
         run: python3 tests/live_e2e_harness.py
 
-      - name: Probe Recyclarr v9.1.0 neutral starter profile sync against disposable Radarr
+      - name: Probe Recyclarr v9.1.0 generated TRaSH reference preview against live Radarr & Sonarr
         run: |
           RADARR_KEY="$(python3 -c 'import xml.etree.ElementTree as ET, sys; print(ET.parse(sys.argv[1]).getroot().find("ApiKey").text.strip())' "$E2E_ROOT/config/radarr/config.xml")"
+          SONARR_KEY="$(python3 -c 'import xml.etree.ElementTree as ET, sys; print(ET.parse(sys.argv[1]).getroot().find("ApiKey").text.strip())' "$E2E_ROOT/config/sonarr/config.xml")"
           echo "::add-mask::${RADARR_KEY}"
+          echo "::add-mask::${SONARR_KEY}"
           mkdir -p "$E2E_ROOT/config/recyclarr"
-          cp templates/recyclarr/radarr-hd-bluray-web.yml.example "$E2E_ROOT/config/recyclarr/recyclarr.yml"
+          OUT_YML="$E2E_ROOT/config/recyclarr/recyclarr.yml"
+          PLAN_SHA="$(python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 1080p --storage-tier balanced --output "$OUT_YML" --dry-run --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_sha256"])')"
+          python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 1080p --storage-tier balanced --output "$OUT_YML" --apply --confirm-plan "$PLAN_SHA" --json >/dev/null
+          test "$(stat -c '%a' "$OUT_YML")" = "600"
           set +e
           OUT="$(docker run --rm --user "$(id -u):$(id -g)" \
             --network "$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' radarr)" \
             -v "$E2E_ROOT/config/recyclarr:/config" \
             -e "RADARR_API_KEY=${RADARR_KEY}" \
+            -e "SONARR_API_KEY=${SONARR_KEY}" \
             ghcr.io/recyclarr/recyclarr:9.1.0 \
-            recyclarr sync --preview 2>&1)"
+            sh -c 'recyclarr serve --log warn >/tmp/srv.log 2>&1 & P=$!; i=0; while [ "$i" -lt 30 ]; do if recyclarr list quality-profiles radarr >/dev/null 2>&1; then break; fi; i=$((i+1)); sleep 1; done; recyclarr sync --preview; RC=$?; kill $P 2>/dev/null; wait $P 2>/dev/null || true; exit $RC' 2>&1)"
           RC=$?
           set -e
           SAFE_OUT="${OUT//${RADARR_KEY}/***}"
+          SAFE_OUT="${SAFE_OUT//${SONARR_KEY}/***}"
           echo "RECYCLARR_SYNC_PREVIEW_EXIT=${RC}"
-          echo "$SAFE_OUT" | tail -n 30
+          echo "$SAFE_OUT" | tail -n 35
+          test "$RC" -eq 0
 
       - name: Teardown isolated live API stack
         if: always()

@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Optional local API bootstrap helper for Self-Hosted Media Server Blueprint.
+"""Optional idempotent local API bootstrap helper (v2) for Self-Hosted Media Server Blueprint.
 
-Automates repetitive post-start wiring using API keys you already placed
-LOCALLY in .env:
+Automates repetitive post-start wiring strictly for selected Compose profiles:
   - Radarr / Sonarr root folders (/data/media/movies, /data/media/tv)
   - Protection tags (e.g. keep, favorite, protected)
-  - SABnzbd download client link (NO Usenet server or indexer configuration!)
+  - SABnzbd download client link (NO Usenet servers or indexers!)
   - Jellyfin notification connection for library refreshes on import
+  - Prowlarr -> Radarr / Sonarr app connections (NO indexers or trackers!)
+  - Honest guided next steps for Seerr & Bazarr (no unverified auto-mutations)
 
 Safety guarantees:
   - Dry-run by default (reads state and outputs planned actions only).
-  - Mutating POST calls require explicit --apply.
-  - Never echoes, logs, or writes API keys, passwords, or tokens.
-  - Never configures indexers, Usenet servers, or public access.
-  - Idempotent: existing root folders, tags, clients, and connections are skipped.
+  - Non-interactive --apply requires explicit --yes (interactive TTY asks y/N, default NO).
+  - Optional --discover-keys (default OFF) reads service-generated API keys strictly
+    inside an explicitly selected CONFIG_DIR with full O_NOFOLLOW path-chain checks,
+    regular-file/ownership/permission/size checks, and DTD/entity-rejected XML parsing.
+  - Existing manual .env / environment keys ALWAYS win and are never rotated/overwritten.
+  - Zero secret values printed, logged, or returned in JSON/state/plan/CLI argv.
+  - No HTTP redirects (allow_redirects=False), no external hosts/SSRF, no shell calls.
+  - Refuses to run when the installer recovery journal reports install_in_progress=true.
+  - Never configures indexers, Usenet servers, passwords, auth toggles, or public access.
+  - Idempotent: existing root folders, tags, clients, notifications, and apps are skipped.
   - Per-service failure isolation: errors in one app do not crash checks for others.
 """
 
@@ -23,21 +30,90 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import sys
 from typing import Any
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from toolkit import installer_core as ic  # noqa: E402
 from toolkit.http_client import HttpClient, sanitize_text  # noqa: E402
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+INTERNAL_SERVICE_HOSTS = frozenset({"radarr", "sonarr", "prowlarr", "sabnzbd", "jellyfin", "seerr", "bazarr"})
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
+VALID_API_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+UNSAFE_XML_DTD_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+UNSAFE_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+DEFAULT_RADARR_CATEGORIES = [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060]
+DEFAULT_SONARR_CATEGORIES = [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5090]
+
+KEY_FILE_SPECS: dict[str, tuple[str, str, str, str]] = {
+    # env_key: (subdir, filename, kind, service)
+    "RADARR_API_KEY": ("radarr", "config.xml", "xml", "radarr"),
+    "SONARR_API_KEY": ("sonarr", "config.xml", "xml", "sonarr"),
+    "PROWLARR_API_KEY": ("prowlarr", "config.xml", "xml", "prowlarr"),
+    "SABNZBD_API_KEY": ("sabnzbd", "sabnzbd.ini", "ini", "sabnzbd"),
+}
+
+_MESSAGES: dict[str, dict[str, str]] = {
+    "en": {
+        "title": "=== Blueprint Local API Bootstrap (v2) ===",
+        "mode_dry": "Mode:             DRY-RUN (no changes applied)",
+        "mode_apply": "Mode:             APPLY",
+        "discovered": "Discovered keys:  {count} local key name(s) kept strictly in memory (values hidden)",
+        "saved_env": "Saved to .env:    {count} newly discovered key(s) written (mode 0600, existing untouched)",
+        "actions": "\nActions:",
+        "warnings": "\nWarnings:",
+        "errors": "\nErrors:",
+        "next_steps": "\nNext Steps:",
+        "confirm_apply": "Apply the planned local API links above? [y/N]: ",
+        "aborted": "Aborted. No API changes were made.",
+        "err_yes": "Non-interactive --apply requires --yes after reviewing --dry-run output.",
+        "err_recovery": "Blocked: installer recovery journal reports incomplete/invalid state. Run `python3 scripts/install.py --doctor` first.",
+        "seerr_manual": "Seerr requires personal owner sign-in via Jellyfin first; complete the Seerr wizard locally and add Radarr/Sonarr there (no automated mutation performed).",
+        "bazarr_manual": "Bazarr API auto-wiring is intentionally left manual (not covered by live CI mutation verification); link Radarr/Sonarr inside Bazarr locally.",
+        "jellyfin_manual": "Jellyfin API key missing: finish Jellyfin's personal first-run wizard and create an API key locally in Dashboard -> API Keys (or pass JELLYFIN_API_KEY in .env).",
+        "prowlarr_indexers_note": "Zero indexers or Usenet servers are configured automatically; add only your own authorized sources locally.",
+    },
+    "de": {
+        "title": "=== Blueprint Lokale API-Verdrahtung (v2) ===",
+        "mode_dry": "Modus:            DRY-RUN (keine Änderungen angewandt)",
+        "mode_apply": "Modus:            APPLY",
+        "discovered": "Erkannte Keys:    {count} lokaler Key-Name(n) nur im Prozessspeicher (Werte verborgen)",
+        "saved_env": "In .env gesich.:  {count} neu erkannte(r) Key(s) geschrieben (Modus 0600, bestehende unverändert)",
+        "actions": "\nAktionen:",
+        "warnings": "\nWarnungen:",
+        "errors": "\nFehler:",
+        "next_steps": "\nNächste Schritte:",
+        "confirm_apply": "Geplante lokale API-Verknüpfungen jetzt anwenden? [j/N]: ",
+        "aborted": "Abgebrochen. Keine API-Änderungen vorgenommen.",
+        "err_yes": "Nicht-interaktives --apply erfordert --yes nach Prüfung der --dry-run-Ausgabe.",
+        "err_recovery": "Blockiert: Installer-Recovery-Journal meldet unvollständigen/ungültigen Zustand. Zuerst `python3 scripts/install.py --doctor` ausführen.",
+        "seerr_manual": "Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin; Wizard lokal abschließen und Radarr/Sonarr dort eintragen (keine automatische Mutation).",
+        "bazarr_manual": "Bazarr-API-Verdrahtung bleibt bewusst manuell (nicht durch Live-CI-Mutation verifiziert); Radarr/Sonarr lokal in Bazarr verbinden.",
+        "jellyfin_manual": "Jellyfin-API-Key fehlt: persönlichen First-Run-Wizard abschließen und API-Key lokal unter Dashboard -> API-Schlüssel anlegen (oder JELLYFIN_API_KEY in .env eintragen).",
+        "prowlarr_indexers_note": "Es werden null Indexer oder Usenet-Server automatisch angelegt; nur eigene autorisierte Quellen lokal ergänzen.",
+    },
+}
+
+
+def _msg(key: str, lang: str = "en", **kwargs: Any) -> str:
+    table = _MESSAGES.get(lang, _MESSAGES["en"])
+    tpl = table.get(key, _MESSAGES["en"].get(key, key))
+    return tpl.format(**kwargs) if kwargs else tpl
 
 
 def load_env_file(path: Path) -> dict[str, str]:
     """Read key=value entries from a local .env file without modifying os.environ."""
     values: dict[str, str] = {}
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return values
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -58,6 +134,215 @@ def _parse_host_port(url: str, default_host: str, default_port: int) -> tuple[st
     host = parsed.hostname or default_host
     port = parsed.port or (443 if use_ssl else default_port)
     return host, port, use_ssl
+
+
+def _validate_service_url(url: str, *, use_loopback: bool, label: str) -> str:
+    """Validate URL strictly against local loopback or known internal Docker service names."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError(f"{label}: URL is empty.")
+    if UNSAFE_URL_CTRL_RE.search(raw):
+        raise ValueError(f"{label}: URL contains control characters.")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"{label}: unsupported URL scheme {parsed.scheme!r} (only http/https allowed).")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{label}: embedded credentials in URL are forbidden.")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{label}: query strings and fragments in base service URLs are forbidden.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"{label}: URL missing hostname.")
+    if use_loopback and host not in LOOPBACK_HOSTS:
+        raise ValueError(f"{label}: host {host!r} rejected (loopback-only mode requires 127.0.0.1/::1/localhost).")
+    if not use_loopback and host not in (LOOPBACK_HOSTS | INTERNAL_SERVICE_HOSTS):
+        raise ValueError(f"{label}: host {host!r} rejected (only loopback or known internal service hosts allowed).")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError(f"{label}: invalid port.")
+    return raw.rstrip("/")
+
+
+def _open_nofollow_regular(config_dir: Path, subdir: str, filename: str, *, max_bytes: int) -> tuple[bytes | None, str]:
+    """Walk config_dir/subdir/filename with O_NOFOLLOW on every segment and verify ownership/mode/size."""
+    if not subdir or not filename or ".." in Path(subdir).parts or "/" in filename or ".." in Path(filename).parts:
+        return None, f"unsafe relative config path rejected ({subdir}/{filename})"
+    if not config_dir.is_absolute():
+        return None, f"CONFIG_DIR must be absolute for key discovery: {config_dir}"
+    if config_dir.is_symlink():
+        return None, f"CONFIG_DIR is a symlink (refused): {config_dir}"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    base_fd = -1
+    sub_fd = -1
+    file_fd = -1
+    try:
+        # Walk every path component from root to config_dir with O_NOFOLLOW to block symlinked parents.
+        parts = config_dir.parts
+        if not parts or parts[0] != os.sep:
+            return None, f"invalid CONFIG_DIR path: {config_dir}"
+        cur_fd = os.open(os.sep, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in parts[1:]:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    os.close(cur_fd)
+                    return None, f"traversal segment rejected in CONFIG_DIR: {config_dir}"
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            base_fd = cur_fd
+        except OSError:
+            os.close(cur_fd)
+            return None, f"symlink or unreadable directory in CONFIG_DIR path ({subdir}/{filename})"
+
+        try:
+            sub_fd = os.open(subdir, dir_flags, dir_fd=base_fd)
+        except FileNotFoundError:
+            return None, ""
+        except OSError:
+            return None, f"refused symlink or unreadable directory: {subdir}"
+
+        try:
+            file_fd = os.open(filename, file_flags, dir_fd=sub_fd)
+        except FileNotFoundError:
+            return None, ""
+        except OSError:
+            return None, f"refused symlink or unreadable file: {subdir}/{filename}"
+
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"not a regular file: {subdir}/{filename}"
+        uid = os.geteuid()
+        if st.st_uid not in (uid, 0):
+            return None, f"unexpected owner uid={st.st_uid} (expected {uid} or 0): {subdir}/{filename}"
+        if st.st_mode & 0o002:
+            return None, f"world-writable file refused: {subdir}/{filename}"
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None, f"file size out of bounds ({st.st_size} bytes): {subdir}/{filename}"
+
+        with os.fdopen(file_fd, "rb") as fh:
+            file_fd = -1
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None, f"file exceeded max size limit: {subdir}/{filename}"
+        return data, ""
+    finally:
+        for fd in (file_fd, sub_fd, base_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _extract_xml_apikey(raw: bytes) -> tuple[str, str]:
+    """Parse *arr config.xml safely (reject DTD/external entities)."""
+    if UNSAFE_XML_DTD_RE.search(raw):
+        return "", "XML DTD or ENTITY declarations are forbidden"
+    try:
+        text = raw.decode("utf-8")
+        root = ET.fromstring(text)
+    except (UnicodeDecodeError, ET.ParseError) as exc:
+        return "", f"invalid XML ({type(exc).__name__})"
+    if root.tag != "Config":
+        return "", f"unexpected XML root tag <{root.tag}>"
+    node = root.find("ApiKey")
+    val = (node.text or "").strip() if node is not None else ""
+    if not val:
+        return "", "missing <ApiKey>"
+    if not VALID_API_KEY_RE.fullmatch(val):
+        return "", "API key format rejected"
+    return val, ""
+
+
+def _extract_sab_apikey(raw: bytes) -> tuple[str, str]:
+    """Parse api_key from sabnzbd.ini safely."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", "invalid UTF-8 in sabnzbd.ini"
+    m = re.search(r"^\s*api_key\s*=\s*([^\s]+)\s*$", text, re.MULTILINE)
+    if not m:
+        return "", "missing api_key"
+    val = m.group(1).strip().strip('"').strip("'")
+    if not VALID_API_KEY_RE.fullmatch(val):
+        return "", "SABnzbd API key format rejected"
+    return val, ""
+
+
+def discover_local_api_keys(
+    config_dir: Path,
+    *,
+    services: set[str],
+    authorized_root: Path | None = None,
+    max_bytes: int = MAX_CONFIG_FILE_BYTES,
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Safely discover service-generated API keys strictly under config_dir (never returns values in warnings)."""
+    discovered: dict[str, str] = {}
+    discovered_names: list[str] = []
+    warnings: list[str] = []
+
+    if not config_dir.is_absolute():
+        return discovered, discovered_names, [f"CONFIG_DIR must be absolute for key discovery: {config_dir}"]
+    if config_dir.is_symlink():
+        return discovered, discovered_names, [f"Refused symlink CONFIG_DIR: {config_dir}"]
+    if authorized_root is not None:
+        try:
+            config_dir.resolve(strict=False).relative_to(authorized_root.resolve(strict=False))
+        except ValueError:
+            return discovered, discovered_names, [
+                f"CONFIG_DIR {config_dir} is outside authorized root {authorized_root}; key discovery refused."
+            ]
+
+    for env_key, (subdir, filename, kind, svc) in KEY_FILE_SPECS.items():
+        if svc not in services:
+            continue
+        raw, err = _open_nofollow_regular(config_dir, subdir, filename, max_bytes=max_bytes)
+        if err:
+            warnings.append(err)
+            continue
+        if raw is None:
+            continue
+        val, parse_err = _extract_xml_apikey(raw) if kind == "xml" else _extract_sab_apikey(raw)
+        if parse_err:
+            warnings.append(f"{subdir}/{filename}: {parse_err}")
+            continue
+        discovered[env_key] = val
+        discovered_names.append(env_key)
+
+    return discovered, discovered_names, warnings
+
+
+def save_discovered_keys_to_env(
+    env_path: Path,
+    discovered: dict[str, str],
+    existing_env: dict[str, str],
+) -> list[str]:
+    """Write ONLY newly discovered empty keys into an existing/new 0600 .env (never overwrites non-empty keys)."""
+    if env_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink .env: {env_path}")
+    to_add = {k: v for k, v in discovered.items() if v and not existing_env.get(k, "").strip()}
+    if not to_add:
+        return []
+    base = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
+    lines = base.splitlines()
+    remaining = dict(to_add)
+    out_lines: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, v = stripped.split("=", 1)
+            ck = k.strip()
+            cv = v.strip().strip('"').strip("'")
+            if ck in remaining and not cv:
+                out_lines.append(f"{ck}={remaining.pop(ck)}")
+                continue
+        out_lines.append(raw)
+    for k in sorted(remaining):
+        out_lines.append(f"{k}={remaining[k]}")
+    ic._atomic_write_private(env_path, "\n".join(out_lines) + "\n")
+    return sorted(to_add)
 
 
 def _arr_fields(mapping: dict[str, Any]) -> list[dict[str, Any]]:
@@ -137,6 +422,36 @@ def _build_jellyfin_payload(
     }
 
 
+def _build_prowlarr_app_payload(
+    *,
+    target_app: str,
+    prowlarr_internal_url: str,
+    target_internal_url: str,
+    target_api_key: str,
+    app_profile_id: int,
+) -> dict[str, Any]:
+    is_radarr = target_app == "radarr"
+    impl = "Radarr" if is_radarr else "Sonarr"
+    cats = DEFAULT_RADARR_CATEGORIES if is_radarr else DEFAULT_SONARR_CATEGORIES
+    return {
+        "name": impl,
+        "syncLevel": "fullSync",
+        "enable": True,
+        "appProfileId": app_profile_id,
+        "implementation": impl,
+        "configContract": f"{impl}Settings",
+        "fields": _arr_fields(
+            {
+                "prowlarrUrl": prowlarr_internal_url,
+                "baseUrl": target_internal_url,
+                "apiKey": target_api_key,
+                "syncCategories": cats,
+            }
+        ),
+        "tags": [],
+    }
+
+
 def _plan_and_apply_arr(
     *,
     app: str,
@@ -165,7 +480,15 @@ def _plan_and_apply_arr(
         actions.append(entry)
 
     def _get_list(path: str, label: str) -> list[dict[str, Any]] | None:
-        st, body, err = client.request("GET", f"{base}{path}", headers=headers, timeout=timeout, service=app, max_retries=0)
+        st, body, err = client.request(
+            "GET",
+            f"{base}{path}",
+            headers=headers,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
+        )
         if err is not None or st is None or st >= 400 or not isinstance(body, list):
             errors.append(f"{app}: failed reading {label} ({sanitize_text(err or f'HTTP {st}')})")
             return None
@@ -176,7 +499,14 @@ def _plan_and_apply_arr(
             _record(kind, target, "planned")
             return
         st, _, err = client.request(
-            "POST", f"{base}{path}", headers=headers, data=payload, timeout=timeout, service=app, max_retries=0
+            "POST",
+            f"{base}{path}",
+            headers=headers,
+            data=payload,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
         )
         if err is not None or st is None or st >= 400:
             msg = sanitize_text(err or f"HTTP {st}")
@@ -256,6 +586,119 @@ def _plan_and_apply_arr(
     return actions, errors
 
 
+def _plan_and_apply_prowlarr(
+    *,
+    base_url: str,
+    api_key: str,
+    prowlarr_internal_url: str,
+    targets: list[tuple[str, str, str]],
+    apply: bool,
+    client: HttpClient,
+    timeout: float = 8.0,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Register Radarr/Sonarr app links inside Prowlarr (strictly ZERO indexers)."""
+    actions: list[dict[str, Any]] = []
+    errors: list[str] = []
+    base = base_url.rstrip("/")
+    headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
+
+    def _record(target: str, status: str, detail: str = "") -> None:
+        entry: dict[str, Any] = {"service": "prowlarr", "kind": "application", "target": target, "status": status}
+        if detail:
+            entry["detail"] = sanitize_text(detail)
+        actions.append(entry)
+
+    st, apps, err = client.request(
+        "GET",
+        f"{base}/api/v1/applications",
+        headers=headers,
+        timeout=timeout,
+        service="prowlarr",
+        max_retries=0,
+        allow_redirects=False,
+    )
+    if err is not None or st is None or st >= 400 or not isinstance(apps, list):
+        errors.append(f"prowlarr: failed reading applications ({sanitize_text(err or f'HTTP {st}')})")
+        return actions, errors
+
+    # Resolve real default appProfileId instead of assuming a hardcoded value.
+    app_profile_id = 1
+    p_st, profiles, p_err = client.request(
+        "GET",
+        f"{base}/api/v1/appprofile",
+        headers=headers,
+        timeout=timeout,
+        service="prowlarr",
+        max_retries=0,
+        allow_redirects=False,
+    )
+    if p_err is None and p_st == 200 and isinstance(profiles, list):
+        first_id = next(
+            (int(p["id"]) for p in profiles if isinstance(p, dict) and isinstance(p.get("id"), int)),
+            None,
+        )
+        if first_id is not None:
+            app_profile_id = first_id
+
+    for target_app, target_internal_url, target_key in targets:
+        display_name = "Radarr" if target_app == "radarr" else "Sonarr"
+        exists = any(
+            isinstance(a, dict)
+            and (
+                str(a.get("implementation", "")).lower() == target_app
+                or str(a.get("name", "")).lower() == target_app
+            )
+            for a in apps
+        )
+        if exists:
+            _record(display_name, "exists")
+            continue
+        if not target_key:
+            _record(display_name, "skipped", f"{target_app.upper()}_API_KEY not set")
+            continue
+        if not apply:
+            _record(display_name, "planned")
+            continue
+        payload = _build_prowlarr_app_payload(
+            target_app=target_app,
+            prowlarr_internal_url=prowlarr_internal_url,
+            target_internal_url=target_internal_url,
+            target_api_key=target_key,
+            app_profile_id=app_profile_id,
+        )
+        st_p, _, err_p = client.request(
+            "POST",
+            f"{base}/api/v1/applications",
+            headers=headers,
+            data=payload,
+            timeout=timeout,
+            service="prowlarr",
+            max_retries=0,
+            allow_redirects=False,
+        )
+        if err_p is not None or st_p is None or st_p >= 400:
+            msg = sanitize_text(err_p or f"HTTP {st_p}")
+            errors.append(f"prowlarr: failed creating application '{display_name}' ({msg})")
+            _record(display_name, "error", msg)
+        else:
+            _record(display_name, "created")
+
+    return actions, errors
+
+
+def _selected_services_from_profiles(profiles: set[str] | None) -> set[str] | None:
+    if profiles is None:
+        return None
+    svcs: set[str] = {"jellyfin"}
+    if "media-management" in profiles:
+        svcs.update({"radarr", "sonarr", "bazarr"})
+    if "usenet" in profiles:
+        svcs.update({"prowlarr", "sabnzbd"})
+    if "requests" in profiles:
+        svcs.add("seerr")
+    return svcs
+
+
 def run_bootstrap(
     env: dict[str, str],
     *,
@@ -267,33 +710,82 @@ def run_bootstrap(
     tags: list[str] | None = None,
     use_loopback: bool = False,
     http_client: HttpClient | None = None,
+    profiles: set[str] | None = None,
+    discover_keys: bool = False,
+    config_dir: Path | None = None,
+    authorized_config_root: Path | None = None,
+    save_discovered_env: bool = False,
+    env_file_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect or apply idempotent local API wiring across configured ARR apps."""
-    client = http_client or HttpClient(user_agent="mediaserver-bootstrap/1.0")
+    """Inspect or apply idempotent local API wiring across configured/selected services."""
+    client = http_client or HttpClient(user_agent="mediaserver-bootstrap/2.0")
     tag_list = tags if tags is not None else ["keep", "favorite", "protected"]
+    selected_services = _selected_services_from_profiles(profiles)
 
     def _val(key: str) -> str:
         return (os.getenv(key) or env.get(key) or "").strip()
 
-    def _app_url(key: str, port: int) -> str:
-        return f"http://127.0.0.1:{port}" if use_loopback else _val(key)
+    def _svc_enabled(name: str) -> bool:
+        return selected_services is None or name in selected_services
 
-    sab_url = _val("SABNZBD_URL") or "http://sabnzbd:8080"
-    sab_key = _val("SABNZBD_API_KEY")
-    jf_url = _val("JELLYFIN_URL") or "http://jellyfin:8096"
-    jf_key = _val("JELLYFIN_API_KEY")
+    # Optional explicit local key discovery (manual .env/environment keys always win!)
+    discovered_names: list[str] = []
+    discovered_values: dict[str, str] = {}
+    warnings: list[str] = []
+    saved_env_keys: list[str] = []
+    if discover_keys:
+        if config_dir is None:
+            raw_cd = _val("CONFIG_DIR")
+            config_dir = Path(raw_cd) if raw_cd else None
+        if config_dir is None:
+            warnings.append("Key discovery requested, but no CONFIG_DIR was provided.")
+        else:
+            discover_targets = selected_services if selected_services is not None else {"radarr", "sonarr", "prowlarr", "sabnzbd"}
+            raw_disc, _raw_names, disc_warns = discover_local_api_keys(
+                config_dir,
+                services=discover_targets,
+                authorized_root=authorized_config_root,
+            )
+            warnings.extend(disc_warns)
+            for k, v in raw_disc.items():
+                if not _val(k):
+                    discovered_values[k] = v
+                    discovered_names.append(k)
+
+    def _key(key_name: str) -> str:
+        return _val(key_name) or discovered_values.get(key_name, "")
+
+    def _app_url(key_prefix: str, default_host: str, port: int) -> str:
+        if use_loopback:
+            return f"http://127.0.0.1:{port}"
+        return _val(f"{key_prefix}_URL") or f"http://{default_host}:{port}"
 
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
     configured: list[str] = []
+    next_steps: list[str] = []
 
-    for app, key_prefix, default_port, root_path, category in (
-        ("radarr", "RADARR", 7878, movies_root, movies_category),
-        ("sonarr", "SONARR", 8989, tv_root, tv_category),
+    sab_url = _val("SABNZBD_URL") or "http://sabnzbd:8080"
+    sab_key = _key("SABNZBD_API_KEY") if _svc_enabled("sabnzbd") else ""
+    jf_url = _val("JELLYFIN_URL") or "http://jellyfin:8096"
+    jf_key = _key("JELLYFIN_API_KEY") if _svc_enabled("jellyfin") else ""
+
+    if not jf_key and (_svc_enabled("radarr") or _svc_enabled("sonarr")) and (_key("RADARR_API_KEY") or _key("SONARR_API_KEY")):
+        if profiles is not None:
+            next_steps.append(_msg("jellyfin_manual", "en"))
+
+    # 1. Radarr & Sonarr (existing v1 contract preserved)
+    radarr_key = _key("RADARR_API_KEY") if _svc_enabled("radarr") else ""
+    sonarr_key = _key("SONARR_API_KEY") if _svc_enabled("sonarr") else ""
+
+    for app, key_prefix, default_port, root_path, category, api_key in (
+        ("radarr", "RADARR", 7878, movies_root, movies_category, radarr_key),
+        ("sonarr", "SONARR", 8989, tv_root, tv_category, sonarr_key),
     ):
-        url = _app_url(f"{key_prefix}_URL", default_port)
-        api_key = _val(f"{key_prefix}_API_KEY")
-        if not (url and api_key):
+        if not _svc_enabled(app):
+            continue
+        raw_url = _app_url(key_prefix, app, default_port) if (use_loopback or _val(f"{key_prefix}_URL") or (profiles is not None and api_key)) else ""
+        if not (raw_url and api_key):
             actions.append(
                 {
                     "service": app,
@@ -303,6 +795,11 @@ def run_bootstrap(
                     "detail": f"{key_prefix}_URL or {key_prefix}_API_KEY not set",
                 }
             )
+            continue
+        try:
+            url = _validate_service_url(raw_url, use_loopback=use_loopback, label=app)
+        except ValueError as exc:
+            errors.append(str(exc))
             continue
         configured.append(app)
         try:
@@ -325,29 +822,204 @@ def run_bootstrap(
         except Exception as exc:  # isolate unexpected failure per app
             errors.append(f"{app}: {type(exc).__name__}")
 
+    # 2. Prowlarr -> Radarr / Sonarr app connections ONLY (ZERO indexers!)
+    prowlarr_key = _key("PROWLARR_API_KEY") if _svc_enabled("prowlarr") else ""
+    prowlarr_explicit = bool(prowlarr_key or _val("PROWLARR_URL") or (profiles is not None and "usenet" in profiles))
+    if _svc_enabled("prowlarr") and prowlarr_explicit:
+        raw_p_url = _app_url("PROWLARR", "prowlarr", 9696)
+        if not prowlarr_key:
+            actions.append(
+                {
+                    "service": "prowlarr",
+                    "kind": "service",
+                    "target": "prowlarr",
+                    "status": "skipped",
+                    "detail": "PROWLARR_API_KEY not set",
+                }
+            )
+        else:
+            try:
+                p_url = _validate_service_url(raw_p_url, use_loopback=use_loopback, label="prowlarr")
+            except ValueError as exc:
+                errors.append(str(exc))
+            else:
+                p_targets: list[tuple[str, str, str]] = []
+                if _svc_enabled("radarr"):
+                    p_targets.append(("radarr", "http://radarr:7878", radarr_key))
+                if _svc_enabled("sonarr"):
+                    p_targets.append(("sonarr", "http://sonarr:8989", sonarr_key))
+                if p_targets:
+                    configured.append("prowlarr")
+                    try:
+                        pa, pe = _plan_and_apply_prowlarr(
+                            base_url=p_url,
+                            api_key=prowlarr_key,
+                            prowlarr_internal_url="http://prowlarr:9696",
+                            targets=p_targets,
+                            apply=apply,
+                            client=client,
+                        )
+                        actions.extend(pa)
+                        errors.extend(pe)
+                        next_steps.append(_msg("prowlarr_indexers_note", "en"))
+                    except Exception as exc:
+                        errors.append(f"prowlarr: {type(exc).__name__}")
+
+    # 3. Seerr & Bazarr — honest manual steps only (zero unverified mutations!)
+    if profiles is not None and "requests" in profiles:
+        actions.append(
+            {
+                "service": "seerr",
+                "kind": "integration",
+                "target": "seerr",
+                "status": "manual_step_required",
+                "detail": _msg("seerr_manual", "en"),
+            }
+        )
+        next_steps.append(_msg("seerr_manual", "en"))
+    if profiles is not None and "media-management" in profiles:
+        actions.append(
+            {
+                "service": "bazarr",
+                "kind": "integration",
+                "target": "bazarr",
+                "status": "manual_step_required",
+                "detail": _msg("bazarr_manual", "en"),
+            }
+        )
+        next_steps.append(_msg("bazarr_manual", "en"))
+
+    # Optional explicit save of newly discovered keys into target 0600 .env
+    if apply and save_discovered_env and discovered_values and env_file_path is not None:
+        try:
+            saved_env_keys = save_discovered_keys_to_env(env_file_path, discovered_values, env)
+        except (OSError, ValueError) as exc:
+            errors.append(f"save_discovered_env: {sanitize_text(exc)}")
+
     return {
         "ok": len(errors) == 0,
         "dry_run": not apply,
         "configured_services": configured,
+        "discovered_key_names": sorted(discovered_names),
+        "saved_env_key_names": saved_env_keys,
         "actions": actions,
+        "warnings": warnings,
         "errors": errors,
+        "next_steps": next_steps,
     }
 
 
+def _localize_note(text: str, lang: str) -> str:
+    if lang != "de":
+        return text
+    for key in ("seerr_manual", "bazarr_manual", "jellyfin_manual", "prowlarr_indexers_note"):
+        if text == _MESSAGES["en"][key]:
+            return _MESSAGES["de"][key]
+    return text
+
+
+def _print_human_report(report: dict[str, Any], *, lang: str) -> None:
+    print(_msg("title", lang))
+    print(_msg("mode_dry" if report["dry_run"] else "mode_apply", lang))
+    if report.get("discovered_key_names"):
+        print(_msg("discovered", lang, count=len(report["discovered_key_names"])))
+    if report.get("saved_env_key_names"):
+        print(_msg("saved_env", lang, count=len(report["saved_env_key_names"])))
+    print(_msg("actions", lang))
+    for act in report.get("actions", []):
+        detail = f" — {_localize_note(act['detail'], lang)}" if act.get("detail") else ""
+        print(f"  - [{act['status']}] {act['service']} {act['kind']} {act['target']}{detail}")
+    if report.get("warnings"):
+        print(_msg("warnings", lang))
+        for w in report["warnings"]:
+            print(f"  [WARN] {w}")
+    if report.get("errors"):
+        print(_msg("errors", lang))
+        for e in report["errors"]:
+            print(f"  [ERROR] {e}", file=sys.stderr)
+    if report.get("next_steps"):
+        print(_msg("next_steps", lang))
+        for idx, step in enumerate(report["next_steps"], 1):
+            print(f"  {idx}. {_localize_note(step, lang)}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Optional local API bootstrap helper (dry-run by default).")
+    parser = argparse.ArgumentParser(description="Optional idempotent local API bootstrap helper v2 (dry-run by default).")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
+    parser.add_argument("--state-file", type=Path, default=None, help="Optional installer state JSON for profile scoping & recovery gate.")
+    parser.add_argument("--profiles", default=None, help="Optional comma-separated Compose profiles to scope API calls.")
     parser.add_argument("--dry-run", action="store_true", help="Inspect and print planned changes only (default).")
-    parser.add_argument("--apply", action="store_true", help="Apply missing root folders, tags, clients, and notifications.")
-    parser.add_argument("--loopback", action="store_true", help="Connect to Radarr/Sonarr on http://127.0.0.1:<port> from host.")
+    parser.add_argument("--apply", action="store_true", help="Apply missing local links (non-interactive requires --yes).")
+    parser.add_argument("--yes", "-y", action="store_true", help="Confirm non-interactive --apply.")
+    parser.add_argument("--loopback", action="store_true", help="Connect to services strictly on http://127.0.0.1:<port>.")
+    parser.add_argument("--discover-keys", action="store_true", help="Opt-in: safely read service-generated API keys under --config-dir (manual .env keys always win).")
+    parser.add_argument("--config-dir", type=Path, default=None, help="Explicit CONFIG_DIR for --discover-keys.")
+    parser.add_argument("--authorized-config-root", type=Path, default=None, help="Optional parent root boundary that --config-dir must reside within.")
+    parser.add_argument("--save-discovered-env", action="store_true", help="Opt-in with --apply: persist newly discovered empty keys into 0600 --env-file.")
     parser.add_argument("--movies-root", default="/data/media/movies")
     parser.add_argument("--tv-root", default="/data/media/tv")
     parser.add_argument("--movies-category", default="movies")
     parser.add_argument("--tv-category", default="tv")
     parser.add_argument("--tags", default="keep,favorite,protected", help="Comma-separated protection tags.")
+    parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
+    parser.add_argument("--human", action="store_true", help="Render human-readable summary instead of JSON.")
+    parser.add_argument("--json", action="store_true", help="Render canonical English JSON (default).")
     args = parser.parse_args(argv)
 
+    lang = args.lang
     apply_mode = bool(args.apply and not args.dry_run)
+
+    # Check installer recovery journal when --state-file is explicitly supplied.
+    state_profiles: set[str] | None = None
+    if args.state_file is not None:
+        state_path = args.state_file.resolve()
+        rec_info = ic.read_recovery_state(state_path)
+        rec_data = rec_info["data"] if rec_info["exists"] and not rec_info["corrupt"] and not rec_info["symlink"] else None
+        if rec_info["symlink"] or rec_info["corrupt"] or (rec_data and rec_data.get("install_in_progress")):
+            err = _msg("err_recovery", lang)
+            if args.human and not args.json:
+                print(err, file=sys.stderr)
+            else:
+                print(json.dumps({"ok": False, "dry_run": not apply_mode, "error": _msg("err_recovery", "en")}, indent=2))
+            return 2
+        if state_path.is_file() and not state_path.is_symlink():
+            try:
+                loaded_state = ic.load_config_file(state_path, ic.load_schema())
+                state_profiles = set(loaded_state.get("profiles") or [])
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                err = f"Invalid state file: {sanitize_text(type(exc).__name__)}"
+                print(json.dumps({"ok": False, "dry_run": not apply_mode, "error": err}, indent=2))
+                return 2
+
+    if args.profiles is not None:
+        profile_scope: set[str] | None = {p.strip() for p in args.profiles.split(",") if p.strip()}
+    else:
+        profile_scope = state_profiles
+
+    if args.env_file.is_symlink():
+        err = f"Refusing symlink .env path: {args.env_file}"
+        print(json.dumps({"ok": False, "dry_run": not apply_mode, "error": err}, indent=2))
+        return 2
+
+    if apply_mode and not args.yes:
+        if sys.stdin.isatty() and args.human:
+            try:
+                ans = input(_msg("confirm_apply", lang)).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print(_msg("aborted", lang))
+                return 0
+            valid_yes = ("y", "yes", "j", "ja") if lang == "de" else ("y", "yes")
+            if ans not in valid_yes:
+                print(_msg("aborted", lang))
+                return 0
+        else:
+            err = _msg("err_yes", lang)
+            if args.human and not args.json:
+                print(err, file=sys.stderr)
+            else:
+                print(json.dumps({"ok": False, "dry_run": True, "error": _msg("err_yes", "en")}, indent=2))
+            return 2
+
     env_vals = load_env_file(args.env_file)
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
     report = run_bootstrap(
@@ -359,8 +1031,17 @@ def main(argv: list[str] | None = None) -> int:
         tv_category=args.tv_category,
         tags=tags,
         use_loopback=args.loopback,
+        profiles=profile_scope,
+        discover_keys=bool(args.discover_keys),
+        config_dir=args.config_dir,
+        authorized_config_root=args.authorized_config_root,
+        save_discovered_env=bool(args.save_discovered_env),
+        env_file_path=args.env_file,
     )
-    print(json.dumps(report, indent=2))
+    if args.human and not args.json:
+        _print_human_report(report, lang=lang)
+    else:
+        print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
 

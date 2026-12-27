@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Etappe 1 (`#1` + `#7`) ist umgesetzt** und per synthetischer Unit-/Integrationstests sowie echtem `SIGKILL`-Crash-Recovery getestet. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Etappe 1 (`#1` + `#7`)** und **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
@@ -20,7 +20,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | Etappe | Punkte | Status | Ziel |
 | :--- | :--- | :--- | :--- |
 | **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | **Umgesetzt** | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
-| **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | Geplant | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`, Seerr→Jellyfin/`*arr`) mit **0 Indexern** |
+| **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(Seerr/Bazarr manuell)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
 | **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | Geplant | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | Geplant | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
 | **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | Geplant | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
@@ -54,7 +54,8 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Nach erfolgreichem Resume wird `install_in_progress` idempotent entfernt, ohne bestehende lokale Secrets zu überschreiben.
 
 ### #2 — Optionales idempotentes `scripts/bootstrap_stack.py` v2 *(Etappe 2)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (`--discover-keys` mit `O_NOFOLLOW`-Pfadprüfung, Besitz-/Rechte-/Größenlimit, XML ohne DTD/Entities, `allow_redirects=False`, SSRF-Host-Allowlist, Recovery-Journal-Gate, nicht-interaktives `--apply --yes`, Prowlarr→Radarr/Sonarr mit **0 Indexern**).
+- **Ehrliche Abgrenzung:** Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin, und Bazarr wird nicht durch Live-CI-Mutationen verifiziert — beide liefern bewusst nur ehrliche `manual_step_required`-Hinweise statt ungeprüfter Mutationen.
 - **Nutzen:** Schließt die Lücke zwischen „Container laufen“ und „Stack ist verknüpft und nutzbar“ durch optionale Dry-run-first-Verdrahtung: symlink-sichere lokale `config.xml`-Key-Erkennung (ohne Echo), Prowlarr→`*arr`-Registrierung und Seerr→Jellyfin/`*arr`-Verknüpfung — strikt mit **0 vordefinierten Indexern oder Usenet-Servern**.
 - **Aufwand:** Mittel
 - **Abhängigkeiten:** #1 (Readiness-Prüfung vor API-Aufrufen).

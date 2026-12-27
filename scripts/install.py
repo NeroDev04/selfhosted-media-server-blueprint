@@ -340,10 +340,45 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any]) -> int:
     print("\n=== Installation Configuration Saved ===")
     for act in res["actions_taken"]:
         print(f"  - {act}")
+
+    wants_start = bool(args.start_stack)
+    if not wants_start:
+        wants_start = _ask_yes_no(
+            "\nOptional: start the selected Docker Compose stack now (only selected profiles/overlays)?",
+            default=False,
+        )
+    if wants_start:
+        start_res = ic.start_stack(
+            res["plan"],
+            env_output=args.env_output.resolve(),
+            repo_root=REPO_ROOT,
+            dry_run=False,
+            start_requested=True,
+        )
+        _print_start_result(start_res)
+        if not start_res["started"]:
+            return 1
+
     print("\n=== Manual Next Steps ===")
     for idx, step in enumerate(res["plan"]["manual_next_steps"], 1):
         print(f"  {idx}. {step}")
     return 0
+
+
+def _print_start_result(start_res: dict[str, Any]) -> None:
+    if start_res.get("started"):
+        print(f"\n[OK] Started selected stack: {start_res['compose_command_display']}")
+        return
+    if start_res.get("skipped"):
+        return
+    readiness = start_res.get("readiness") or {}
+    print("\n[ABORTED] Stack was NOT started.")
+    for blk in readiness.get("blockers", []):
+        print(f"  [BLOCK] {blk}")
+    for warn in readiness.get("warnings", []):
+        print(f"  [WARN]  {warn}")
+    if start_res.get("error"):
+        print(f"  [ERROR] {start_res['error']}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -368,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt in non-interactive --apply mode.")
     p.add_argument("--allow-overwrite", action="store_true", help="Allow updating an existing .env (creates 0600 backup and keeps secrets).")
     p.add_argument("--confirm-risky", action="store_true", help="Explicitly confirm risky/destructive/security-sensitive selections.")
+    p.add_argument("--start-stack", action="store_true", help="Separate opt-in (default NO): start ONLY the selected stack after --apply succeeds and readiness checks pass.")
 
     p.add_argument("--config-file", type=Path, default=None, help="Load configuration from a versioned JSON file (no secrets).")
     p.add_argument("--config-json", default=None, help="Inline configuration JSON string (no secrets).")
@@ -517,6 +553,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {msg}", file=sys.stderr)
         return 2
 
+    if args.start_stack and not args.apply:
+        msg = "--start-stack requires --apply --yes; refusing to start containers in dry-run mode."
+        if args.json:
+            print(json.dumps({"applied": False, "started": False, "error": msg}, indent=2))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 2
+
     res = ic.apply_plan(
         cfg,
         schema,
@@ -529,6 +573,22 @@ def main(argv: list[str] | None = None) -> int:
         confirm_risky=args.confirm_risky,
         run_host_setup=True,
     )
+    if args.apply and res["applied"] and args.start_stack:
+        res["start_result"] = ic.start_stack(
+            res["plan"],
+            env_output=args.env_output.resolve(),
+            repo_root=REPO_ROOT,
+            dry_run=False,
+            start_requested=True,
+        )
+    else:
+        res["start_result"] = ic.start_stack(
+            res["plan"],
+            env_output=args.env_output.resolve(),
+            repo_root=REPO_ROOT,
+            dry_run=not args.apply,
+            start_requested=False,
+        )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -541,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\n=== Applied ===")
             for act in res["actions_taken"]:
                 print(f"  - {act}")
+            _print_start_result(res["start_result"])
             print("\n=== Manual Next Steps ===")
             for idx, step in enumerate(res["plan"]["manual_next_steps"], 1):
                 print(f"  {idx}. {step}")
@@ -548,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     if not res["plan"]["validation"]["valid"]:
         return 2
     if args.apply and not res["applied"]:
+        return 1
+    if args.apply and args.start_stack and not res["start_result"]["started"]:
         return 1
     return 0
 

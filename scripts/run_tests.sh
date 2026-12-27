@@ -32,6 +32,7 @@ echo "==> [2/3] Python compilation checks..."
 python3 -m py_compile \
     scripts/container_update_report.py \
     scripts/host_maintenance.py \
+    scripts/install.py \
     scripts/cpu_thermal_limit.py \
     scripts/healthcheck.py \
     scripts/jellyfin_config.py \

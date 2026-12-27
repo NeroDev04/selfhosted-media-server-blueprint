@@ -1,0 +1,1312 @@
+{
+  "schema_version": "1.0.0",
+  "title": "Self-Hosted Media Server Blueprint Installer Schema",
+  "description": "Machine-readable, versioned configuration schema shared by the guided CLI installer and future web control panel. Contains zero secrets and zero invented features; every entry maps directly to docker-compose.yml, compose/*.yml, .env.example, and existing scripts.",
+  "secret_env_keys": [
+    "JELLYFIN_API_KEY",
+    "RADARR_API_KEY",
+    "SONARR_API_KEY",
+    "SABNZBD_API_KEY",
+    "SEERR_API_KEY",
+    "NOTIFY_WEBHOOK_URL",
+    "BESZEL_AGENT_KEY",
+    "BESZEL_AGENT_TOKEN",
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "CODE_SERVER_PASSWORD"
+  ],
+  "categories": [
+    {
+      "id": "base",
+      "title": "Base Setup & Storage",
+      "description": "Core Jellyfin media server, timezone, filesystem paths, mount safety, and resource sizing."
+    },
+    {
+      "id": "media",
+      "title": "Media Management & Downloads",
+      "description": "Optional library managers, authorized Usenet downloaders, requests, retention UI, and profile sync."
+    },
+    {
+      "id": "hardware",
+      "title": "Hardware & Thermal Overlays",
+      "description": "Optional GPU transcoding overlays and Linux CPU thermal limiter."
+    },
+    {
+      "id": "integrity",
+      "title": "Integrity Protection & Hooks",
+      "description": "Optional lightweight EBML header/size checks, SABnzbd/ARR hooks, and optional ffprobe support."
+    },
+    {
+      "id": "automation",
+      "title": "Automation Daemon (media-sync)",
+      "description": "Optional proposal-only daemon and individually gated task loops (all disabled by default)."
+    },
+    {
+      "id": "notifications",
+      "title": "Notifications & Live Cards",
+      "description": "Optional webhook payload format, failure alert threshold, and live Discord progress cards."
+    },
+    {
+      "id": "storage_retention",
+      "title": "Storage Retention & Deletion",
+      "description": "Fail-closed storage thresholds, season quarantine, deletion sync, and irreversible auto-retention."
+    },
+    {
+      "id": "backups",
+      "title": "Backups & Off-Site Sync",
+      "description": "Local config/SQLite backup retention, .env inclusion, mirror guard, and optional rclone pruning."
+    },
+    {
+      "id": "maintenance",
+      "title": "Monitoring, Updates & Maintenance",
+      "description": "Read-only monitoring, notification-only update tracking, autoheal, and opt-in Docker prune flags."
+    },
+    {
+      "id": "remote_access",
+      "title": "Remote Access, Proxy & Tools",
+      "description": "Optional reverse proxy, outbound tunnels/VPN, and loopback browser IDE."
+    }
+  ],
+  "hardware_tiers": [
+    {
+      "id": "auto",
+      "title": "Auto-detect",
+      "description": "Chooses compact (<8 GiB RAM), balanced (8-24 GiB), or performance (>=24 GiB)."
+    },
+    {
+      "id": "compact",
+      "title": "Compact",
+      "description": "Conservative memory and CPU limits suited for low-RAM hosts (<8 GiB)."
+    },
+    {
+      "id": "balanced",
+      "title": "Balanced",
+      "description": "Default Compose resource limits suited for typical 8-24 GiB hosts."
+    },
+    {
+      "id": "performance",
+      "title": "Performance",
+      "description": "Higher memory and CPU limits suited for >=24 GiB hosts."
+    }
+  ],
+  "base_fields": [
+    {
+      "id": "timezone",
+      "env_key": "TIMEZONE",
+      "type": "string",
+      "title": "IANA Timezone",
+      "description": "Timezone used for container logs and scheduled jobs (for example UTC or Europe/Berlin).",
+      "default": "UTC",
+      "required": true
+    },
+    {
+      "id": "config_dir",
+      "env_key": "CONFIG_DIR",
+      "type": "path",
+      "title": "App Configuration Directory",
+      "description": "Persistent directory for app databases and settings (SSD recommended).",
+      "default": "./runtime/config",
+      "required": true
+    },
+    {
+      "id": "data_root",
+      "env_key": "DATA_ROOT",
+      "type": "path",
+      "title": "Data & State Root Directory",
+      "description": "Holds the mount canary parent directory and media-sync state file.",
+      "default": "./runtime/data",
+      "required": true
+    },
+    {
+      "id": "media_dir",
+      "env_key": "MEDIA_DIR",
+      "type": "path",
+      "title": "Media Library Directory",
+      "description": "Location of your own or lawfully authorized media library (mounted read-only in Jellyfin, Maintainerr, and media-sync).",
+      "default": "./runtime/media",
+      "required": true
+    },
+    {
+      "id": "transcode_dir",
+      "env_key": "TRANSCODE_DIR",
+      "type": "path",
+      "title": "Transcode Cache Directory",
+      "description": "Temporary scratch space for Jellyfin transcoding.",
+      "default": "./runtime/transcode",
+      "required": true
+    },
+    {
+      "id": "backup_dir",
+      "env_key": "BACKUP_DIR",
+      "type": "path",
+      "title": "Local Backup Directory",
+      "description": "Destination for SQLite-consistent config backup archives.",
+      "default": "./runtime/backups",
+      "required": true
+    },
+    {
+      "id": "mirror_dir",
+      "env_key": "MIRROR_DIR",
+      "type": "path",
+      "title": "Optional Backup Mirror Directory",
+      "description": "Optional second disk/NAS path for mirrored backups (leave empty to disable).",
+      "default": "",
+      "required": false
+    },
+    {
+      "id": "bind_address",
+      "env_key": "BIND_ADDRESS",
+      "type": "string",
+      "title": "Container Port Bind Address",
+      "description": "IP address published ports bind to. Keep 127.0.0.1 for safe loopback-only access unless behind your own firewall/TLS.",
+      "default": "127.0.0.1",
+      "required": true,
+      "security_sensitive": true
+    },
+    {
+      "id": "mount_guard_require_separate_device",
+      "env_key": "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE",
+      "type": "bool",
+      "title": "Require Separate Media Drive",
+      "description": "Refuses to start media containers if MEDIA_DIR shares a filesystem with DATA_ROOT/root. Disable only for single-disk setups.",
+      "default": true,
+      "required": true
+    },
+    {
+      "id": "tier",
+      "env_key": null,
+      "type": "enum",
+      "choices": ["auto", "compact", "balanced", "performance"],
+      "title": "Hardware Resource Tier",
+      "description": "Selects per-service memory and CPU limits from docker-compose.yml presets.",
+      "default": "auto",
+      "required": true
+    }
+  ],
+  "profiles": [
+    {
+      "id": "media-management",
+      "category": "media",
+      "title": "Media Management (Radarr, Sonarr, Bazarr)",
+      "description": "Library and subtitle managers with empty starter configs bound to loopback ports 7878, 8989, and 6767.",
+      "prerequisites": [
+        "Mount canary .mount_ok present on MEDIA_DIR when mount guard is enabled."
+      ],
+      "impact": "Grants read-write access to MEDIA_DIR and DATA_ROOT so Radarr/Sonarr/Bazarr can organize files locally.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["radarr", "sonarr", "bazarr"],
+      "ports": ["7878", "8989", "6767"],
+      "manual_steps": [
+        "Open each UI on 127.0.0.1, enable authentication, and set root folders under /data/media."
+      ]
+    },
+    {
+      "id": "usenet",
+      "category": "media",
+      "title": "Authorized Usenet Tools (SABnzbd, Prowlarr)",
+      "description": "Download client and indexer manager with zero preconfigured providers or indexers (loopback ports 8080, 9696).",
+      "prerequisites": [
+        "Your own authorized Usenet provider/indexers configured locally after startup.",
+        "Mount canary .mount_ok present on MEDIA_DIR when mount guard is enabled."
+      ],
+      "impact": "Grants SABnzbd read-write access to DATA_ROOT and MEDIA_DIR.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["sabnzbd", "prowlarr"],
+      "ports": ["8080", "9696"],
+      "manual_steps": [
+        "Configure authentication, download folders, and your own authorized sources locally in SABnzbd and Prowlarr."
+      ]
+    },
+    {
+      "id": "requests",
+      "category": "media",
+      "title": "Request Frontend (Seerr)",
+      "description": "Unpatched upstream Seerr request interface bound to loopback port 5055.",
+      "prerequisites": [
+        "Core Jellyfin service healthy."
+      ],
+      "impact": "Adds an optional web UI for media requests; no bundled credentials or third-party patches.",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["seerr"],
+      "ports": ["5055"],
+      "manual_steps": [
+        "Open http://127.0.0.1:5055 and connect it locally to Jellyfin and optional Radarr/Sonarr."
+      ]
+    },
+    {
+      "id": "retention",
+      "category": "storage_retention",
+      "title": "Retention Rules UI (Maintainerr)",
+      "description": "Optional Maintainerr rules engine bound to loopback port 6246 with read-only media mount.",
+      "prerequisites": [
+        "Core Jellyfin service healthy."
+      ],
+      "impact": "MEDIA_DIR stays read-only inside Maintainerr, but rules you later create can call Radarr/Sonarr APIs to delete media.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["maintainerr"],
+      "ports": ["6246"],
+      "manual_steps": [
+        "Review and test any Maintainerr rule carefully before turning on deletion actions."
+      ]
+    },
+    {
+      "id": "quality-profiles",
+      "category": "media",
+      "title": "Quality Profile Sync (Recyclarr)",
+      "description": "One-shot Recyclarr container with an empty config directory (no bundled profiles or TRaSH IDs).",
+      "prerequisites": [
+        "Place your own recyclarr.yml in CONFIG_DIR/recyclarr before running."
+      ],
+      "impact": "Runs only on demand (`docker compose run --rm recyclarr sync`); does not stay running.",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["recyclarr"],
+      "ports": [],
+      "manual_steps": [
+        "Review neutral starter skeletons under templates/recyclarr/ and copy your chosen config locally."
+      ]
+    },
+    {
+      "id": "automation",
+      "category": "automation",
+      "title": "Automation Daemon (media-sync)",
+      "description": "Stdlib-only companion daemon running read-only (`cap_drop: ALL`) in dry-run and proposal-only mode by default.",
+      "prerequisites": [
+        "Fill internal API keys locally in .env for the services you connect."
+      ],
+      "impact": "Periodically inspects connected services and writes state to DATA_ROOT/media_sync_state.json; MEDIA_DIR is mounted read-only.",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "services": ["media-sync"],
+      "ports": [],
+      "manual_steps": [
+        "Test first with `python3 scripts/media_sync.py --mock-demo` and `python3 scripts/media_sync.py --config-check`."
+      ]
+    },
+    {
+      "id": "monitoring",
+      "category": "maintenance",
+      "title": "Monitoring & Logs (socket-proxy, Beszel, Dozzle)",
+      "description": "Read-only Docker socket proxy, Beszel metrics hub/agent, and Dozzle log viewer on loopback ports.",
+      "prerequisites": [
+        "Set DOCKER_GID locally (`stat -c '%g' /var/run/docker.sock`) if socket-proxy needs group access.",
+        "Configure BESZEL_AGENT_KEY and BESZEL_AGENT_TOKEN locally inside .env for beszel-agent."
+      ],
+      "impact": "socket-proxy exposes read-only GET Docker metadata on an internal network (port 2375 bound to loopback on host).",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "services": ["socket-proxy", "beszel", "beszel-agent", "dozzle"],
+      "ports": ["2375", "8090", "8888", "45876"],
+      "manual_steps": [
+        "Verify DOCKER_GID in .env and keep socket-proxy port 2375 bound to 127.0.0.1."
+      ]
+    },
+    {
+      "id": "updates",
+      "category": "maintenance",
+      "title": "Update Collector (socket-proxy, Diun)",
+      "description": "Notification-only container image update watcher. Never updates or restarts containers automatically.",
+      "prerequisites": [
+        "Set DOCKER_GID locally if socket-proxy requires docker group access."
+      ],
+      "impact": "Checks registries for labeled images on schedule and writes deduplicated JSONL notices.",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": true,
+      "destructive": false,
+      "services": ["socket-proxy", "diun"],
+      "ports": ["2375"],
+      "manual_steps": [
+        "Review update digests with `python3 scripts/container_update_report.py --dry-run`."
+      ]
+    },
+    {
+      "id": "autoheal",
+      "category": "maintenance",
+      "title": "Container Autoheal (Docker Socket RW)",
+      "description": "Optional digest-pinned container that restarts only containers explicitly labeled `autoheal=true` when unhealthy.",
+      "prerequisites": [
+        "Read SECURITY.md before enabling."
+      ],
+      "impact": "HIGH PRIVILEGE: mounts /var/run/docker.sock read-write. Compromise of this container grants Docker host control.",
+      "default": false,
+      "risk_level": "high",
+      "security_sensitive": true,
+      "destructive": false,
+      "requires_confirmation": true,
+      "services": ["autoheal"],
+      "ports": [],
+      "manual_steps": [
+        "Only add label `autoheal=true` to containers you explicitly want restarted automatically."
+      ]
+    },
+    {
+      "id": "remote-cloudflare",
+      "category": "remote_access",
+      "title": "Cloudflare Tunnel (cloudflared)",
+      "description": "Outbound-only tunnel connector using host networking (no open inbound firewall ports).",
+      "prerequisites": [
+        "Add CLOUDFLARE_TUNNEL_TOKEN locally inside .env after setup."
+      ],
+      "impact": "Creates an external access path to local services configured in your Cloudflare Zero Trust dashboard.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "requires_confirmation": true,
+      "services": ["cloudflared"],
+      "ports": [],
+      "manual_steps": [
+        "Protect exposed apps with MFA/Zero Trust policies and avoid exposing admin APIs directly."
+      ]
+    },
+    {
+      "id": "remote-tailscale",
+      "category": "remote_access",
+      "title": "Tailscale Mesh VPN (userspace)",
+      "description": "Userspace Tailscale node with no preconfigured tailnet defaults.",
+      "prerequisites": [
+        "Your own Tailscale account/tailnet for local authentication after startup."
+      ],
+      "impact": "Connects this container to your private tailnet for remote access.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "requires_confirmation": true,
+      "services": ["tailscale"],
+      "ports": [],
+      "manual_steps": [
+        "Authenticate locally with `docker exec -it tailscale tailscale up` and enforce tight tailnet ACLs."
+      ]
+    },
+    {
+      "id": "proxy",
+      "category": "remote_access",
+      "title": "Reverse Proxy (Caddy)",
+      "description": "Caddy reverse proxy bound to loopback ports 8088/8448 by default using your own Caddyfile.",
+      "prerequisites": [
+        "Copy templates/caddy/Caddyfile.example to CONFIG_DIR/caddy/Caddyfile and configure PROXY_DOMAIN locally."
+      ],
+      "impact": "Terminates HTTP/HTTPS and proxies to internal services when exposed beyond loopback.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "services": ["caddy"],
+      "ports": ["8088", "8448"],
+      "manual_steps": [
+        "Create CONFIG_DIR/caddy/Caddyfile before starting and keep admin UIs private."
+      ]
+    },
+    {
+      "id": "tools",
+      "category": "remote_access",
+      "title": "Browser IDE (code-server)",
+      "description": "Loopback-only browser code editor mounting the project directory read-only.",
+      "prerequisites": [
+        "Set a strong CODE_SERVER_PASSWORD locally in .env (container refuses to start without it)."
+      ],
+      "impact": "Provides an IDE web UI on 127.0.0.1:8443; stop when not actively needed.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "requires_confirmation": true,
+      "services": ["code-server"],
+      "ports": ["8443"],
+      "manual_steps": [
+        "Set CODE_SERVER_PASSWORD locally in .env before starting code-server."
+      ]
+    }
+  ],
+  "overlays": [
+    {
+      "id": "gpu-intel",
+      "file": "compose/gpu-intel.yml",
+      "category": "hardware",
+      "title": "Intel QuickSync / VA-API GPU Overlay",
+      "description": "Passes /dev/dri with VIDEO_GID/RENDER_GID and LIBVA_DRIVER_NAME=iHD into Jellyfin.",
+      "prerequisites": [
+        "Intel GPU exposing /dev/dri/renderD* and matching VIDEO_GID/RENDER_GID."
+      ],
+      "impact": "Grants Jellyfin access to the host DRI render device (syntax-checked only in CI).",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "conflicts_with": ["gpu-vaapi-generic", "gpu-nvidia"]
+    },
+    {
+      "id": "gpu-vaapi-generic",
+      "file": "compose/gpu-vaapi-generic.yml",
+      "category": "hardware",
+      "title": "Generic VA-API / DRI GPU Overlay",
+      "description": "Passes /dev/dri with VIDEO_GID/RENDER_GID into Jellyfin without forcing LIBVA_DRIVER_NAME.",
+      "prerequisites": [
+        "GPU exposing /dev/dri and matching VIDEO_GID/RENDER_GID."
+      ],
+      "impact": "Grants Jellyfin access to the host DRI render device (syntax-checked only in CI).",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "conflicts_with": ["gpu-intel", "gpu-nvidia"]
+    },
+    {
+      "id": "gpu-nvidia",
+      "file": "compose/gpu-nvidia.yml",
+      "category": "hardware",
+      "title": "NVIDIA NVENC GPU Overlay (Untested Example)",
+      "description": "Reserves one NVIDIA GPU for Jellyfin hardware transcoding.",
+      "prerequisites": [
+        "NVIDIA host drivers and NVIDIA Container Toolkit installed."
+      ],
+      "impact": "Exposes GPU compute/video capabilities to Jellyfin (untested example template).",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "conflicts_with": ["gpu-intel", "gpu-vaapi-generic"]
+    },
+    {
+      "id": "integrity-hooks",
+      "file": "compose/integrity-hooks.yml",
+      "category": "integrity",
+      "title": "EBML Media Integrity Hooks (SABnzbd / Radarr / Sonarr)",
+      "description": "Read-only overlay mounting lightweight pre-import (SABnzbd) and post-import (Radarr/Sonarr) integrity hooks.",
+      "prerequisites": [
+        "Enable `usenet` and/or `media-management` profile."
+      ],
+      "impact": "Non-destructive: never deletes media or downloads. Confirmed truncated MKVs get a `.media_integrity_blocked` marker and exit 2 in SABnzbd; ambiguous headers exit 0.",
+      "default": false,
+      "risk_level": "low",
+      "security_sensitive": false,
+      "destructive": false,
+      "requires_any_profiles": ["usenet", "media-management"],
+      "manual_steps": [
+        "In SABnzbd set `script_can_fail = 1` and select `/scripts/sab_integrity_hook.py`.",
+        "In Radarr/Sonarr add a Custom Script notification (`On Download` / `On Upgrade`) for `/scripts/arr_post_import_hook.sh`.",
+        "Optionally add the commented `scripts/media_integrity_guard.py watch` cron entry from `host/crontab.example`."
+      ]
+    },
+    {
+      "id": "thermal-linux",
+      "file": "compose/thermal-linux-example.yml",
+      "category": "hardware",
+      "title": "Linux CPU Thermal Limiter Overlay",
+      "description": "Runs cpu_thermal_limit.py in an isolated no-network container reading hwmon temperatures (dry-run by default).",
+      "prerequisites": [
+        "Linux host exposing /sys/class/hwmon and matching /sys/devices/system/cpu/cpufreq/policy* paths."
+      ],
+      "impact": "Stays read-only dry-run unless THERMAL_APPLY=true is also enabled.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "destructive": false,
+      "manual_steps": [
+        "Verify policy0/policy1 mounts in compose/thermal-linux-example.yml match your CPU topology before starting."
+      ]
+    }
+  ],
+  "options": [
+    {
+      "id": "media_sync_install_ffmpeg",
+      "env_key": "MEDIA_SYNC_INSTALL_FFMPEG",
+      "category": "integrity",
+      "type": "bool",
+      "title": "Bundle ffprobe Inside media-sync Image",
+      "description": "Installs ffmpeg/ffprobe at container build time inside the media-sync image.",
+      "prerequisites": ["Profile `automation` enabled."],
+      "impact": "Increases media-sync image size; required if MEDIA_SYNC_REQUIRE_FFPROBE is enabled.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "media_sync_require_ffprobe",
+      "env_key": "MEDIA_SYNC_REQUIRE_FFPROBE",
+      "category": "integrity",
+      "type": "bool",
+      "title": "Require ffprobe for Integrity Checks",
+      "description": "Fails closed when ffprobe is missing instead of skipping deep media checks.",
+      "prerequisites": ["`automation` profile and `media_sync_install_ffmpeg` enabled."],
+      "impact": "Blocks media checks in environments without ffprobe.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"],
+      "requires_options": ["media_sync_install_ffmpeg"]
+    },
+    {
+      "id": "notify_format",
+      "env_key": "NOTIFY_FORMAT",
+      "category": "notifications",
+      "type": "enum",
+      "choices": ["generic", "discord"],
+      "title": "Webhook Notification Format",
+      "description": "Choose generic JSON payload (default) or Discord embed format for optional webhook alerts.",
+      "prerequisites": ["Set NOTIFY_WEBHOOK_URL locally in .env to actually send alerts."],
+      "impact": "No alerts are sent until NOTIFY_WEBHOOK_URL is configured locally.",
+      "default": "generic",
+      "risk_level": "low"
+    },
+    {
+      "id": "service_alert_fail_threshold",
+      "env_key": "SERVICE_ALERT_FAIL_THRESHOLD",
+      "category": "notifications",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "title": "Service Alert Failure Threshold",
+      "description": "Consecutive API failures before emitting an alert (0 disables outage alerts).",
+      "prerequisites": ["Profile `automation` and local NOTIFY_WEBHOOK_URL."],
+      "impact": "Higher values reduce alert noise during transient restarts.",
+      "default": 0,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "media_sync_live_cards",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_ENABLED",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Live-Edited Discord Progress Cards",
+      "description": "Maintains edit-in-place Discord progress embeds for active queue jobs (redirect-free, host-allowlisted).",
+      "prerequisites": ["`automation` profile, `notify_format=discord`, and local Discord NOTIFY_WEBHOOK_URL in .env."],
+      "impact": "Posts and edits webhook messages when active downloads exist.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"],
+      "requires_option_values": {"notify_format": "discord"}
+    },
+    {
+      "id": "media_sync_live_cards_minimize_data",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Minimize Data in Discord Progress Cards",
+      "description": "Strips raw release filenames and filesystem paths from Discord progress cards.",
+      "prerequisites": [],
+      "impact": "Keep enabled for privacy; disabling exposes release names and paths to webhook recipients.",
+      "default": true,
+      "risk_level": "low"
+    },
+    {
+      "id": "media_sync_live_cards_delete_on_complete",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_DELETE_ON_COMPLETE",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Delete Live Cards on Completion",
+      "description": "Removes finished live progress embeds from the Discord channel instead of marking them done.",
+      "prerequisites": ["`media_sync_live_cards` enabled."],
+      "impact": "Deletes webhook-owned Discord messages after completion.",
+      "default": false,
+      "risk_level": "low",
+      "requires_options": ["media_sync_live_cards"]
+    },
+    {
+      "id": "media_sync_dry_run",
+      "env_key": "MEDIA_SYNC_DRY_RUN",
+      "category": "automation",
+      "type": "bool",
+      "title": "Keep media-sync in Dry-Run Mode",
+      "description": "When true (default), media-sync emits proposals only and never mutates external services.",
+      "prerequisites": ["Profile `automation` enabled."],
+      "impact": "Setting false unlocks mutating API calls for individually enabled tasks (still requires `--apply`).",
+      "default": true,
+      "risk_level": "high",
+      "security_sensitive": true,
+      "requires_profiles": ["automation"],
+      "warn_when_value": false,
+      "requires_confirmation_when_value": false
+    },
+    {
+      "id": "sab_throttle_enabled",
+      "env_key": "SAB_THROTTLE_ENABLED",
+      "category": "automation",
+      "type": "bool",
+      "title": "Dynamic SABnzbd Speed Throttling",
+      "description": "Temporarily lowers SABnzbd speed limits during active playback or high CPU/I/O load, restoring on shutdown.",
+      "prerequisites": ["Profiles `automation` and `usenet`."],
+      "impact": "Modifies runtime SABnzbd speed limit when active.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "usenet"]
+    },
+    {
+      "id": "enable_auto_import",
+      "env_key": "MEDIA_SYNC_ENABLE_AUTO_IMPORT",
+      "category": "automation",
+      "type": "bool",
+      "title": "Auto-Import Queue Scans",
+      "description": "Triggers Radarr/Sonarr import scans for completed queue items (skips `.media_integrity_blocked`).",
+      "prerequisites": ["Profiles `automation` and `media-management`."],
+      "impact": "Sends import scan commands when triple opt-in is satisfied.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "enable_queue_healing",
+      "env_key": "MEDIA_SYNC_ENABLE_QUEUE_HEALING",
+      "category": "automation",
+      "type": "bool",
+      "title": "Queue Auto-Healing (Circuit Breaker)",
+      "description": "Removes and blocklists fatal/stuck queue entries within bounded retry budgets.",
+      "prerequisites": ["Profiles `automation` and `media-management`."],
+      "impact": "Can blocklist failing releases and trigger re-downloads when active.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "enable_backlog_search",
+      "env_key": "MEDIA_SYNC_ENABLE_BACKLOG_SEARCH",
+      "category": "automation",
+      "type": "bool",
+      "title": "Cooldown-Gated Backlog Search",
+      "description": "Periodically triggers Radarr/Sonarr searches for missing monitored items.",
+      "prerequisites": ["Profiles `automation` and `media-management`."],
+      "impact": "Generates API/indexer traffic respecting cooldown settings.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "enable_favorite_sync",
+      "env_key": "MEDIA_SYNC_ENABLE_FAVORITE_SYNC",
+      "category": "automation",
+      "type": "bool",
+      "title": "Jellyfin Favorite-to-Tag Sync",
+      "description": "Protects Jellyfin favorites across non-service users by applying the configured favorite tag in Radarr/Sonarr.",
+      "prerequisites": ["Profiles `automation` and `media-management`."],
+      "impact": "Adds protection tags in Radarr/Sonarr (fails closed if favorites API is unreadable).",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "favorite_sync_remove_unfavorited",
+      "env_key": "MEDIA_SYNC_FAVORITE_SYNC_REMOVE_UNFAVORITED",
+      "category": "automation",
+      "type": "bool",
+      "title": "Remove Favorite Tag When Unfavorited",
+      "description": "Makes favorite-to-tag sync bidirectional by removing the tag when no user favorites the item.",
+      "prerequisites": ["`enable_favorite_sync` enabled."],
+      "impact": "Removes protection tag once all users unfavorite an item.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_options": ["enable_favorite_sync"]
+    },
+    {
+      "id": "enable_maintainerr_guard",
+      "env_key": "MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD",
+      "category": "automation",
+      "type": "bool",
+      "title": "Maintainerr Exclusion Guard",
+      "description": "Protects tagged, young, and episode-favorited items from Maintainerr deletion collections.",
+      "prerequisites": ["Profiles `automation`, `retention`, and `media-management`."],
+      "impact": "Updates Maintainerr exclusion lists when active.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "retention", "media-management"]
+    },
+    {
+      "id": "enable_request_healing",
+      "env_key": "MEDIA_SYNC_ENABLE_REQUEST_HEALING",
+      "category": "automation",
+      "type": "bool",
+      "title": "Failed Seerr Request Healing",
+      "description": "Retries failed Seerr requests within a bounded circuit breaker.",
+      "prerequisites": ["Profiles `automation` and `requests`."],
+      "impact": "Triggers Seerr retry requests when active.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "requests"]
+    },
+    {
+      "id": "enable_unfound_movies",
+      "env_key": "MEDIA_SYNC_ENABLE_UNFOUND_MOVIES",
+      "category": "automation",
+      "type": "bool",
+      "title": "Unfound-Movie Alert Monitor (Read-Only)",
+      "description": "Emits one-time alerts for released, unqueued monitored missing movies past grace period.",
+      "prerequisites": ["Profiles `automation` and `media-management`."],
+      "impact": "Read-only monitoring and optional notification.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "enable_sab_queue_control",
+      "env_key": "MEDIA_SYNC_ENABLE_SAB_QUEUE_CONTROL",
+      "category": "automation",
+      "type": "bool",
+      "title": "SABnzbd Queue Priority Control",
+      "description": "Orders active TV episodes sequentially in SABnzbd queue.",
+      "prerequisites": ["Profiles `automation` and `usenet`."],
+      "impact": "Adjusts download queue ordering when active.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation", "usenet"]
+    },
+    {
+      "id": "sab_purge_deleted",
+      "env_key": "MEDIA_SYNC_SAB_PURGE_DELETED",
+      "category": "automation",
+      "type": "bool",
+      "title": "Purge Deleted Items from SABnzbd Queue",
+      "description": "Removes SABnzbd queue slots whose target series/movie was deleted from Radarr/Sonarr.",
+      "prerequisites": ["`enable_sab_queue_control` enabled."],
+      "impact": "Deletes matching download queue items permanently.",
+      "default": false,
+      "risk_level": "high",
+      "destructive": true,
+      "requires_confirmation": true,
+      "requires_options": ["enable_sab_queue_control"]
+    },
+    {
+      "id": "enable_force_import",
+      "env_key": "MEDIA_SYNC_ENABLE_FORCE_IMPORT",
+      "category": "automation",
+      "type": "bool",
+      "title": "Blocked-Queue ManualImport Fallback",
+      "description": "Attempts strict single-match ManualImport for blocked downloads (skips `.media_integrity_blocked`).",
+      "prerequisites": ["Profiles `automation`, `media-management`, and `usenet`."],
+      "impact": "Triggers ManualImport only when containment, size, and uniqueness checks pass.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation", "media-management", "usenet"]
+    },
+    {
+      "id": "enable_orphan_import",
+      "env_key": "MEDIA_SYNC_ENABLE_ORPHAN_IMPORT",
+      "category": "automation",
+      "type": "bool",
+      "title": "Orphaned Download Alias Import",
+      "description": "Proposes/triggers ManualImport for settled orphan folders matching exactly one library item (skips `.media_integrity_blocked`).",
+      "prerequisites": ["Profiles `automation`, `media-management`, and `usenet`."],
+      "impact": "Triggers ManualImport only on unambiguous matches inside MEDIA_SYNC_DOWNLOADS_DIR.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation", "media-management", "usenet"]
+    },
+    {
+      "id": "enable_usenet_cleanup",
+      "env_key": "MEDIA_SYNC_ENABLE_USENET_CLEANUP",
+      "category": "automation",
+      "type": "bool",
+      "title": "Orphaned Staging Folder Cleanup",
+      "description": "Removes stale orphaned folders in complete/incomplete staging dirs past max age (preserves `.media_integrity_blocked`).",
+      "prerequisites": ["Profiles `automation` and `usenet`; configure MEDIA_SYNC_DOWNLOADS_DIR locally."],
+      "impact": "DESTRUCTIVE: deletes stale staging directories when triple opt-in is active.",
+      "default": false,
+      "risk_level": "high",
+      "destructive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["automation", "usenet"]
+    },
+    {
+      "id": "enable_access_sync",
+      "env_key": "MEDIA_SYNC_ENABLE_ACCESS_SYNC",
+      "category": "automation",
+      "type": "bool",
+      "title": "Explicit Jellyfin User Access Sync",
+      "description": "Applies explicit per-user library policies from a local JSON map bound by `plan_sha256`.",
+      "prerequisites": ["Profile `automation`, local access map JSON, and matching confirmation hash."],
+      "impact": "Modifies non-admin Jellyfin user permissions after atomic pre-write policy snapshot.",
+      "default": false,
+      "risk_level": "high",
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "enable_collection_sync",
+      "env_key": "MEDIA_SYNC_ENABLE_COLLECTION_SYNC",
+      "category": "automation",
+      "type": "bool",
+      "title": "Jellyfin Collection / BoxSet Guardian",
+      "description": "Removes explicitly denied Jellyfin BoxSet groupings bound by `plan_sha256` (underlying media files stay intact).",
+      "prerequisites": ["Profile `automation`, local collections policy JSON, and matching confirmation hash."],
+      "impact": "Deletes matched BoxSet metadata groupings after atomic snapshot.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "enable_sab_tuning_apply",
+      "env_key": "MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY",
+      "category": "automation",
+      "type": "bool",
+      "title": "SABnzbd Startup Misc Tuning Apply",
+      "description": "Applies conservative SABnzbd misc tuning keys after saving an automatic rollback snapshot.",
+      "prerequisites": ["Profiles `automation` and `usenet`."],
+      "impact": "Updates specific SABnzbd misc settings on startup when active.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation", "usenet"]
+    },
+    {
+      "id": "retention_delete_enabled",
+      "env_key": "MEDIA_SYNC_RETENTION_DELETE_ENABLED",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Allow Retention / Deletion Actions",
+      "description": "Master gate required before deletion_sync or auto_retention can execute mutating removals.",
+      "prerequisites": ["Profile `automation` enabled."],
+      "impact": "CRITICAL: unlocks deletion gates when combined with MEDIA_SYNC_DRY_RUN=false and `--apply`.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "stage3_delete_favorites",
+      "env_key": "MEDIA_SYNC_STAGE3_DELETE_FAVORITES",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Allow Stage-3 Emergency Deletion of Favorites",
+      "description": "Overrides favorite protection ONLY during emergency Stage-3 disk pressure.",
+      "prerequisites": ["`retention_delete_enabled` enabled."],
+      "impact": "CRITICAL: favorited media may be permanently removed under Stage-3 emergency pressure.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_options": ["retention_delete_enabled"]
+    },
+    {
+      "id": "retention_season_level",
+      "env_key": "MEDIA_SYNC_RETENTION_SEASON_LEVEL",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Season-Level Retention Proposals",
+      "description": "Evaluates TV retention per season instead of whole series (proposal-only unless quarantine/auto-retention enabled).",
+      "prerequisites": ["Profile `automation` enabled."],
+      "impact": "Changes retention planning granularity to individual seasons.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "enable_season_quarantine",
+      "env_key": "MEDIA_SYNC_ENABLE_SEASON_QUARANTINE",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Reversible Same-Device Season Quarantine",
+      "description": "Moves approved old seasons into a separate same-device quarantine folder (reversible via scripts/season_quarantine.py; disk space NOT freed until purge).",
+      "prerequisites": ["Profiles `automation` and `media-management`; separate same-device quarantine directory and RW mount configured locally."],
+      "impact": "Moves files via `os.rename` only after `plan_sha256` and live re-check; preserves reversibility.",
+      "default": false,
+      "risk_level": "medium",
+      "requires_profiles": ["automation", "media-management"]
+    },
+    {
+      "id": "season_quarantine_purge_enabled",
+      "env_key": "MEDIA_SYNC_SEASON_QUARANTINE_PURGE_ENABLED",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Allow Hash-Gated Quarantine Purge",
+      "description": "Unlocks irreversible unlink of manifest-listed quarantined files via scripts/season_quarantine.py --action purge.",
+      "prerequisites": ["`enable_season_quarantine` enabled."],
+      "impact": "CRITICAL: permanently deletes quarantined files once confirmed with matching `purge_plan_sha256`.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_options": ["enable_season_quarantine"]
+    },
+    {
+      "id": "season_quarantine_auto_resume_sab",
+      "env_key": "MEDIA_SYNC_SEASON_QUARANTINE_AUTO_RESUME_SAB",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Auto-Resume SABnzbd After Quarantine Relief",
+      "description": "Resumes SABnzbd automatically only if paused by media-sync itself and storage drops below stage trigger.",
+      "prerequisites": ["`enable_season_quarantine` and profile `usenet`."],
+      "impact": "Resumes download queue automatically when free space recovers.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["usenet"],
+      "requires_options": ["enable_season_quarantine"]
+    },
+    {
+      "id": "enable_auto_retention",
+      "env_key": "MEDIA_SYNC_ENABLE_AUTO_RETENTION",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Automatic 3-Stage Permanent Retention",
+      "description": "Immediately deletes eligible old items via *arr API under 80/90/95% storage hysteresis (NO quarantine wait).",
+      "prerequisites": ["Profiles `automation` and `media-management`, plus `retention_delete_enabled`."],
+      "impact": "CRITICAL: irreversible disk reclamation (max 1 item/cycle by default). Only tested via HTTP contracts/fakes in CI.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["automation", "media-management"],
+      "requires_options": ["retention_delete_enabled"]
+    },
+    {
+      "id": "auto_retention_confirm_irreversible",
+      "env_key": "MEDIA_SYNC_AUTO_RETENTION_CONFIRM_IRREVERSIBLE",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Confirm Irreversible Auto-Retention Deletions",
+      "description": "Secondary mandatory safety confirmation required before auto_retention deletes files via *arr APIs.",
+      "prerequisites": ["`enable_auto_retention` enabled."],
+      "impact": "CRITICAL: allows permanent deletion without waiting for manual quarantine purge.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_options": ["enable_auto_retention"]
+    },
+    {
+      "id": "auto_retention_allow_delete_last_season",
+      "env_key": "MEDIA_SYNC_AUTO_RETENTION_ALLOW_DELETE_LAST_SEASON",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Allow Deleting Final Season of a Series",
+      "description": "Permits auto_retention to delete even the last remaining season of an eligible show.",
+      "prerequisites": ["`enable_auto_retention` enabled."],
+      "impact": "CRITICAL: may remove the entire downloaded series copy.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_options": ["enable_auto_retention"]
+    },
+    {
+      "id": "enable_deletion_sync",
+      "env_key": "MEDIA_SYNC_ENABLE_DELETION_SYNC",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Cross-Service Deletion Sync (Metadata Only)",
+      "description": "Removes *arr library entries for confirmed missing media (`deleteFiles=false`, metadata recovery_log only).",
+      "prerequisites": ["Profiles `automation` and `media-management`, `retention_delete_enabled`, and `plan_sha256` confirmation."],
+      "impact": "Removes matching entries from Radarr/Sonarr metadata without deleting media files.",
+      "default": false,
+      "risk_level": "high",
+      "destructive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["automation", "media-management"],
+      "requires_options": ["retention_delete_enabled"]
+    },
+    {
+      "id": "deletion_sync_seerr_requests",
+      "env_key": "MEDIA_SYNC_DELETION_SYNC_SEERR_REQUESTS",
+      "category": "storage_retention",
+      "type": "bool",
+      "title": "Also Remove Matching Seerr Requests",
+      "description": "Cleans up matching Seerr requests when deletion_sync removes an entry.",
+      "prerequisites": ["`enable_deletion_sync` and profile `requests`."],
+      "impact": "Deletes matched Seerr request records.",
+      "default": false,
+      "risk_level": "high",
+      "destructive": true,
+      "requires_confirmation": true,
+      "requires_profiles": ["requests"],
+      "requires_options": ["enable_deletion_sync"]
+    },
+    {
+      "id": "retention_min_days",
+      "env_key": "RETENTION_MIN_DAYS",
+      "category": "storage_retention",
+      "type": "int",
+      "min": 0,
+      "max": 3650,
+      "title": "Minimum Import Age (Days)",
+      "description": "Minimum days since initial import before media becomes eligible for retention evaluation.",
+      "prerequisites": [],
+      "impact": "Lower values allow newer items to become retention candidates sooner.",
+      "default": 60,
+      "risk_level": "low"
+    },
+    {
+      "id": "retention_inactive_watch_days",
+      "env_key": "RETENTION_INACTIVE_WATCH_DAYS",
+      "category": "storage_retention",
+      "type": "int",
+      "min": 0,
+      "max": 3650,
+      "title": "Inactive Watch Window (Days)",
+      "description": "Minimum days without playback activity before media can be evaluated for retention.",
+      "prerequisites": [],
+      "impact": "Lower values treat recently idle media as eligible sooner.",
+      "default": 60,
+      "risk_level": "low"
+    },
+    {
+      "id": "storage_stage1_trigger_pct",
+      "env_key": "STORAGE_STAGE1_TRIGGER_PCT",
+      "category": "storage_retention",
+      "type": "float",
+      "min": 10.0,
+      "max": 98.0,
+      "title": "Stage-1 Storage Trigger (%)",
+      "description": "Disk usage percentage starting Stage-1 retention evaluation (must stay below Stage-2).",
+      "prerequisites": [],
+      "impact": "Target hysteresis defaults to trigger minus 5 percentage points unless customized in .env.",
+      "default": 80.0,
+      "risk_level": "low"
+    },
+    {
+      "id": "storage_stage2_trigger_pct",
+      "env_key": "STORAGE_STAGE2_TRIGGER_PCT",
+      "category": "storage_retention",
+      "type": "float",
+      "min": 15.0,
+      "max": 99.0,
+      "title": "Stage-2 Storage Trigger (%)",
+      "description": "Disk usage percentage starting Stage-2 retention evaluation (must exceed Stage-1 and stay below Stage-3).",
+      "prerequisites": [],
+      "impact": "Controls escalation threshold for watched-first retention.",
+      "default": 90.0,
+      "risk_level": "low"
+    },
+    {
+      "id": "storage_stage3_trigger_pct",
+      "env_key": "STORAGE_STAGE3_TRIGGER_PCT",
+      "category": "storage_retention",
+      "type": "float",
+      "min": 20.0,
+      "max": 100.0,
+      "title": "Stage-3 Emergency Trigger (%)",
+      "description": "Disk usage percentage starting emergency Stage-3 retention evaluation (must exceed Stage-2).",
+      "prerequisites": [],
+      "impact": "Controls emergency pressure threshold.",
+      "default": 95.0,
+      "risk_level": "low"
+    },
+    {
+      "id": "backup_include_env",
+      "env_key": "BACKUP_INCLUDE_ENV",
+      "category": "backups",
+      "type": "bool",
+      "title": "Include .env Inside Backup Archives",
+      "description": "Bundles .env (including plaintext secrets) into config backup tarballs.",
+      "prerequisites": ["Restrict backup permissions (0700/0600) and encrypt off-site copies."],
+      "impact": "SECURITY SENSITIVE: backup archives will contain plaintext API keys and passwords.",
+      "default": false,
+      "risk_level": "high",
+      "security_sensitive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "backup_prune_enabled",
+      "env_key": "BACKUP_PRUNE_ENABLED",
+      "category": "backups",
+      "type": "bool",
+      "title": "Prune Old Local Backup Archives",
+      "description": "Allows scripts/backup_configs.sh to delete local archives older than BACKUP_RETENTION_DAYS.",
+      "prerequisites": [],
+      "impact": "Deletes older local backup tarballs automatically.",
+      "default": false,
+      "risk_level": "medium",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "require_separate_mirror_mount",
+      "env_key": "REQUIRE_SEPARATE_MIRROR_MOUNT",
+      "category": "backups",
+      "type": "bool",
+      "title": "Require Separate Device for Backup Mirror",
+      "description": "Refuses mirroring to MIRROR_DIR if it resides on the same filesystem as the root disk.",
+      "prerequisites": [],
+      "impact": "Protects against silently filling the root disk if an external mirror drive is unmounted.",
+      "default": true,
+      "risk_level": "low"
+    },
+    {
+      "id": "offsite_prune_enabled",
+      "env_key": "OFFSITE_PRUNE_ENABLED",
+      "category": "backups",
+      "type": "bool",
+      "title": "Prune Old Off-Site rclone Backups",
+      "description": "Allows scripts/backup_configs.sh to remove remote archives older than OFFSITE_RETENTION_DAYS.",
+      "prerequisites": ["Configure OFFSITE_RCLONE_REMOTE locally with encrypted rclone crypt remote."],
+      "impact": "Deletes older backup archives from your remote storage.",
+      "default": false,
+      "risk_level": "medium",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "backup_retention_days",
+      "env_key": "BACKUP_RETENTION_DAYS",
+      "category": "backups",
+      "type": "int",
+      "min": 1,
+      "max": 3650,
+      "title": "Local Backup Retention (Days)",
+      "description": "Days local backup archives are kept when backup pruning is enabled.",
+      "prerequisites": [],
+      "impact": "Applies only when BACKUP_PRUNE_ENABLED=true.",
+      "default": 7,
+      "risk_level": "low"
+    },
+    {
+      "id": "mirror_retention_days",
+      "env_key": "MIRROR_RETENTION_DAYS",
+      "category": "backups",
+      "type": "int",
+      "min": 1,
+      "max": 3650,
+      "title": "Mirror Backup Retention (Days)",
+      "description": "Days mirrored backup archives are kept when pruning is enabled.",
+      "prerequisites": [],
+      "impact": "Applies only when MIRROR_DIR is configured and pruning is enabled.",
+      "default": 14,
+      "risk_level": "low"
+    },
+    {
+      "id": "offsite_retention_days",
+      "env_key": "OFFSITE_RETENTION_DAYS",
+      "category": "backups",
+      "type": "int",
+      "min": 1,
+      "max": 3650,
+      "title": "Off-Site Backup Retention (Days)",
+      "description": "Days remote rclone backup archives are kept when off-site pruning is enabled.",
+      "prerequisites": [],
+      "impact": "Applies only when OFFSITE_PRUNE_ENABLED=true.",
+      "default": 7,
+      "risk_level": "low"
+    },
+    {
+      "id": "docker_prune_containers",
+      "env_key": "DOCKER_PRUNE_CONTAINERS",
+      "category": "maintenance",
+      "type": "bool",
+      "title": "Allow Docker Stopped-Container Prune",
+      "description": "Allows scripts/docker_maintenance.sh --apply to remove stopped containers.",
+      "prerequisites": [],
+      "impact": "Removes stopped Docker containers when maintenance runs in apply mode.",
+      "default": false,
+      "risk_level": "medium",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "docker_prune_images",
+      "env_key": "DOCKER_PRUNE_IMAGES",
+      "category": "maintenance",
+      "type": "bool",
+      "title": "Allow Docker Unused-Image Prune",
+      "description": "Allows scripts/docker_maintenance.sh --apply to remove unused Docker images.",
+      "prerequisites": [],
+      "impact": "Removes cached images not referenced by running containers.",
+      "default": false,
+      "risk_level": "medium",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "docker_prune_volumes",
+      "env_key": "DOCKER_PRUNE_VOLUMES",
+      "category": "maintenance",
+      "type": "bool",
+      "title": "Allow Docker Unused-Volume Prune",
+      "description": "Allows scripts/docker_maintenance.sh --apply to delete unused Docker volumes.",
+      "prerequisites": [],
+      "impact": "CRITICAL: unused named volumes can contain persistent data and are irreversibly deleted.",
+      "default": false,
+      "risk_level": "critical",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "docker_prune_build_cache",
+      "env_key": "DOCKER_PRUNE_BUILD_CACHE",
+      "category": "maintenance",
+      "type": "bool",
+      "title": "Allow Docker Build-Cache Prune",
+      "description": "Allows scripts/docker_maintenance.sh --apply to clear unused Docker build cache.",
+      "prerequisites": [],
+      "impact": "Only increases rebuild time for local images like media-sync.",
+      "default": false,
+      "risk_level": "low",
+      "destructive": true
+    },
+    {
+      "id": "docker_prune_networks",
+      "env_key": "DOCKER_PRUNE_NETWORKS",
+      "category": "maintenance",
+      "type": "bool",
+      "title": "Allow Docker Unused-Network Prune",
+      "description": "Allows scripts/docker_maintenance.sh --apply to remove unused Docker networks.",
+      "prerequisites": [],
+      "impact": "Removes Docker networks not currently attached to containers.",
+      "default": false,
+      "risk_level": "medium",
+      "destructive": true,
+      "requires_confirmation": true
+    },
+    {
+      "id": "thermal_apply",
+      "env_key": "THERMAL_APPLY",
+      "category": "hardware",
+      "type": "bool",
+      "title": "Apply Linux CPU Thermal Frequency Limits",
+      "description": "Switches cpu_thermal_limit.py from read-only dry-run to writing cpufreq scaling limits.",
+      "prerequisites": ["Overlay `thermal-linux` enabled and matching cpufreq/hwmon sysfs mounts verified."],
+      "impact": "Modifies host CPU governor and max frequency under high temperature.",
+      "default": false,
+      "risk_level": "high",
+      "security_sensitive": true,
+      "requires_confirmation": true,
+      "requires_overlays": ["thermal-linux"]
+    }
+  ],
+  "host_actions": [
+    {
+      "id": "prepare_directories",
+      "category": "base",
+      "title": "Create Local Stack Directories",
+      "description": "Delegates to scripts/setup_host.sh --profiles ... to create CONFIG_DIR, DATA_ROOT, MEDIA_DIR, TRANSCODE_DIR, and BACKUP_DIR subdirectories.",
+      "prerequisites": [],
+      "impact": "Creates directories only inside configured paths; never modifies /etc, systemd, cron, or firewall.",
+      "default": false,
+      "risk_level": "low",
+      "destructive": false
+    },
+    {
+      "id": "create_mount_canary",
+      "category": "base",
+      "title": "Create DATA_ROOT Mount Canary File",
+      "description": "Passes --create-canary to scripts/setup_host.sh to create DATA_ROOT/.mount_ok (note: create MEDIA_DIR/.mount_ok only after verifying your real mount!).",
+      "prerequisites": ["`prepare_directories` enabled and storage mount verified."],
+      "impact": "Creates an empty canary marker inside DATA_ROOT.",
+      "default": false,
+      "risk_level": "low",
+      "destructive": false,
+      "requires_host_actions": ["prepare_directories"]
+    }
+  ]
+}

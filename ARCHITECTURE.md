@@ -20,7 +20,8 @@ compose/
   thermal-linux-example.yml       Optional Linux cpufreq/hwmon thermal limiter
   integrity-hooks.yml             Optional opt-in SABnzbd/ARR EBML integrity hooks overlay
 scripts/
-  setup_wizard.py                 Guided English setup wizard (dry-run, auto-sizing, device detection)
+  install.py                      Guided Linux installer CLI & non-interactive JSON interface (dry-run default)
+  setup_wizard.py                 Guided English setup wizard (retained; core helpers reused by installer_core.py)
   bootstrap_stack.py              Optional local API wiring helper (dry-run default, no indexers)
   jellyfin_config.py              Optional Jellyfin branding/CSS/dashboard configurator (plan hash + snapshot)
   media_sync.py                   Modular media management daemon (dry-run default, graceful throttle/pause restore)
@@ -42,6 +43,8 @@ scripts/
   run_tests.sh                    Isolated test & syntax runner
   toolkit/
     http_client.py                Stdlib HTTP client, retry/backoff, secret masking
+    installer_core.py             Pure stdlib installer engine (schema validation, plan JSON, atomic 0600 apply)
+    installer_schema.json         Versioned machine-readable installer schema (v1.0.0; zero secrets)
     state.py                      Atomic JsonStore (SHA-256 dirty check, fsync timing)
     storage.py                    Fail-closed StorageGuard & read-only disk helpers
     media_check.py                Junk detection & optional ffprobe validation
@@ -92,7 +95,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | :--- | :--- | :--- | :--- |
 | Core streaming & default loopback posture | **Complete** | `docker-compose.yml`, `scripts/require_mount_entrypoint.sh` | `test_compose_and_env.py`, `test_scripts.py`, Single-/Two-Tier E2E |
 | Optional Compose services (19 mirrored + Caddy) | **Complete** | `docker-compose.yml` (13 profiles / 20 services), `templates/caddy/` | `test_compose_and_env.py`, `e2e-optional-profiles.yml` (`beszel-agent`, `remote-*` require external keys/tunnels) |
-| Guided setup & hardware auto-sizing | **Complete** | `scripts/setup_wizard.py`, `scripts/setup_host.sh` | `test_setup_wizard.py`, `test_scripts.py`, Clean-Host E2E |
+| Guided setup & hardware auto-sizing | **Complete** | `scripts/install.py`, `scripts/toolkit/installer_core.py`, `scripts/toolkit/installer_schema.json`, `scripts/setup_wizard.py`, `scripts/setup_host.sh` | `test_installer.py`, `test_setup_wizard.py`, `test_scripts.py`, Clean-Host E2E |
 | Automated local API wiring (0 indexers) | **Complete** | `scripts/bootstrap_stack.py` | `test_bootstrap_stack.py`, `live_e2e_harness.py` |
 | Live-updated Discord progress cards | **Complete (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`) | `test_live_cards.py` (in-process HTTP contract only; zero real webhooks) |
 | Neutral event/progress cards & dedup | **Complete** | `sync_cards.py`, `notify.py` | `test_media_sync.py`, `test_toolkit.py` |
@@ -141,7 +144,7 @@ tests/                            Isolated tests with synthetic fixtures only
 
 | Area | Layer | Status |
 | :--- | :--- | :--- |
-| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 126/126 tests, ShellCheck, base + 13 profiles / 20 services + 5 overlays) |
+| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 137/137 tests, ShellCheck, base + 13 profiles / 20 services + 5 overlays) |
 | `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |

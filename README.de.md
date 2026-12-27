@@ -3,6 +3,11 @@
 [English](README.md) | Deutsch
 
 [![CI](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/ci.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/ci.yml)
+[![Clean-Host E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-clean-host.yml)
+[![Live API E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-live-api.yml)
+[![Optional Profiles E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml/badge.svg)](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-optional-profiles.yml)
+
+**Aktuelle Vorabversion:** [`v0.4.0-beta.1`](CHANGELOG.de.md) (Public Beta — [Alle Releases](https://github.com/NeroDev04/selfhosted-media-server-blueprint/releases))
 
 **Modularer, standardmäßig sicherer Docker-Compose-Blueprint für einen selbstgehosteten Medienserver — mit geführtem DE/EN-Installer, lokalem Web-Control-Panel und opt-in Automation.**
 
@@ -181,6 +186,7 @@ Dieser Blueprint entstand aus einem über Monate gewachsenen persönlichen Medie
 
 | Datei | Inhalt |
 | :--- | :--- |
+| [CHANGELOG.de.md](CHANGELOG.de.md) | Release Notes für `v0.4.0-beta.1`, Upgrade-Hinweise, getestete Pfade & ehrliche Grenzen ([EN](CHANGELOG.md)) |
 | [FEATURES.de.md](FEATURES.de.md) | Vollständige Funktionsmatrix, 3 Speichermodi, Befehle, CI-Stand & ehrliche Grenzen ([EN](FEATURES.md)) |
 | [ROADMAP.de.md](ROADMAP.de.md) | Priorisierte Entwicklungs-Roadmap, Abhängigkeiten, Nicht-Ziele & Acceptance-Tests ([EN](ROADMAP.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, Wizard, manuelles Setup, Mount-Guard, Aktivierung optionaler Profile |

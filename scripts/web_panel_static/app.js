@@ -69,6 +69,7 @@ const WEB_UI = {
     export_plan: "Validated Plan JSON",
     export_plan_desc: "Includes command preview, overrides, warnings, and manual next steps — zero secrets or private absolute paths.",
     export_plan_btn: "Download installer-plan.json",
+    export_prepared: "Download prepared: {file} ({bytes} bytes). Check your browser download prompt or folder.",
     export_note: "Local CLI Usage (No Auto-Apply in Phase 1)",
     col_key: "Env Key",
     col_value: "Value",
@@ -141,6 +142,7 @@ const WEB_UI = {
     export_plan: "Validierte Plan-JSON",
     export_plan_desc: "Enthält Befehlsvorschau, Änderungen, Warnungen und nächste Schritte — ohne Secrets oder private absolute Pfade.",
     export_plan_btn: "installer-plan.json herunterladen",
+    export_prepared: "Download vorbereitet: {file} ({bytes} Bytes). Browser-Freigabe oder Download-Ordner prüfen.",
     export_note: "Lokale CLI-Nutzung (kein Auto-Apply in Phase 1)",
     col_key: "Env-Schlüssel",
     col_value: "Wert",
@@ -217,6 +219,25 @@ async function apiFetch(url, options = {}) {
   return { ok: resp.ok, status: resp.status, data, headers: resp.headers };
 }
 
+function updateValidPill() {
+  const vp = document.getElementById("valid-pill");
+  if (!state.plan || !state.plan.validation) {
+    vp.textContent = "—";
+    vp.className = "pill pill-muted";
+    return;
+  }
+  const valid = Boolean(state.plan.validation.valid);
+  vp.textContent = valid ? ui("valid_ok") : ui("valid_err");
+  vp.className = valid ? "pill pill-ok" : "pill pill-danger";
+}
+
+function locList(kind, rawList) {
+  if (state.lang === "de" && state.plan && state.plan.localized && Array.isArray(state.plan.localized[kind]) && state.plan.localized[kind].length === rawList.length) {
+    return state.plan.localized[kind];
+  }
+  return rawList;
+}
+
 function setLang(lang) {
   if (lang !== "en" && lang !== "de") return;
   state.lang = lang;
@@ -225,7 +246,13 @@ function setLang(lang) {
     btn.classList.toggle("active", btn.getAttribute("data-lang") === lang);
   });
   applyStaticLabels();
-  if (state.schema) renderAll();
+  if (state.schema) {
+    if (lang === "de" && (!state.plan || !state.plan.localized)) {
+      refreshPlan();
+    } else {
+      renderAll();
+    }
+  }
 }
 
 function applyStaticLabels() {
@@ -264,6 +291,7 @@ function applyStaticLabels() {
   }[state.view];
   document.getElementById("view-title").textContent = ui(vt[0]);
   document.getElementById("view-subtitle").textContent = ui(vt[1]);
+  updateValidPill();
 }
 
 function showView(name) {
@@ -278,7 +306,7 @@ async function refreshPlan() {
   const errBox = document.getElementById("global-alert");
   const res = await apiFetch("/api/plan", {
     method: "POST",
-    body: JSON.stringify({ config: state.config }),
+    body: JSON.stringify({ config: state.config, lang: state.lang }),
   });
   if (res.status === 401) {
     showLogin();
@@ -291,10 +319,7 @@ async function refreshPlan() {
   }
   errBox.classList.add("hidden");
   state.plan = res.data;
-  const vp = document.getElementById("valid-pill");
-  const valid = Boolean(res.data.validation && res.data.validation.valid);
-  vp.textContent = valid ? ui("valid_ok") : ui("valid_err");
-  vp.className = valid ? "pill pill-ok" : "pill pill-danger";
+  updateValidPill();
   renderDashboard();
   renderPlan();
   renderWizardValidation();
@@ -370,7 +395,8 @@ function renderWizardValidation() {
     banner.classList.add("hidden");
     return;
   }
-  const { errors, warnings } = state.plan.validation;
+  const errors = locList("errors", state.plan.validation.errors);
+  const warnings = locList("warnings", state.plan.validation.warnings);
   if (!errors.length && !warnings.length) {
     banner.classList.add("hidden");
     return;
@@ -524,7 +550,10 @@ function renderPlan() {
 
   const issues = document.getElementById("plan-issues");
   clear(issues);
-  const { errors, warnings, requires_confirmations: confs } = state.plan.validation;
+  const errors = locList("errors", state.plan.validation.errors);
+  const warnings = locList("warnings", state.plan.validation.warnings);
+  const confs = state.plan.validation.requires_confirmations;
+  const confReasons = locList("confirmation_reasons", confs.map((c) => c.reason));
   if (errors.length) {
     issues.appendChild(el("div", { class: "alert alert-error" }, [
       el("strong", { text: `${ui("plan_errors")}: ` }),
@@ -540,7 +569,7 @@ function renderPlan() {
   if (confs.length) {
     issues.appendChild(el("div", { class: "alert alert-warn" }, [
       el("strong", { text: `${ui("plan_confirmations")}: ` }),
-      el("ul", {}, confs.map((c) => el("li", { text: `[${locRisk(c.risk_level)}] ${c.id}: ${c.reason}` }))),
+      el("ul", {}, confs.map((c, idx) => el("li", { text: `[${locRisk(c.risk_level)}] ${c.id}: ${confReasons[idx]}` }))),
     ]));
   }
 
@@ -562,7 +591,7 @@ function renderPlan() {
 
   const sl = document.getElementById("plan-steps-list");
   clear(sl);
-  for (const s of state.plan.manual_next_steps || []) {
+  for (const s of locList("manual_next_steps", state.plan.manual_next_steps || [])) {
     sl.appendChild(el("li", { text: s }));
   }
 }
@@ -611,15 +640,21 @@ async function downloadExport(kind) {
     box.classList.remove("hidden");
     return;
   }
-  const blob = new Blob([JSON.stringify(res.data, null, 2) + "\n"], { type: "application/json" });
+  const text = JSON.stringify(res.data, null, 2) + "\n";
+  const blob = new Blob([text], { type: "application/json" });
+  const filename = kind === "plan" ? "installer-plan.json" : "installer-config.json";
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = kind === "plan" ? "installer-plan.json" : "installer-config.json";
+  a.download = filename;
+  a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  const statusEl = document.getElementById("export-status");
+  statusEl.textContent = ui("export_prepared").replace("{file}", filename).replace("{bytes}", String(blob.size));
+  statusEl.classList.remove("hidden");
 }
 
 function bindEvents() {
@@ -656,6 +691,8 @@ function bindEvents() {
     state.plan = null;
     document.getElementById("global-alert").classList.add("hidden");
     document.getElementById("login-error").classList.add("hidden");
+    document.getElementById("export-status").classList.add("hidden");
+    updateValidPill();
     showLogin();
   });
   document.getElementById("login-form").addEventListener("submit", async (ev) => {

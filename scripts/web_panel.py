@@ -542,6 +542,21 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     return
                 _status, host_info = state.sanitized_status()
                 plan = _safe_plan(raw_cfg, state.schema, repo_root=state.repo_root, host_info=host_info)
+                req_lang = str(body.get("lang") or "").strip().lower()
+                if req_lang == "de":
+                    val = plan.get("validation") or {}
+                    plan["localized"] = {
+                        "errors": [i18n.localize_message(str(m), "de", schema=state.schema) for m in val.get("errors") or []],
+                        "warnings": [i18n.localize_message(str(m), "de", schema=state.schema) for m in val.get("warnings") or []],
+                        "confirmation_reasons": [
+                            i18n.localize_message(str(c.get("reason", "")), "de", schema=state.schema)
+                            for c in val.get("requires_confirmations") or []
+                        ],
+                        "manual_next_steps": [
+                            i18n.localize_message(str(m), "de", schema=state.schema)
+                            for m in plan.get("manual_next_steps") or []
+                        ],
+                    }
                 self._send_json(200, plan)
                 return
 

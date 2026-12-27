@@ -265,30 +265,65 @@ class WebPanelTests(unittest.TestCase):
             dry_run=True,
         )
         self.assertTrue(web_plan["dry_run"])
+        self.assertNotIn("localized", web_plan)
         self.assertEqual(web_plan["compose_command"], cli_plan["compose_command"])
         self.assertEqual(web_plan["env_overrides"], cli_plan["env_overrides"])
         self.assertNotIn(str(REPO_ROOT), data_p.decode("utf-8"))
         self.assertNotIn(self.synth_secret, data_p.decode("utf-8"))
 
-        # Export returns attachment JSON with zero secrets
-        st_ex, ex_hdrs, data_ex = self._req(
-            "POST", "/api/export", body=json.dumps({"kind": "config", "config": cfg}), headers=hdrs
+        # DE localization overlay keeps canonical English fields intact while translating next steps & errors
+        st_pde, _, data_pde = self._req(
+            "POST", "/api/plan", body=json.dumps({"config": cfg, "lang": "de"}), headers=hdrs
         )
-        self.assertEqual(st_ex, 200)
-        self.assertIn("attachment; filename=\"installer-config.json\"", ex_hdrs["content-disposition"])
-        self.assertEqual(json.loads(data_ex)["profiles"], cfg["profiles"])
+        self.assertEqual(st_pde, 200, data_pde.decode("utf-8"))
+        plan_de = json.loads(data_pde)
+        self.assertEqual(plan_de["manual_next_steps"], cli_plan["manual_next_steps"])
+        loc_steps = plan_de["localized"]["manual_next_steps"]
+        self.assertEqual(len(loc_steps), len(cli_plan["manual_next_steps"]))
+        self.assertIn("Generierte .env prüfen", loc_steps[0])
+        self.assertTrue(any("manuell starten:" in s for s in loc_steps))
+
+        # Export returns attachment JSON with zero secrets and no localized wrapper (both config & plan)
+        for kind, fname in (("config", "installer-config.json"), ("plan", "installer-plan.json")):
+            st_ex, ex_hdrs, data_ex = self._req(
+                "POST", "/api/export", body=json.dumps({"kind": kind, "config": cfg}), headers=hdrs
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertIn("application/json", ex_hdrs.get("content-type", ""))
+            self.assertIn(f'attachment; filename="{fname}"', ex_hdrs["content-disposition"])
+            parsed_ex = json.loads(data_ex)
+            self.assertNotIn("localized", parsed_ex)
+            self.assertNotIn(self.synth_secret, data_ex.decode("utf-8"))
+            self.assertNotIn(str(REPO_ROOT), data_ex.decode("utf-8"))
+            if kind == "config":
+                self.assertEqual(parsed_ex["profiles"], cfg["profiles"])
+            else:
+                self.assertEqual(parsed_ex["compose_command"], cli_plan["compose_command"])
+
+        # Frontend static sanity for DE badge refresh and export status feedback
+        app_js = (REPO_ROOT / "scripts/web_panel_static/app.js").read_text(encoding="utf-8")
+        idx_html = (REPO_ROOT / "scripts/web_panel_static/index.html").read_text(encoding="utf-8")
+        self.assertIn("updateValidPill();", app_js)
+        self.assertIn('id="export-status"', idx_html)
+        self.assertIn("locList(\"manual_next_steps\"", app_js)
 
         # Secrets submitted inside config rejected (400)
         bad_cfg = {**cfg, "JELLYFIN_API_KEY": "must-reject"}
         st_sec, _, _ = self._req("POST", "/api/plan", body=json.dumps({"config": bad_cfg}), headers=hdrs)
         self.assertEqual(st_sec, 400)
 
-        # Invalid combination caught by /api/validate (no mutation)
+        # Invalid combination caught by /api/validate and localized in /api/plan?lang=de (no mutation)
         bad_combo = ic.default_config(ic.load_schema())
         bad_combo["overlays"] = ["integrity-hooks"]
         st_val, _, data_val = self._req("POST", "/api/validate", body=json.dumps({"config": bad_combo}), headers=hdrs)
         self.assertEqual(st_val, 200)
         self.assertFalse(json.loads(data_val)["valid"])
+        st_bad_de, _, data_bad_de = self._req(
+            "POST", "/api/plan", body=json.dumps({"config": bad_combo, "lang": "de"}), headers=hdrs
+        )
+        self.assertEqual(st_bad_de, 200)
+        bad_de_errs = json.loads(data_bad_de)["localized"]["errors"]
+        self.assertTrue(any("benötigt mindestens eines dieser Profile" in e for e in bad_de_errs))
 
         # Bearer token works for non-browser API scripts too
         st_b, _, _ = self._req("GET", "/api/status", headers={"Authorization": f"Bearer {self.token}"})

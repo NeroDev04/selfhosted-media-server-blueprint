@@ -824,11 +824,34 @@ def main() -> int:
             assert movies_found, "Jellyfin 12 did not index synthetic movie fixture"
             movie_id = str(movies_found[0]["Id"])
 
+            def _wait_jf_scan_idle(timeout_sec: float = 30.0) -> list[str]:
+                deadline = time.monotonic() + timeout_sec
+                running_tasks: list[str] = []
+                while time.monotonic() < deadline:
+                    st_t, body_t = _http_req("GET", "http://127.0.0.1:8096/ScheduledTasks", headers=jf_auth_hdr)
+                    if st_t == 200:
+                        tasks_data = json.loads(body_t) or []
+                        running_tasks = [
+                            str(t.get("Name") or "")
+                            for t in tasks_data
+                            if isinstance(t, dict)
+                            and str(t.get("State") or "") == "Running"
+                            and ("Scan Media Library" in str(t.get("Name") or "") or "Collection" in str(t.get("Name") or ""))
+                        ]
+                        if not running_tasks:
+                            return []
+                    time.sleep(0.5)
+                return running_tasks
+
+            # Wait for initial library/collection scan tasks to settle before mutating BoxSets
+            _wait_jf_scan_idle()
+
             qs_col = urllib.parse.urlencode({"Name": "Disposable BoxSet", "Ids": movie_id})
             st_c, body_c = _http_req("POST", f"http://127.0.0.1:8096/Collections?{qs_col}", headers=jf_auth_hdr)
             assert st_c in (200, 201, 204), f"Failed creating synthetic BoxSet: HTTP {st_c}"
             live_bs = jf_client.items(item_types="BoxSet")
             assert isinstance(live_bs, list) and any(b.get("Name") == "Disposable BoxSet" for b in live_bs), live_bs
+            _wait_jf_scan_idle()
 
             col_deny = Path(td) / "live_cols_deny.json"
             col_deny.write_text(json.dumps({"allow_names": [], "deny_names": ["Disposable BoxSet"], "deny_ids": []}), encoding="utf-8")
@@ -873,11 +896,23 @@ def main() -> int:
                         movie_present = True
                         break
                 time.sleep(0.5)
-            assert movie_present, (
-                f"Movie {movie_id} missing after BoxSet delete: status={st_chk}, "
-                f"items={[{'Id': m.get('Id'), 'Name': m.get('Name')} for m in movies_chk]}, "
-                f"file_exists={synth_movie_file.exists()}"
-            )
+            if not movie_present:
+                st_nc, body_nc = _http_req(
+                    "GET",
+                    "http://127.0.0.1:8096/Items?IncludeItemTypes=Movie&Recursive=true&CollapseBoxSetItems=false",
+                    headers=jf_auth_hdr,
+                )
+                nc_items = json.loads(body_nc).get("Items") if st_nc == 200 else []
+                st_mv_single, _ = _http_req("GET", f"http://127.0.0.1:8096/Items/{movie_id}", headers=jf_auth_hdr)
+                running_diag = _wait_jf_scan_idle(timeout_sec=0.1)
+                raise AssertionError(
+                    f"Movie {movie_id} missing after BoxSet delete: status={st_chk}, "
+                    f"items={[{'Id': m.get('Id'), 'Name': m.get('Name'), 'Type': m.get('Type')} for m in movies_chk]}, "
+                    f"nocollapse_status={st_nc}, "
+                    f"nocollapse_items={[{'Id': m.get('Id'), 'Name': m.get('Name'), 'Type': m.get('Type')} for m in (nc_items or [])]}, "
+                    f"movie_single_status={st_mv_single}, boxset_single_status={st_bs_single}, "
+                    f"running_tasks={running_diag}, file_exists={synth_movie_file.exists()}"
+                )
             assert synth_movie_file.read_bytes() == orig_movie_bytes
             print("JELLYFIN_LIVE_BOXSET_REMOVAL_PRESERVES_MOVIE_OK")
         else:

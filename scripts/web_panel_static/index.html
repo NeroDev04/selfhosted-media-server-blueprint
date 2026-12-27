@@ -119,6 +119,53 @@
             <ol id="plan-steps-list" class="steps-list"></ol>
           </div>
         </div>
+        <div class="panel-card" id="apply-panel">
+          <div class="row-between">
+            <h3 id="apply-panel-heading">Local Apply &amp; Optional Start</h3>
+            <span class="pill pill-info" id="apply-mode-badge">DISABLED (READ-ONLY)</span>
+          </div>
+          <p class="muted" id="apply-disabled-hint">Read-only mode active. Restart locally with <code>python3 scripts/web_panel.py --enable-apply</code> to unlock authorized Apply and Start (loopback only, no raw Docker socket).</p>
+          <div id="apply-controls" class="hidden">
+            <div class="apply-grid">
+              <div class="apply-box">
+                <h4 id="apply-step1-heading">Step 1 — Apply Config (0600 .env &amp; State)</h4>
+                <p class="tiny muted" id="apply-step1-desc">Two-step confirmation bound to plan hash and single-use nonce. Never runs host setup scripts or prints secrets.</p>
+                <button type="button" class="btn btn-secondary" id="prepare-apply-btn">Prepare Apply Preview</button>
+                <div id="apply-confirm-box" class="confirm-box hidden">
+                  <p class="tiny" id="apply-hash-display"></p>
+                  <label class="option-toggle hidden" id="apply-overwrite-wrap">
+                    <input type="checkbox" id="apply-overwrite-cb">
+                    <span id="apply-overwrite-lbl">Create 0600 backup and update existing .env (preserve local secrets)</span>
+                  </label>
+                  <div class="hidden" id="apply-risk-wrap">
+                    <label for="apply-risk-input" id="apply-risk-lbl">Type CONFIRM to acknowledge risky/security-sensitive options</label>
+                    <input type="text" id="apply-risk-input" autocomplete="off" spellcheck="false" placeholder="CONFIRM">
+                  </div>
+                  <label class="option-toggle">
+                    <input type="checkbox" id="apply-confirm-cb">
+                    <span id="apply-confirm-lbl">I reviewed the plan and authorize writing .env and state files (0600)</span>
+                  </label>
+                  <button type="button" class="btn btn-primary" id="execute-apply-btn">Apply Exact Plan</button>
+                </div>
+                <div id="apply-result" class="alert hidden" role="status"></div>
+              </div>
+              <div class="apply-box">
+                <h4 id="start-step2-heading">Step 2 — Optional Stack Start (Default OFF)</h4>
+                <p class="tiny muted" id="start-step2-desc">Available only after the exact current plan is applied. Re-checks Docker, Compose config, mount canaries, and secret presence.</p>
+                <button type="button" class="btn btn-secondary" id="prepare-start-btn" disabled>Check Readiness &amp; Prepare Start</button>
+                <div id="start-confirm-box" class="confirm-box hidden">
+                  <div id="start-readiness-details"></div>
+                  <label class="option-toggle" id="start-confirm-wrap">
+                    <input type="checkbox" id="start-confirm-cb">
+                    <span id="start-confirm-lbl">I authorize starting ONLY the selected Compose profiles/overlays</span>
+                  </label>
+                  <button type="button" class="btn btn-primary" id="execute-start-btn">Start Selected Stack</button>
+                </div>
+                <div id="start-result" class="alert hidden" role="status"></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="view-export" class="view hidden">

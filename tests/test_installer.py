@@ -545,6 +545,7 @@ class InstallerOptionalStartTests(unittest.TestCase):
         return cfg
 
     def _write_canaries(self) -> None:
+        (self.root / "data" / "media").mkdir(parents=True, exist_ok=True)
         for sub in ("data", "media"):
             p = self.root / sub / ".mount_ok"
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -711,10 +712,11 @@ class InstallerOptionalStartTests(unittest.TestCase):
         self.assertNotIn("down", up_cmd)
         self.assertEqual(up_cmd[-2:], ["up", "-d"])
 
-        # Simulate docker compose up failure with secret text and verify sanitization
+        # Simulate docker compose up failure with long pull prefix + secret text and verify tail & sanitization
+        long_pull_prefix = ("Pulling fs layer 0B\n" * 40)
         def fail_up_runner(cmd, **_kw):
             if cmd[-2:] == ["up", "-d"]:
-                return subprocess.CompletedProcess(cmd, 1, "", "boom api_key=SECRET_XYZ99")
+                return subprocess.CompletedProcess(cmd, 1, "", long_pull_prefix + "boom api_key=SECRET_XYZ99")
             return subprocess.CompletedProcess(cmd, 0, "27.0", "")
 
         st_fail = ic.start_stack(
@@ -728,6 +730,7 @@ class InstallerOptionalStartTests(unittest.TestCase):
         )
         self.assertFalse(st_fail["started"])
         self.assertEqual(st_fail["reason"], "compose_up_failed")
+        self.assertIn("boom", st_fail["error"])
         self.assertNotIn("SECRET_XYZ99", st_fail["error"])
         self.assertTrue(st_fail["manual_next_steps"])
 

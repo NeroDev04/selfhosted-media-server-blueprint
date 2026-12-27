@@ -14,6 +14,29 @@ const WEB_UI = {
     nav_export: "Export",
     logout: "Sign out",
     mode_pill: "READ-ONLY / PLAN-ONLY",
+    mode_apply_pill: "AUTHORIZED APPLY ENABLED",
+    apply_panel_heading: "Local Apply & Optional Start",
+    apply_badge_off: "DISABLED (READ-ONLY)",
+    apply_badge_on: "ENABLED (--enable-apply)",
+    apply_disabled_hint: "Read-only mode active. Restart locally with: python3 scripts/web_panel.py --enable-apply (loopback only, no raw Docker socket).",
+    apply_step1_heading: "Step 1 — Apply Config (0600 .env & State)",
+    apply_step1_desc: "Two-step confirmation bound to plan hash and single-use nonce. Never runs host setup scripts or prints secrets.",
+    prepare_apply_btn: "Prepare Apply Preview",
+    apply_overwrite_lbl: "Create 0600 backup and update existing .env (preserve local secrets)",
+    apply_risk_lbl: "Type CONFIRM to acknowledge risky/security-sensitive options",
+    apply_confirm_lbl: "I reviewed the plan and authorize writing .env and state files (0600)",
+    execute_apply_btn: "Apply Exact Plan",
+    apply_ok: "Applied exact plan ({hash}). Check readiness below before optionally starting.",
+    apply_err_prefix: "Apply blocked/failed: {err}",
+    start_step2_heading: "Step 2 — Optional Stack Start (Default OFF)",
+    start_step2_desc: "Available only after the exact current plan is applied. Re-checks Docker, Compose config, mount canaries, and secret presence.",
+    prepare_start_btn: "Check Readiness & Prepare Start",
+    start_confirm_lbl: "I authorize starting ONLY the selected Compose profiles/overlays",
+    execute_start_btn: "Start Selected Stack",
+    start_ready: "Readiness checks passed. Ready to start only selected profiles/overlays.",
+    start_blocked: "Start blocked — prerequisites not met:",
+    start_ok: "Started exact selected stack: {cmd}",
+    start_err_prefix: "Start blocked/failed: {err}",
     valid_ok: "CONFIG VALID",
     valid_err: "NEEDS FIX",
     title_dashboard: "Dashboard",
@@ -87,6 +110,29 @@ const WEB_UI = {
     nav_export: "Export",
     logout: "Abmelden",
     mode_pill: "READ-ONLY / NUR PLANUNG",
+    mode_apply_pill: "AUTORISIERTES APPLY AKTIV",
+    apply_panel_heading: "Lokales Apply & optionaler Start",
+    apply_badge_off: "AUS (READ-ONLY)",
+    apply_badge_on: "AKTIV (--enable-apply)",
+    apply_disabled_hint: "Read-only-Modus aktiv. Lokal neu starten mit: python3 scripts/web_panel.py --enable-apply (nur Loopback, kein roher Docker-Socket).",
+    apply_step1_heading: "Schritt 1 — Konfiguration anwenden (0600 .env & State)",
+    apply_step1_desc: "Zweistufige Bestätigung mit Plan-Hash und Einmal-Nonce. Führt keine Host-Setup-Skripte aus und zeigt keine Secrets.",
+    prepare_apply_btn: "Apply-Vorschau vorbereiten",
+    apply_overwrite_lbl: "0600-Backup anlegen und bestehende .env aktualisieren (lokale Secrets bleiben erhalten)",
+    apply_risk_lbl: "CONFIRM eintippen, um riskante/sicherheitsrelevante Optionen zu bestätigen",
+    apply_confirm_lbl: "Plan geprüft — Schreiben von .env und State-Dateien (0600) autorisieren",
+    execute_apply_btn: "Exakten Plan anwenden",
+    apply_ok: "Exakter Plan angewandt ({hash}). Vor einem optionalen Start unten die Bereitschaft prüfen.",
+    apply_err_prefix: "Apply blockiert/fehlgeschlagen: {err}",
+    start_step2_heading: "Schritt 2 — Optionaler Stack-Start (Standard AUS)",
+    start_step2_desc: "Erst nach erfolgreichem Apply des exakten Plans verfügbar. Prüft erneut Docker, Compose-Konfiguration, Mount-Canaries und Secret-Präsenz.",
+    prepare_start_btn: "Bereitschaft prüfen & Start vorbereiten",
+    start_confirm_lbl: "Ich autorisiere das Starten NUR der gewählten Compose-Profile/Overlays",
+    execute_start_btn: "Gewählten Stack starten",
+    start_ready: "Bereitschaftsprüfung bestanden. Start nur der gewählten Profile/Overlays möglich.",
+    start_blocked: "Start blockiert — Voraussetzungen nicht erfüllt:",
+    start_ok: "Exakten ausgewählten Stack gestartet: {cmd}",
+    start_err_prefix: "Start blockiert/fehlgeschlagen: {err}",
     valid_ok: "KONFIGURATION GÜLTIG",
     valid_err: "PRÜFUNG NÖTIG",
     title_dashboard: "Dashboard",
@@ -159,6 +205,12 @@ const state = {
   status: null,
   config: null,
   plan: null,
+  applyEnabled: false,
+  applyNonce: "",
+  applyPlanSha: "",
+  appliedPlanSha: "",
+  startNonce: "",
+  startPlanSha: "",
 };
 
 function ui(key) {
@@ -266,7 +318,28 @@ function applyStaticLabels() {
   document.getElementById("nav-plan").textContent = ui("nav_plan");
   document.getElementById("nav-export").textContent = ui("nav_export");
   document.getElementById("logout-btn").textContent = ui("logout");
-  document.getElementById("mode-pill").textContent = ui("mode_pill");
+  const modePill = document.getElementById("mode-pill");
+  modePill.textContent = state.applyEnabled ? ui("mode_apply_pill") : ui("mode_pill");
+  modePill.className = state.applyEnabled ? "pill pill-warn" : "pill pill-info";
+  document.getElementById("apply-panel-heading").textContent = ui("apply_panel_heading");
+  const applyBadge = document.getElementById("apply-mode-badge");
+  applyBadge.textContent = state.applyEnabled ? ui("apply_badge_on") : ui("apply_badge_off");
+  applyBadge.className = state.applyEnabled ? "pill pill-warn" : "pill pill-info";
+  document.getElementById("apply-disabled-hint").textContent = ui("apply_disabled_hint");
+  document.getElementById("apply-disabled-hint").classList.toggle("hidden", state.applyEnabled);
+  document.getElementById("apply-controls").classList.toggle("hidden", !state.applyEnabled);
+  document.getElementById("apply-step1-heading").textContent = ui("apply_step1_heading");
+  document.getElementById("apply-step1-desc").textContent = ui("apply_step1_desc");
+  document.getElementById("prepare-apply-btn").textContent = ui("prepare_apply_btn");
+  document.getElementById("apply-overwrite-lbl").textContent = ui("apply_overwrite_lbl");
+  document.getElementById("apply-risk-lbl").textContent = ui("apply_risk_lbl");
+  document.getElementById("apply-confirm-lbl").textContent = ui("apply_confirm_lbl");
+  document.getElementById("execute-apply-btn").textContent = ui("execute_apply_btn");
+  document.getElementById("start-step2-heading").textContent = ui("start_step2_heading");
+  document.getElementById("start-step2-desc").textContent = ui("start_step2_desc");
+  document.getElementById("prepare-start-btn").textContent = ui("prepare_start_btn");
+  document.getElementById("start-confirm-lbl").textContent = ui("start_confirm_lbl");
+  document.getElementById("execute-start-btn").textContent = ui("execute_start_btn");
   document.getElementById("dash-prereq-heading").textContent = ui("dash_prereq");
   document.getElementById("dash-selected-heading").textContent = ui("dash_selected");
   document.getElementById("dash-roadmap-heading").textContent = ui("dash_roadmap");
@@ -319,10 +392,37 @@ async function refreshPlan() {
   }
   errBox.classList.add("hidden");
   state.plan = res.data;
+  resetPendingNonces();
   updateValidPill();
   renderDashboard();
   renderPlan();
   renderWizardValidation();
+}
+
+function resetPendingNonces() {
+  state.applyNonce = "";
+  state.applyPlanSha = "";
+  state.startNonce = "";
+  state.startPlanSha = "";
+  document.getElementById("apply-confirm-box").classList.add("hidden");
+  document.getElementById("start-confirm-box").classList.add("hidden");
+  document.getElementById("apply-confirm-cb").checked = false;
+  document.getElementById("apply-overwrite-cb").checked = false;
+  document.getElementById("apply-risk-input").value = "";
+  document.getElementById("start-confirm-cb").checked = false;
+  const curSha = state.plan ? state.plan.plan_sha256 : "";
+  document.getElementById("prepare-start-btn").disabled = !(state.applyEnabled && state.appliedPlanSha && curSha === state.appliedPlanSha);
+}
+
+function showResultBox(id, kind, text, hint) {
+  const box = document.getElementById(id);
+  clear(box);
+  box.className = `alert alert-${kind}`;
+  box.appendChild(document.createTextNode(text));
+  if (hint) {
+    box.appendChild(el("div", { class: "tiny", text: hint }));
+  }
+  box.classList.remove("hidden");
 }
 
 function renderDashboard() {
@@ -623,6 +723,9 @@ async function loadBootstrap() {
   state.catalogs = res.data.i18n;
   state.status = res.data.status;
   state.config = res.data.defaults;
+  state.applyEnabled = Boolean(res.data.apply_enabled);
+  state.appliedPlanSha = "";
+  applyStaticLabels();
   showApp();
   await refreshPlan();
   renderWizard();
@@ -681,6 +784,101 @@ function bindEvents() {
   });
   document.getElementById("download-config-btn").addEventListener("click", () => downloadExport("config"));
   document.getElementById("download-plan-btn").addEventListener("click", () => downloadExport("plan"));
+  document.getElementById("prepare-apply-btn").addEventListener("click", async () => {
+    const res = await apiFetch("/api/apply/prepare", {
+      method: "POST",
+      body: JSON.stringify({ config: state.config }),
+    });
+    if (!res.ok) {
+      showResultBox("apply-result", "error", ui("apply_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    state.applyNonce = res.data.nonce || "";
+    state.applyPlanSha = res.data.plan_sha256 || "";
+    document.getElementById("apply-hash-display").textContent = `plan_sha256: ${state.applyPlanSha}`;
+    document.getElementById("apply-overwrite-wrap").classList.toggle("hidden", !res.data.requires_overwrite);
+    document.getElementById("apply-risk-wrap").classList.toggle("hidden", !res.data.requires_confirm_risky);
+    document.getElementById("apply-confirm-cb").checked = false;
+    document.getElementById("apply-overwrite-cb").checked = false;
+    document.getElementById("apply-risk-input").value = "";
+    document.getElementById("apply-result").classList.add("hidden");
+    document.getElementById("apply-confirm-box").classList.remove("hidden");
+  });
+  document.getElementById("execute-apply-btn").addEventListener("click", async () => {
+    const res = await apiFetch("/api/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        config: state.config,
+        nonce: state.applyNonce,
+        plan_sha256: state.applyPlanSha,
+        confirm_apply: document.getElementById("apply-confirm-cb").checked,
+        allow_overwrite: document.getElementById("apply-overwrite-cb").checked,
+        confirm_risky_text: document.getElementById("apply-risk-input").value.trim(),
+      }),
+    });
+    state.applyNonce = "";
+    document.getElementById("apply-confirm-box").classList.add("hidden");
+    if (!res.ok || !res.data.applied) {
+      state.appliedPlanSha = "";
+      document.getElementById("prepare-start-btn").disabled = true;
+      showResultBox("apply-result", "error", ui("apply_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    state.appliedPlanSha = res.data.plan_sha256 || "";
+    document.getElementById("prepare-start-btn").disabled = false;
+    showResultBox("apply-result", "ok", ui("apply_ok").replace("{hash}", state.appliedPlanSha.slice(0, 12)), "");
+    const stRes = await apiFetch("/api/status");
+    if (stRes.ok) { state.status = stRes.data; renderDashboard(); }
+  });
+  document.getElementById("prepare-start-btn").addEventListener("click", async () => {
+    const res = await apiFetch("/api/start/prepare", {
+      method: "POST",
+      body: JSON.stringify({ config: state.config }),
+    });
+    if (!res.ok) {
+      showResultBox("start-result", "error", ui("start_err_prefix").replace("{err}", res.data.error || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    const det = document.getElementById("start-readiness-details");
+    clear(det);
+    if (!res.data.ready) {
+      state.startNonce = "";
+      det.appendChild(el("strong", { text: ui("start_blocked") }));
+      det.appendChild(el("ul", {}, (res.data.blockers || []).map((b) => el("li", { text: b }))));
+      document.getElementById("start-confirm-wrap").classList.add("hidden");
+      document.getElementById("execute-start-btn").classList.add("hidden");
+    } else {
+      state.startNonce = res.data.nonce || "";
+      state.startPlanSha = res.data.plan_sha256 || "";
+      det.appendChild(el("div", { class: "alert alert-ok", text: ui("start_ready") }));
+      if ((res.data.warnings || []).length) {
+        det.appendChild(el("ul", {}, res.data.warnings.map((w) => el("li", { text: w }))));
+      }
+      document.getElementById("start-confirm-wrap").classList.remove("hidden");
+      document.getElementById("execute-start-btn").classList.remove("hidden");
+    }
+    document.getElementById("start-confirm-cb").checked = false;
+    document.getElementById("start-confirm-box").classList.remove("hidden");
+    document.getElementById("start-result").classList.add("hidden");
+  });
+  document.getElementById("execute-start-btn").addEventListener("click", async () => {
+    const res = await apiFetch("/api/start", {
+      method: "POST",
+      body: JSON.stringify({
+        config: state.config,
+        nonce: state.startNonce,
+        plan_sha256: state.startPlanSha,
+        confirm_start: document.getElementById("start-confirm-cb").checked,
+      }),
+    });
+    state.startNonce = "";
+    document.getElementById("start-confirm-box").classList.add("hidden");
+    if (!res.ok || !res.data.started) {
+      showResultBox("start-result", "error", ui("start_err_prefix").replace("{err}", res.data.error || res.data.reason || `HTTP ${res.status}`), res.data.hint || "");
+      return;
+    }
+    showResultBox("start-result", "ok", ui("start_ok").replace("{cmd}", res.data.compose_command_display || ""), "");
+  });
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST", body: "{}" });
     state.csrf = "";
@@ -689,9 +887,14 @@ function bindEvents() {
     state.status = null;
     state.config = null;
     state.plan = null;
+    state.applyEnabled = false;
+    state.appliedPlanSha = "";
+    resetPendingNonces();
     document.getElementById("global-alert").classList.add("hidden");
     document.getElementById("login-error").classList.add("hidden");
     document.getElementById("export-status").classList.add("hidden");
+    document.getElementById("apply-result").classList.add("hidden");
+    document.getElementById("start-result").classList.add("hidden");
     updateValidPill();
     showLogin();
   });

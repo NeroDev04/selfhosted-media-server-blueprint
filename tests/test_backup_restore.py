@@ -231,6 +231,51 @@ class BackupRestoreTests(unittest.TestCase):
             cp = subprocess.run([str(RESTORE_SH), "--dry-run", str(arch)], text=True, capture_output=True, timeout=30)
             self.assertNotEqual(cp.returncode, 0)
 
+    def test_backup_skips_symlinks_and_restore_rejects_empty_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            _make_wal_sqlite(src / "config" / "demo" / "demo.db")
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            outside = t / "outside.db"
+            _make_wal_sqlite(outside, "outside")
+            os.symlink(outside, src / "config" / "demo" / "linked.db")
+            cp_dry = subprocess.run(
+                [str(BACKUP_SH), "--dry-run"],
+                env=self._base_env(t),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertIn("Found 1 SQLite database(s)", cp_dry.stdout)
+
+            cp_bak = subprocess.run(
+                [str(BACKUP_SH)],
+                env=self._base_env(t),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_bak.returncode, 0, cp_bak.stderr + cp_bak.stdout)
+            archives = list((t / "bak").glob("mediaserver_configs_*.tar.gz"))
+            self.assertEqual(len(archives), 1)
+            with tarfile.open(archives[0], "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("sqlite_snapshots/config/demo/demo.db", names)
+            self.assertNotIn("sqlite_snapshots/config/demo/linked.db", names)
+
+            empty_arch = t / "empty_snap.tar.gz"
+            _make_archive(empty_arch, b"")
+            cp_res = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(empty_arch)],
+                env={**os.environ, "MIN_SQLITE_DBS": "1"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

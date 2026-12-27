@@ -732,6 +732,7 @@ services:
       - ${CONFIG_DIR:-./runtime/config}/diun:/data
       - ./scripts/diun_collect.sh:/usr/local/bin/diun_collect.sh:ro
     networks:
+      - default
       - socket-proxy-net
     depends_on:
       socket-proxy:

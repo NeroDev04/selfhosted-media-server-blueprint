@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)**, **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)**, **Etappe 4 (`#4` — Read-only Bootstrap-Vorschau Standard; Opt-in `--enable-apply` API-Verdrahtung nur mit In-Memory-Key-Discovery, `.env` unverändert, 0 Indexer)**, **Etappe 5 (`#5` — CLI-only `scripts/update_stack.py`, Dry-run-Standard, unveränderliche `@sha256`-Digests, verifiziertes Pflicht-Backup, sequentielles `--no-deps`, DE/EN-Rollback-Anleitung)**, **Etappe 6 (`#6` — Opt-in Storage-Ausfall-Scan-Guard in `scripts/toolkit/scan_guard.py`, atomarer `0600`-Status, Mount-Identitätsprüfung, Hysterese, deduplizierte Opt-in-Alerts, live-verifizierte reversible Jellyfin-`RefreshLibrary`-Trigger-Pause/Wiederherstellung, Read-only-Doctor-Status)** sowie der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Alle 7 priorisierten Roadmap-Etappen (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)** sowie der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sind **umgesetzt** (ehrliche Einzelabgrenzungen unten; der eigenständige `install.py --apply --yes`-Clean-Host-E2E bleibt **Geplant**). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
@@ -25,7 +25,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | **Umgesetzt** *(Opt-in `--enable-apply`)* | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
 | **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | **Umgesetzt** *(CLI-only)* | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
 | **6. Mount-Ausfall-Schutz** | **#6** Opt-in-Blockade für Bibliotheks-Scans in `media-sync` | **Umgesetzt** *(Opt-in)* | Schutz der Bibliotheks-Metadaten bei fehlenden oder wackeligen Speicher-Mounts |
-| **7. Visuelle E2E & ARM64-Matrix** | **#8** Reproduzierbare synthetische Screenshots / Browser-E2E + ARM64-CI-Matrix | Geplant | Verifizierte UI-Regressionen, ehrliche anonymisierte Vorschauen und vollwertige ARM64-Abdeckung |
+| **7. Visuelle E2E & ARM64-Matrix** | **#8** Reproduzierbare synthetische Screenshots / Browser-E2E + ARM64-CI-Matrix | **Umgesetzt** *(CI-Artefakte; keine GPU-Runner)* | Verifizierte UI-Regressionen, ehrliche anonymisierte Vorschauen und native `amd64`/`arm64`-Abdeckung |
 
 ## Detaillierte Roadmap-Punkte
 
@@ -68,7 +68,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #3 — Explizit lokal autorisiertes Apply & Start im Web-Panel *(Etappe 3)*
 - **Status:** **Umgesetzt** (nur per CLI-Flag `--enable-apply` und `--authorized-data-root`, standardmäßig `404` / read-only; zweistufiges kurzlebiges Einmal-Nonce gebunden an Session, Aktion, `plan_sha256` und Konfigurations-Hash; serverseitig fixierte Roots mit Traversal-/Symlink-Prüfung; `run_host_setup=False`; separater readiness-geprüfter Start; isolierter CI-Job `web-panel-apply-e2e`)
-- **Ehrliche Abgrenzung:** Keine `stop`/`down`/`prune`/`remove-orphans`/`update`/`bootstrap-apply`/Host-Setup-/rohen Docker-Socket-Routen. Die neuen Apply-/Start-UI-Elemente sind über HTTP-/Statik-Tests und den isolierten Compose-E2E-Job in CI verifiziert, aber noch nicht in einem Desktop-Browser durchgeklickt (Headless-CI besitzt kein Browser-Binary).
+- **Ehrliche Abgrenzung:** Keine `stop`/`down`/`prune`/`remove-orphans`/`update`/`bootstrap-apply`/Host-Setup-/rohen Docker-Socket-Routen. Die Apply-/Start-UI-Elemente sind über HTTP-/Statik-Tests, isolierten Compose-E2E und den Playwright-Browser-E2E-Workflow (`tests/visual_browser_e2e.py`, `amd64` + `arm64`, nur synthetische Daten) verifiziert.
 - **Nutzen:** Ermöglicht die lokale Einrichtung direkt im Browser, während `scripts/web_panel.py` ohne explizites Opt-in-Flag (`--enable-apply`) weiterhin strikt read-only / plan-only bleibt.
 - **Aufwand:** Mittel
 - **Abhängigkeiten:** #1 und #7 empfohlen; separates Bestätigungs-Nonce / `plan_sha256`-Bindung.
@@ -81,7 +81,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #4 — Web-Panel-Vorschau & Apply-Gate für `bootstrap_stack.py` *(Etappe 4)*
 - **Status:** **Umgesetzt** (`POST /api/bootstrap/preview` read-only Standard + `POST /api/bootstrap/apply` hinter `--enable-apply`; gemeinsame `bootstrap_stack.py`-v2-Engine mit Proxy-freiem Loopback-HTTP, serverseitig fixierten Ports & internen URLs, opt-in In-Memory-`discover_keys` unter `authorized_data_root`, `.env` unverändert, gemeinsames Lock + Drift-Re-Check + Einmal-`"bootstrap"`-Nonce, **0 Indexer**, Seerr/Bazarr manuell geführt, erweitertes Live-API-E2E gegen gepinnte Prowlarr-/Radarr-/Sonarr-Container)
-- **Ehrliche Abgrenzung:** Die neuen `#bootstrap-panel`-UI-Elemente sind über HTTP-/Statik-Tests und das Live-API-E2E in CI verifiziert, aber noch nicht interaktiv in einem Desktop-Browser durchgeklickt (Headless-CI besitzt kein Browser-Binary).
+- **Ehrliche Abgrenzung:** Vorschau- und Preset-Elemente im `#bootstrap-panel` sind über HTTP-/Statik-Tests, Live-API-E2E gegen gepinnte Container und den Playwright-Browser-E2E-Workflow (`tests/visual_browser_e2e.py`, `amd64` + `arm64`) verifiziert. Live-Bootstrap-Apply-Mutationen laufen im API-E2E-Harness (im Playwright-Job starten bewusst keine echten Upstream-Container).
 - **Nutzen:** Rundet den lokalen First-Run-Ablauf im Browser ab: zeigt geplante Dienstverknüpfungen secret-frei an und erlaubt `bootstrap_stack.py --apply` nur nach expliziter Freigabe.
 - **Aufwand:** Klein–Mittel
 - **Abhängigkeiten:** #2 und #3.
@@ -115,7 +115,8 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Scans starten erst wieder nach `N` aufeinanderfolgenden stabilen Speicherprüfungen.
 
 ### #8 — Reproduzierbare synthetische Screenshots / Browser-E2E & ARM64-CI-Matrix *(Etappe 7)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (`scripts/verify_ci_arch.sh` + native `ubuntu-24.04`-/ `ubuntu-24.04-arm`-Matrizen in `ci.yml`, `e2e-clean-host.yml`, `e2e-live-api.yml`, `e2e-optional-profiles.yml` + `tests/visual_browser_e2e.py` / `.github/workflows/e2e-visual-browser.yml` mit gepinntem `playwright==1.66.1`, `1280×800` & `390×844`, `EN`/`DE`, Read-only & `--enable-apply`, 14 Tage Screenshot-Artefakte)
+- **Ehrliche Abgrenzung:** Keine QEMU-Emulation; alle 21 gepinnten Images besitzen verifizierte `linux/amd64`- und `linux/arm64`-Manifeste (`cloudflared` und `tailscale` nur per Manifest geprüft — token-gebundene Laufzeit). Hardware-GPU-Overlays, voller Rootless-Docker-Support und Live-Discord-Statuskarten-PNGs liegen weiter außerhalb der CI.
 - **Nutzen:** Ersetzt manuelle Screenshot-Aufnahmen durch einen isolierten Browser-Job gegen synthetische Fixtures (Token nie sichtbar) und prüft Tests sowie Compose-Konfiguration nativ auf `arm64`/`aarch64`.
 - **Aufwand:** Klein–Mittel
 - **Abhängigkeiten:** Keine (in separatem/optionalem Workflow, damit schnelle PR-CI schlank bleibt).

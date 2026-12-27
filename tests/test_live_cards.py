@@ -238,6 +238,147 @@ class TestLiveCards(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_terminal_states_failed_pending_importing_unknown_completed_and_de(self) -> None:
+        from toolkit.sync_live_cards import classify_terminal_card_state
+
+        entry = {"message_id": "m1", "title": "Example Film", "last_pct": 64.0, "stage": "downloading"}
+
+        # 1. SAB queue API unavailable -> Unknown (never falsely Completed or Indexing!)
+        st, pct, det = classify_terminal_card_state("sab:n1", entry, sab_queue_available=False)
+        self.assertEqual(st, "Unknown")
+        self.assertEqual(pct, 64.0)
+        self.assertNotIn("indexing", det.lower())
+
+        # 2. SAB history Failed -> Failed (even when Radarr queue API is None)
+        st, pct, det = classify_terminal_card_state(
+            "sab:n1",
+            entry,
+            sab_queue_available=True,
+            sab_history=[{"nzo_id": "n1", "status": "Failed", "fail_message": "/secret/path/raw.mkv"}],
+            arr_queues={"radarr": None},
+        )
+        self.assertEqual(st, "Failed")
+        self.assertEqual(pct, 0.0)
+        self.assertNotIn("/secret/path", det)
+
+        # 3. Radarr importBlocked/error overrides SAB history Completed -> Failed
+        st, pct, det = classify_terminal_card_state(
+            "sab:n1",
+            entry,
+            sab_queue_available=True,
+            sab_history=[{"nzo_id": "n1", "status": "Completed"}],
+            arr_queues={"radarr": [{"downloadId": "N1", "trackedDownloadStatus": "error", "trackedDownloadState": "importBlocked", "errorMessage": "private/path"}]},
+        )
+        self.assertEqual(st, "Failed")
+        self.assertNotIn("private/path", det)
+
+        # 4. Radarr importPending -> Pending; importing -> Importing
+        st_p, _, _ = classify_terminal_card_state(
+            "sab:n1", entry, sab_queue_available=True,
+            arr_queues={"radarr": [{"downloadId": "n1", "trackedDownloadState": "importPending"}]},
+        )
+        self.assertEqual(st_p, "Pending")
+        st_i, _, _ = classify_terminal_card_state(
+            "sab:n1", entry, sab_queue_available=True,
+            arr_queues={"radarr": [{"downloadId": "n1", "trackedDownloadState": "importing"}]},
+        )
+        self.assertEqual(st_i, "Importing")
+
+        # 5. Missing *arr queue without proven failure -> Unknown (never Completed)
+        st_u, _, _ = classify_terminal_card_state(
+            "sab:n1", entry, sab_queue_available=True,
+            sab_history=[{"nzo_id": "n1", "status": "Completed"}],
+            arr_queues={"radarr": None},
+        )
+        self.assertEqual(st_u, "Unknown")
+
+        # 6. Normal clean completion
+        st_c, pct_c, _ = classify_terminal_card_state(
+            "sab:n1", entry, sab_queue_available=True,
+            sab_history=[{"nzo_id": "n1", "status": "Completed"}],
+            arr_queues={"radarr": []},
+        )
+        self.assertEqual((st_c, pct_c), ("Completed", 100.0))
+
+        # 7. delete_on_complete=True MUST preserve Failed/Unknown cards & DE labels + allowed_mentions
+        state = _MockDiscordState()
+        srv, url = _start_mock_discord(state)
+        try:
+            mgr = LiveCardManager(DiscordLiveTransport(url, allow_loopback_http=True), delete_on_complete=True, lang="de")
+            mgr.sync(slots_to_card_items({"slots": [{"nzo_id": "nf1", "filename": "Demo.Movie.2025.1080p", "percentage": "75", "status": "Downloading"}]}), now=10.0, apply_actions=True)
+            r_fail = mgr.sync(
+                [],
+                now=40.0,
+                apply_actions=True,
+                sab_queue_available=True,
+                arr_queues={"radarr": [{"downloadId": "nf1", "trackedDownloadStatus": "error", "trackedDownloadState": "importBlocked"}]},
+            )
+            self.assertEqual(r_fail["actions"][0]["op"], "failed")
+            self.assertEqual(len(mgr.export()), 1)
+            body = state.calls[-1][2]
+            self.assertEqual(body["allowed_mentions"], {"parse": []})
+            self.assertIn("Fehlgeschlagen", body["embeds"][0]["description"])
+            self.assertNotIn("indexing", body["embeds"][0]["description"].lower())
+            # Dedup: repeated failed cycle emits zero extra PATCH calls
+            calls_before = len(state.calls)
+            r_dup = mgr.sync(
+                [],
+                now=70.0,
+                apply_actions=True,
+                sab_queue_available=True,
+                arr_queues={"radarr": [{"downloadId": "nf1", "trackedDownloadStatus": "error", "trackedDownloadState": "importBlocked"}]},
+            )
+            self.assertEqual(r_dup["actions"], [])
+            self.assertEqual(len(state.calls), calls_before)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_media_sync_daemon_passes_queue_health_history_and_arr_queues(self) -> None:
+        import tempfile
+        import media_sync as ms_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            media_dir = root / "media"
+            data_dir.mkdir()
+            media_dir.mkdir()
+            (data_dir / ".mount_ok").write_text("", encoding="utf-8")
+            (media_dir / ".mount_ok").write_text("", encoding="utf-8")
+
+            s = SyncSettings(
+                data_dir=str(data_dir),
+                media_dir=str(media_dir),
+                require_separate_device=False,
+                state_file=str(data_dir / "state.json"),
+                heartbeat_file=str(root / "hb"),
+                dry_run=False,
+                live_cards_enabled=True,
+                radarr_url="http://radarr.invalid:7878",
+                radarr_key="dummy-radarr",
+                sabnzbd_url="http://sabnzbd.invalid:8080",
+                sabnzbd_key="dummy-sab",
+                notify_webhook_url="http://127.0.0.1:9/api/webhooks/1/tok",
+            )
+            daemon = ms_mod.MediaSyncRuntime(s, apply=False)
+            daemon.sab.get_misc_config = lambda: None  # type: ignore[method-assign]
+            daemon.live_cards.load({"sab:z99": {"message_id": "msg99", "title": "Synth Movie", "stage": "downloading", "last_pct": 88.0, "updated_at": 1.0}})
+
+            # SAB queue API down -> Unknown (never Completed)
+            daemon.sab.queue = lambda: None  # type: ignore[method-assign]
+            daemon.sab.history = lambda limit=25: []  # type: ignore[method-assign]
+            daemon.radarr.queue = lambda: []  # type: ignore[method-assign]
+            out_down = daemon.run_cycle(force_all=False)
+            self.assertEqual(out_down["tasks"]["live_cards"]["actions"][0]["op"], "unknown")
+
+            # SAB queue ok, Radarr failed import -> Failed (never Completed/Indexing)
+            daemon.sab.queue = lambda: {"slots": []}  # type: ignore[method-assign]
+            daemon.sab.history = lambda limit=25: [{"nzo_id": "z99", "status": "Completed"}]  # type: ignore[method-assign]
+            daemon.radarr.queue = lambda: [{"downloadId": "z99", "trackedDownloadStatus": "error", "trackedDownloadState": "importBlocked"}]  # type: ignore[method-assign]
+            out_fail = daemon.run_cycle(force_all=False)
+            self.assertEqual(out_fail["tasks"]["live_cards"]["actions"][0]["op"], "failed")
+
     def test_redirect_blocked_429_5xx_backoff_404_recovery_and_burst_cap(self) -> None:
         state = _MockDiscordState()
         srv, url = _start_mock_discord(state)

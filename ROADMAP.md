@@ -5,7 +5,7 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** Every item listed below is **Planned** (not implemented or active yet). Existing defaults and security boundaries remain unchanged on `main`.
+> **Status:** **Milestone 1 (`#1` + `#7`) is implemented** and verified with synthetic unit/integration and `SIGKILL` crash-recovery tests. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 
@@ -19,7 +19,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 
 | Milestone | Items | Status | Goal |
 | :--- | :--- | :--- | :--- |
-| **1. Diagnostics & Safe Recovery** | **#1** Read-only `doctor` mode + **#7** `install_in_progress` marker & `--resume` | Planned | Immediate beginner-friendly diagnosis and safe recovery after interrupted setups |
+| **1. Diagnostics & Safe Recovery** | **#1** Read-only `doctor` mode + **#7** `install_in_progress` marker & `--resume` | **Implemented** | Immediate beginner-friendly diagnosis and safe recovery after interrupted setups |
 | **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | Planned | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`, Seerr→Jellyfin/`*arr`) with **0 indexers** |
 | **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | Planned | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
 | **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | Planned | Complete first-run flow inside the loopback UI without exposing any secret values |
@@ -30,7 +30,8 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 ## Detailed Roadmap Items
 
 ### #1 — Read-Only `doctor` Diagnostic Mode *(Milestone 1, paired with #7)*
-- **Status:** Planned
+- **Status:** **Implemented** (`scripts/toolkit/installer_doctor.py`, `python3 scripts/install.py --doctor [--lang en|de] [--json]`; exit codes: `0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed)
+- **Honest limit:** Verified via synthetic fixtures, fake Compose runners, and a local loopback HTTP test server; full clean-host running-stack E2E remains in the Quality Track below.
 - **Value:** Gives beginners a single read-only command to inspect host prerequisites, incomplete install states, container health (`docker compose ps --format json`), HTTP reachability, and mount canaries — outputting actionable copy-paste fix commands without falsely flagging expected post-install port usage.
 - **Effort:** Small
 - **Dependencies:** None (paired with #7 so interrupted states are detected immediately).
@@ -42,7 +43,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Output renders cleanly in both EN and DE (`--lang en|de`) without leaking secrets or private paths.
 
 ### #7 — Safe `install_in_progress` Recovery Marker & `--resume` *(Milestone 1, paired with #1)*
-- **Status:** Planned
+- **Status:** **Implemented** (sibling `0600` `<state>.recovery.json` + non-blocking exclusive `fcntl.flock` `<state>.lock` in `scripts/toolkit/installer_core.py`, preserving backward compatibility with legacy pure-config `installer-state.json`)
 - **Value:** Records an atomic `0600` state transition around multi-step applies so interrupted runs cannot silently leave a half-configured stack behind.
 - **Effort:** Small
 - **Dependencies:** Paired with #1 (`doctor` surfaces the marker).

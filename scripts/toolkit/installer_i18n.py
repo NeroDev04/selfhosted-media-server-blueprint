@@ -109,6 +109,25 @@ UI_STRINGS_EN: dict[str, str] = {
     "err_non_int_apply_yes": "Non-interactive --apply requires --yes (and --confirm-risky for risky options).",
     "err_start_requires_apply": "--start-stack requires --apply --yes; refusing to start containers in dry-run mode.",
     "err_prefix": "ERROR: {msg}",
+    "doctor_title": "=== Self-Hosted Media Server Blueprint - Read-Only Doctor ===",
+    "doctor_state_line": "Install state:    {state} (exit={code})",
+    "doctor_state_healthy": "healthy",
+    "doctor_state_unhealthy": "unhealthy",
+    "doctor_state_inconsistent": "inconsistent",
+    "doctor_state_incomplete": "incomplete (resume required)",
+    "doctor_state_not_installed": "not_installed",
+    "doctor_state_unknown": "unknown",
+    "doctor_recovery_line": "Recovery marker:  install_in_progress=true (last phase: {phase})",
+    "doctor_secrets_title": "\nLocal secret presence (values never read out or displayed):",
+    "doctor_secret_present": "present",
+    "doctor_secret_missing": "missing",
+    "doctor_services_title": "\nSelected project services (docker compose ps):",
+    "doctor_oneshot_tag": "one-shot",
+    "doctor_http_title": "\nLocal HTTP checks (loopback known services only):",
+    "doctor_issues_title": "\nIssues:",
+    "doctor_next_steps_title": "\nSafe manual next steps:",
+    "doctor_port_note": "\nNote: Own running services occupying their configured ports are expected and never reported as conflicts.",
+    "recovery_incomplete_warn": "\n[WARN] Previous apply is incomplete (phase={phase}). Run `python3 scripts/install.py --doctor` and explicitly pass `--resume` to continue.",
 }
 
 BADGES_EN: dict[str, str] = {
@@ -228,6 +247,54 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"^(.+) already exists\. Refusing to overwrite without --allow-overwrite\.$"),
         r"\1 existiert bereits. Überschreiben ohne --allow-overwrite verweigert.",
+    ),
+    (
+        re.compile(r"^Previous apply is incomplete \(phase=([^)]+)\)\. Run `python3 scripts/install\.py --doctor` and pass `--resume --apply` explicitly with the matching config\.$"),
+        r"Ein vorheriges Apply ist unvollständig (Phase=\1). Führe `python3 scripts/install.py --doctor` aus und übergebe explizit `--resume --apply` mit passender Konfiguration.",
+    ),
+    (
+        re.compile(r"^Previous apply did not finish cleanly \(phase=([^)]+)\)\.$"),
+        r"Vorheriges Apply wurde nicht sauber beendet (Phase=\1).",
+    ),
+    (
+        re.compile(r"^Required service '([^']+)' container is missing\.$"),
+        r"Container für Pflichtdienst '\1' fehlt.",
+    ),
+    (
+        re.compile(r"^Required service '([^']+)' is (.+)\.$"),
+        r"Pflichtdienst '\1' hat Zustand \2.",
+    ),
+    (
+        re.compile(r"^Optional one-shot service '([^']+)' has not run yet\.$"),
+        r"Optionaler One-Shot-Dienst '\1' wurde noch nicht ausgeführt.",
+    ),
+    (
+        re.compile(r"^One-shot service '([^']+)' exited with state=([^ ]+) code=([^.]+)\.$"),
+        r"One-Shot-Dienst '\1' endete mit Zustand=\2 Exitcode=\3.",
+    ),
+    (
+        re.compile(r"^Service '([^']+)' is still starting; re-run doctor shortly\.$"),
+        r"Dienst '\1' startet noch; Doctor in Kürze erneut ausführen.",
+    ),
+    (
+        re.compile(r"^Local HTTP (?:health )?check failed for ([^ ]+) \(([^)]+)\)\.$"),
+        r"Lokaler HTTP-Check fehlgeschlagen für \1 (\2).",
+    ),
+    (
+        re.compile(r"^Resume explicitly after review: (.+)$"),
+        r"Nach Prüfung explizit fortsetzen: \1",
+    ),
+    (
+        re.compile(r"^Inspect logs: (.+)$"),
+        r"Logs prüfen: \1",
+    ),
+    (
+        re.compile(r"^Inspect one-shot logs: (.+)$"),
+        r"One-Shot-Logs prüfen: \1",
+    ),
+    (
+        re.compile(r"^Start selected stack: (.+)$"),
+        r"Ausgewählten Stack starten: \1",
     ),
 )
 

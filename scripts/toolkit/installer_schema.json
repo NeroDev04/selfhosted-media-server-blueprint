@@ -12,7 +12,8 @@
     "BESZEL_AGENT_KEY",
     "BESZEL_AGENT_TOKEN",
     "CLOUDFLARE_TUNNEL_TOKEN",
-    "CODE_SERVER_PASSWORD"
+    "CODE_SERVER_PASSWORD",
+    "RECYCLARR_API_KEY"
   ],
   "categories": [
     {
@@ -264,11 +265,12 @@
       "id": "quality-profiles",
       "category": "media",
       "title": "Quality Profile Sync (Recyclarr)",
-      "description": "One-shot Recyclarr container with an empty config directory (no bundled profiles or TRaSH IDs).",
+      "description": "Recyclarr v9 server/sync container with an empty config directory (no bundled profiles or TRaSH IDs; no host port published).",
       "prerequisites": [
-        "Place your own recyclarr.yml in CONFIG_DIR/recyclarr before running."
+        "Set RECYCLARR_API_KEY (>=32 chars, e.g. `openssl rand -hex 32`) or RECYCLARR_API_KEY_FILE locally in .env.",
+        "Place your own recyclarr.yml in CONFIG_DIR/recyclarr before running (or generate references via `scripts/recyclarr_presets.py`)."
       ],
-      "impact": "Runs only on demand (`docker compose run --rm recyclarr sync`); does not stay running.",
+      "impact": "Runs Recyclarr v9 server internally (no port published); run `docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview`, and restart after changing recyclarr.yml.",
       "default": false,
       "risk_level": "low",
       "security_sensitive": false,
@@ -276,7 +278,7 @@
       "services": ["recyclarr"],
       "ports": [],
       "manual_steps": [
-        "Review neutral starter skeletons under templates/recyclarr/ and copy your chosen config locally."
+        "Generate RECYCLARR_API_KEY locally (`openssl rand -hex 32`), preview/write recyclarr.yml via `scripts/recyclarr_presets.py` or `templates/recyclarr/`, start with `up -d recyclarr`, and restart after YAML edits."
       ]
     },
     {

@@ -265,17 +265,15 @@ def main() -> int:
     all_secrets = [radarr_key, sonarr_key, prowlarr_key, sab_key, jf_key]
     print("DISPOSABLE_KEYS_READY (5 services, values withheld)")
 
-    # Allow internal Docker service hostname `sabnzbd` in SABnzbd 5.x host_whitelist
-    # and create `movies`/`tv` categories (required by Radarr/Sonarr validation).
-    for params in (
-        {"mode": "set_config", "section": "misc", "keyword": "host_whitelist", "value": "sabnzbd,localhost,127.0.0.1"},
-        {"mode": "set_config", "section": "categories", "keyword": "movies", "name": "movies", "dir": "movies"},
-        {"mode": "set_config", "section": "categories", "keyword": "tv", "name": "tv", "dir": "tv"},
-    ):
-        sab_url = "http://127.0.0.1:8080/api?" + urllib.parse.urlencode({**params, "apikey": sab_key, "output": "json"})
-        st_s, body_s = _http_req("GET", sab_url)
-        assert st_s == 200 and json.loads(body_s).get("status") is not False, f"SABnzbd config {params['keyword']} failed: HTTP {st_s}"
-    print("SABNZBD_WHITELIST_AND_CATEGORIES_UPDATED")
+    # Do NOT pre-seed SABnzbd host_whitelist or categories: bootstrap_stack.py --preset conservative
+    # must configure SABnzbd prerequisites BEFORE dependent Radarr/Sonarr download-client POSTs
+    # so a truly fresh stack succeeds on the VERY FIRST apply!
+    sab_init_misc = json.loads(
+        _http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=misc&output=json&apikey={sab_key}")[1]
+    )["config"]["misc"]
+    init_wl = [str(x).lower() for x in sab_init_misc.get("host_whitelist", [])]
+    assert "sabnzbd" not in init_wl, f"Expected fresh SABnzbd host_whitelist without 'sabnzbd', got {init_wl}"
+    print("SABNZBD_CONFIRMED_FRESH (no 'sabnzbd' in host_whitelist yet)")
 
     # Write temporary env file strictly inside runner temp dir (mode 0600)
     with tempfile.TemporaryDirectory() as td:
@@ -298,53 +296,50 @@ def main() -> int:
                 + "\n"
             )
 
-        # ---- PART A: bootstrap_stack.py live dry-run, apply, verify, idempotency ----
+        # ---- PART A: Fresh stack bootstrap_stack.py + conservative/de preset dry-run, FIRST apply, idempotency ----
+        fresh_bk = Path(td) / "fresh-presets-backup.json"
         dry_cp = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--dry-run"],
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(env_path), "--loopback", "--dry-run",
+                "--preset", "conservative", "--preset-lang", "de",
+                "--preset-backup-file", str(fresh_bk),
+            ],
             text=True, capture_output=True, check=True,
         )
-        _assert_no_secrets(dry_cp.stdout + dry_cp.stderr, all_secrets, "bootstrap dry-run")
+        _assert_no_secrets(dry_cp.stdout + dry_cp.stderr, all_secrets, "bootstrap fresh preset dry-run")
         dry_json = json.loads(dry_cp.stdout)
-        assert dry_json["ok"] and dry_json["dry_run"]
+        assert dry_json["ok"] and dry_json["dry_run"] and not dry_json["preset_backup_saved"], dry_json
+        assert not fresh_bk.exists(), "Dry-run must NOT write preset backup!"
         planned = [a for a in dry_json["actions"] if a["status"] == "planned"]
-        assert len(planned) == 12, f"Expected 12 planned actions (6 radarr + 6 sonarr), got {len(planned)}"
+        assert len(planned) >= 18, f"Expected links + conservative/de presets planned, got {len(planned)}: {dry_json}"
 
-        # Confirm dry-run mutated NOTHING on live services
+        # Confirm dry-run mutated NOTHING on live fresh services
         assert _snapshot_arr_state("http://127.0.0.1:7878", radarr_key)["roots"] == []
         assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key)["roots"] == []
-        print("BOOTSTRAP_DRY_RUN_OK (12 planned, 0 mutated)")
+        assert json.loads(_http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})[1])["renameMovies"] is False
+        sab_chk_misc = json.loads(_http_req("GET", f"http://127.0.0.1:8080/api?mode=get_config&section=misc&output=json&apikey={sab_key}")[1])["config"]["misc"]
+        assert "sabnzbd" not in [str(x).lower() for x in sab_chk_misc.get("host_whitelist", [])]
+        print("BOOTSTRAP_DRY_RUN_OK (fresh links + presets planned, 0 mutated, 0 backup)")
 
+        # FIRST apply MUST succeed for BOTH Radarr and Sonarr SABnzbd download clients without any pre-seeding!
         app1_cp = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply", "--yes"],
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(env_path), "--loopback", "--apply", "--yes",
+                "--preset", "conservative", "--preset-lang", "de",
+                "--preset-backup-file", str(fresh_bk),
+            ],
             text=True, capture_output=True, check=False,
         )
-        _assert_no_secrets(app1_cp.stdout + app1_cp.stderr, all_secrets, "bootstrap apply #1")
-        if app1_cp.returncode != 0:
-            print("BOOTSTRAP_APPLY_1_REPORT:", app1_cp.stdout)
-            print("BOOTSTRAP_APPLY_1_STDERR:", app1_cp.stderr)
-            # Probe exact Radarr 400 validation message (sanitized; never print keys!)
-            probe_body = {
-                "enable": True, "protocol": "usenet", "priority": 1,
-                "removeCompletedDownloads": False, "removeFailedDownloads": False,
-                "name": "SABnzbd", "implementation": "Sabnzbd", "configContract": "SabnzbdSettings",
-                "fields": [
-                    {"name": "host", "value": "sabnzbd"}, {"name": "port", "value": 8080},
-                    {"name": "useSsl", "value": False}, {"name": "urlBase", "value": ""},
-                    {"name": "apiKey", "value": sab_key}, {"name": "username", "value": ""},
-                    {"name": "password", "value": ""}, {"name": "movieCategory", "value": "movies"},
-                ], "tags": [],
-            }
-            pst, ptxt = _http_req("POST", "http://127.0.0.1:7878/api/v3/downloadclient", headers={"X-Api-Key": radarr_key}, payload=probe_body)
-            safe_ptxt = ptxt
-            for s in all_secrets:
-                if s:
-                    safe_ptxt = safe_ptxt.replace(s, "***")
-            print(f"RADARR_SAB_PROBE HTTP {pst}: {safe_ptxt[:1200]}")
-            raise RuntimeError(f"bootstrap_stack.py --apply exited {app1_cp.returncode}")
+        _assert_no_secrets(app1_cp.stdout + app1_cp.stderr, all_secrets, "bootstrap fresh preset apply #1")
+        assert app1_cp.returncode == 0, f"First fresh apply failed: {app1_cp.stdout} {app1_cp.stderr}"
         app1_json = json.loads(app1_cp.stdout)
-        assert app1_json["ok"] and not app1_json["dry_run"], app1_json
+        assert app1_json["ok"] and not app1_json["dry_run"] and app1_json["preset_backup_saved"], app1_json
+        assert fresh_bk.is_file() and (os.stat(fresh_bk).st_mode & 0o777) == 0o600
+        _assert_no_secrets(fresh_bk.read_text(encoding="utf-8"), all_secrets, "fresh preset backup")
         created = [a for a in app1_json["actions"] if a["status"] == "created"]
-        assert len(created) == 12, f"Expected 12 created actions, got {len(created)}: {app1_json}"
+        assert len(created) == 12, f"Expected 12 created link actions on FIRST apply, got {len(created)}: {app1_json}"
 
         r_state1 = _snapshot_arr_state("http://127.0.0.1:7878", radarr_key)
         s_state1 = _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key)
@@ -357,11 +352,16 @@ def main() -> int:
         assert ("Jellyfin", "MediaBrowser") in r_state1["notifs"], r_state1
         assert ("Jellyfin", "MediaBrowser") in s_state1["notifs"], s_state1
         assert r_state1["indexers"] == [] and s_state1["indexers"] == [], "External indexers must remain empty!"
-        print("BOOTSTRAP_APPLY_1_OK (roots, tags, SABnzbd, Jellyfin verified; 0 indexers)")
+        print("BOOTSTRAP_APPLY_1_OK (FRESH stack: SAB presets -> both download clients created on FIRST apply; 0600 backup; 0 indexers)")
 
-        # Second run MUST be fully idempotent
+        # Second run MUST be fully idempotent (0 created, 0 updated, 0 planned)
         app2_cp = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply", "--yes"],
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(env_path), "--loopback", "--apply", "--yes",
+                "--preset", "conservative", "--preset-lang", "de",
+                "--preset-backup-file", str(fresh_bk),
+            ],
             text=True, capture_output=True, check=True,
         )
         _assert_no_secrets(app2_cp.stdout + app2_cp.stderr, all_secrets, "bootstrap apply #2")
@@ -468,12 +468,9 @@ def main() -> int:
             assert wp_env.read_bytes() == wp_env_orig, "2nd web bootstrap apply must NOT modify .env!"
             print("WEB_PANEL_BOOTSTRAP_E2E_OK (preview 2 planned -> apply 2 created -> re-preview/apply 0 changes, .env untouched, 0 secrets)")
 
-            # ---- PART A1.6: Opt-in conservative first-run presets (DE) live E2E via Web Panel ----
+            # ---- PART A1.6: Web Panel confirms conservative/de preset state & preserves custom field ----
             preset_bk = wp_dir / "bootstrap-presets-backup.json"
             assert not preset_bk.exists()
-            st_rnm0, body_rnm0 = _http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})
-            assert st_rnm0 == 200 and json.loads(body_rnm0)["renameMovies"] is False, body_rnm0
-
             st_prp1, _, raw_prp1 = _wp_req(
                 "POST",
                 "/api/bootstrap/preview",
@@ -484,33 +481,9 @@ def main() -> int:
             assert st_prp1 == 200, raw_prp1
             prp1 = json.loads(raw_prp1)
             assert prp1["ok"] and prp1["dry_run"] and not prp1["preset_backup_saved"], prp1
-            assert prp1["summary"]["planned"] >= 6, prp1
+            assert prp1["summary"]["planned"] == 0 and prp1["summary"]["error"] == 0, prp1
             assert not preset_bk.exists(), "Preset preview must NOT write backup file!"
-            st_rnm_chk, body_rnm_chk = _http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})
-            assert st_rnm_chk == 200 and json.loads(body_rnm_chk)["renameMovies"] is False, "Preset preview must NOT mutate Radarr!"
-
-            st_pra1, _, raw_pra1 = _wp_req(
-                "POST",
-                "/api/bootstrap/apply",
-                {
-                    "config": wp_cfg,
-                    "discover_keys": True,
-                    "preset_profile": "conservative",
-                    "preset_lang": "de",
-                    "nonce": prp1["nonce"],
-                    "plan_sha256": prp1["plan_sha256"],
-                    "confirm_bootstrap": True,
-                    "lang": "de",
-                },
-                wp_auth,
-            )
-            _assert_no_secrets(raw_pra1, all_secrets_wp, "web-panel preset apply #1")
-            assert st_pra1 == 200, raw_pra1
-            pra1 = json.loads(raw_pra1)
-            assert pra1["ok"] and pra1["applied"] and pra1["preset_backup_saved"], pra1
-            assert wp_env.read_bytes() == wp_env_orig, "Preset apply must NOT modify .env!"
-            assert preset_bk.is_file() and (os.stat(preset_bk).st_mode & 0o777) == 0o600
-            _assert_no_secrets(preset_bk.read_text(encoding="utf-8"), all_secrets_wp, "preset backup file")
+            assert wp_env.read_bytes() == wp_env_orig, "Preset preview must NOT modify .env!"
 
             # Verify real upstream state on pinned Radarr 7.x, Sonarr 4.x, SABnzbd 5.x
             r_nm = json.loads(_http_req("GET", "http://127.0.0.1:7878/api/v3/config/naming", headers={"X-Api-Key": radarr_key})[1])
@@ -532,17 +505,6 @@ def main() -> int:
             assert "sabnzbd" in sab_misc_safe["host_whitelist"] and "*" not in sab_misc_safe["host_whitelist"], sab_misc_safe
             assert sab_srv == [], f"SABnzbd servers must stay empty, got count={len(sab_srv)}"
 
-            # Idempotent re-preview & re-apply => 0 planned / 0 updated
-            st_prp2, _, raw_prp2 = _wp_req(
-                "POST",
-                "/api/bootstrap/preview",
-                {"config": wp_cfg, "discover_keys": True, "preset_profile": "conservative", "preset_lang": "de", "lang": "de"},
-                wp_auth,
-            )
-            assert st_prp2 == 200, raw_prp2
-            prp2 = json.loads(raw_prp2)
-            assert prp2["ok"] and prp2["summary"]["planned"] == 0 and prp2["summary"]["error"] == 0, prp2
-
             # Live customization preservation: bump Radarr minimumFreeSpaceWhenImporting -> 4096, preset MUST preserve it
             r_mm_custom = dict(r_mm)
             r_mm_custom["minimumFreeSpaceWhenImporting"] = 4096
@@ -563,7 +525,7 @@ def main() -> int:
             prp3 = json.loads(raw_prp3)
             r_mm_act = next(a for a in prp3["actions"] if a["service"] == "radarr" and a["kind"] == "preset" and a["target"] == "mediamanagement")
             assert r_mm_act["status"] == "skipped_customized", r_mm_act
-            print("WEB_PANEL_PRESETS_LIVE_E2E_OK (preview 0 writes -> apply + 0600 backup -> idempotent 0 planned -> custom preserved, 0 servers/indexers)")
+            print("WEB_PANEL_PRESETS_LIVE_E2E_OK (0 planned idempotent + custom preserved, 0 servers/indexers)")
         finally:
             wp_srv.shutdown()
             wp_srv.server_close()

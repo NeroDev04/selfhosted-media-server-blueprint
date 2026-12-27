@@ -27,6 +27,8 @@ class _FakeHttpClient:
         self.calls: list[tuple[str, str, object]] = []
         self.fail_put_substring: str | None = None
         self.fail_marker: str | None = None
+        self.require_sab_whitelist_for_client: bool = False
+        self.fail_sab_set_keyword: str | None = None
         self.radarr_ver = radarr_ver
         self.sonarr_ver = sonarr_ver
         self.sab_ver = sab_ver
@@ -148,6 +150,10 @@ class _FakeHttpClient:
                 if path == "/api/v3/tag":
                     self.arr_tags[app].append(data)
                 elif path == "/api/v3/downloadclient":
+                    if self.require_sab_whitelist_for_client:
+                        wl = [str(x).lower() for x in self.sab_misc.get("host_whitelist", [])]  # type: ignore[union-attr]
+                        if "sabnzbd" not in wl:
+                            return 400, None, "HTTP 400 SABnzbd host_whitelist rejected hostname 'sabnzbd'"
                     self.arr_clients[app].append(data)
                 elif path == "/api/v3/notification":
                     self.arr_notifs[app].append(data)
@@ -189,6 +195,8 @@ class _FakeHttpClient:
                 if sec == "misc":
                     kw = qs["keyword"][0]
                     val = qs["value"][0]
+                    if self.fail_sab_set_keyword == kw:
+                        return 500, None, "HTTP 500 simulated SABnzbd preset failure"
                     if kw == "host_whitelist":
                         self.sab_misc["host_whitelist"] = [p.strip() for p in val.split(",") if p.strip()]
                     elif kw in ("auto_browser", "check_new_rel"):
@@ -480,6 +488,87 @@ class BootstrapPresetTests(unittest.TestCase):
             self.assertEqual(len(fake.mutations()), muts)
             statuses = {(a["service"], a["target"]): a["status"] for a in rep2["actions"] if a["kind"] == "preset"}
             self.assertEqual(statuses[("sabnzbd", "misc")], "exists")
+
+    def test_sab_whitelist_and_categories_applied_before_arr_download_clients(self) -> None:
+        fake = _FakeHttpClient()
+        fake.require_sab_whitelist_for_client = True
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            # Dry-run remains strictly read-only (0 mutations, 0 backup)
+            rep_dry = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=False,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep_dry["ok"], rep_dry)
+            self.assertEqual(fake.mutations(), [])
+            self.assertFalse(bk.exists())
+
+            # FIRST apply MUST succeed for both Radarr & Sonarr SABnzbd download clients
+            rep1 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep1["ok"], rep1)
+            self.assertEqual(len(fake.arr_clients["radarr"]), 1)
+            self.assertEqual(len(fake.arr_clients["sonarr"]), 1)
+            self.assertIn("sabnzbd", fake.sab_misc["host_whitelist"])
+            self.assertEqual(fake.sab_servers, [])
+
+            # Second apply MUST make 0 mutations
+            mut_before = len(fake.mutations())
+            rep2 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep2["ok"], rep2)
+            self.assertEqual(len(fake.mutations()), mut_before)
+
+    def test_failed_sab_preset_blocks_dependent_download_client_posts(self) -> None:
+        fake = _FakeHttpClient()
+        fake.require_sab_whitelist_for_client = True
+        fake.fail_sab_set_keyword = "host_whitelist"
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            rep = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=bk,
+            )
+            self.assertFalse(rep["ok"])
+            self.assertEqual(fake.arr_clients["radarr"], [])
+            self.assertEqual(fake.arr_clients["sonarr"], [])
+            self.assertFalse(any(m == "POST" and "/api/v3/downloadclient" in u for m, u, _ in fake.mutations()))
+            dc_acts = [a for a in rep["actions"] if a["kind"] == "download_client" and a["target"] == "SABnzbd"]
+            self.assertEqual(len(dc_acts), 2)
+            self.assertTrue(all(a["status"] == "skipped" and "blocked by failed SABnzbd preset prerequisite" in a["detail"] for a in dc_acts), dc_acts)
+            self.assertIn("blockiert wegen fehlgeschlagener SABnzbd-Preset-Voraussetzung", bootstrap_stack._localize_note(dc_acts[0]["detail"], "de"))
 
 
 if __name__ == "__main__":

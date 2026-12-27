@@ -28,7 +28,7 @@ OPTIONAL_PROFILES: tuple[tuple[str, str], ...] = (
     ("usenet", "SABnzbd, Prowlarr (authorized Usenet sources configured locally)"),
     ("requests", "Seerr request frontend (unpatched upstream image)"),
     ("retention", "Maintainerr retention rules engine (read-only media mount)"),
-    ("quality-profiles", "Recyclarr one-shot sync container (no bundled YAMLs)"),
+    ("quality-profiles", "Recyclarr v9 server/sync container (requires local RECYCLARR_API_KEY)"),
     ("automation", "media-sync daemon (dry-run & proposal-only by default)"),
     ("monitoring", "socket-proxy (GET-only), Beszel, Beszel Agent, Dozzle"),
     ("updates", "socket-proxy + Diun read-only update collector"),
@@ -416,7 +416,7 @@ def run_wizard(args: argparse.Namespace) -> int:
     print("      Copy templates/jellyfin/branding-profile.example.json, then run:")
     print("      python3 scripts/jellyfin_config.py --profile <LOCAL_PROFILE.json>")
     if "quality-profiles" in selected_profiles:
-        print("  11. Optional Recyclarr neutral starter skeletons: templates/recyclarr/radarr-hd-bluray-web.yml.example & sonarr-hd-bluray-web.yml.example")
+        print("  11. Recyclarr v9 (profile quality-profiles): set RECYCLARR_API_KEY (>=32 chars, openssl rand -hex 32) or RECYCLARR_API_KEY_FILE in 0600 .env; generate recyclarr.yml references via scripts/recyclarr_presets.py (restart recyclarr after YAML edits).")
     print("  12. Optional bare-metal Linux thermal unit template: host/systemd/cpu-thermal-limit.service.example")
     return 0
 

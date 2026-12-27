@@ -224,10 +224,13 @@
     },
     "quality-profiles": {
       "title": "Qualitätsprofil-Sync (Recyclarr)",
-      "description": "One-Shot-Recyclarr-Container mit leerem Konfigurationsordner (keine gebündelten Profile oder TRaSH-IDs).",
-      "prerequisites": ["Eigene recyclarr.yml vor der Ausführung unter CONFIG_DIR/recyclarr ablegen."],
-      "impact": "Läuft nur bei Bedarf (`docker compose run --rm recyclarr sync`); kein dauerhafter Daemon.",
-      "manual_steps": ["Neutrale Starter-Skelette unter templates/recyclarr/ prüfen und gewünschte Konfiguration lokal kopieren."]
+      "description": "Recyclarr-v9-Server/Sync-Container mit leerem Konfigurationsordner (keine gebündelten Profile oder TRaSH-IDs; kein Host-Port veröffentlicht).",
+      "prerequisites": [
+        "RECYCLARR_API_KEY (>=32 Zeichen, z. B. `openssl rand -hex 32`) oder RECYCLARR_API_KEY_FILE lokal in .env setzen.",
+        "Eigene recyclarr.yml unter CONFIG_DIR/recyclarr ablegen (oder Referenzen über `scripts/recyclarr_presets.py` erzeugen)."
+      ],
+      "impact": "Startet den Recyclarr-v9-Server intern (kein veröffentlichter Port); Vorschau per `docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview`, nach YAML-Änderung Container neu starten.",
+      "manual_steps": ["RECYCLARR_API_KEY lokal erzeugen (`openssl rand -hex 32`), recyclarr.yml per `scripts/recyclarr_presets.py` oder `templates/recyclarr/` anlegen, mit `up -d recyclarr` starten und nach YAML-Änderungen neu starten."]
     },
     "automation": {
       "title": "Automatisierungs-Daemon (media-sync)",

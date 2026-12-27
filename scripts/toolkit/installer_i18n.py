@@ -221,6 +221,18 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"Profil '\1' benötigt das Caddyfile unter \2 (aus templates/caddy/Caddyfile.example kopieren).",
     ),
     (
+        re.compile(r"^Profile 'quality-profiles' requires non-empty local setting 'RECYCLARR_API_KEY' \(>=32 chars, e\.g\. openssl rand -hex 32\) or 'RECYCLARR_API_KEY_FILE' in (.+)\.$"),
+        r"Profil 'quality-profiles' benötigt lokal 'RECYCLARR_API_KEY' (>=32 Zeichen, z. B. openssl rand -hex 32) oder 'RECYCLARR_API_KEY_FILE' in \1.",
+    ),
+    (
+        re.compile(r"^Profile 'quality-profiles' setting 'RECYCLARR_API_KEY' must be at least 32 characters \(value withheld; generate locally with openssl rand -hex 32\)\.$"),
+        r"Profil 'quality-profiles': 'RECYCLARR_API_KEY' muss mindestens 32 Zeichen lang sein (Wert verborgen; lokal mit openssl rand -hex 32 erzeugen).",
+    ),
+    (
+        re.compile(r"^Profile 'quality-profiles' has no (.+) yet \(configure it and restart recyclarr before syncing\)\.$"),
+        r"Profil 'quality-profiles' hat noch keine \1 (vor dem Sync anlegen und recyclarr neu starten).",
+    ),
+    (
         re.compile(r"^Profile 'quality-profiles' has no (.+) yet \(one-shot container will exit until configured\)\.$"),
         r"Profil 'quality-profiles' hat noch keine \1 (One-Shot-Container beendet sich bis zur Konfiguration).",
     ),

@@ -82,6 +82,8 @@ class ComposeAndEnvTests(unittest.TestCase):
             "BESZEL_AGENT_TOKEN",
             "CLOUDFLARE_TUNNEL_TOKEN",
             "CODE_SERVER_PASSWORD",
+            "RECYCLARR_API_KEY",
+            "RECYCLARR_API_KEY_FILE",
             "DOCKER_GID",
         ):
             self.assertEqual(env[secret_key], "", f"{secret_key} must be empty in .env.example")
@@ -243,6 +245,21 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(cp_ah_unset.returncode, 0, cp_ah_unset.stderr + cp_ah_unset.stdout)
         self.assertEqual(json.loads(cp_ah_unset.stdout)["services"]["autoheal"]["user"], "65534:65534")
         self.assertEqual(full["services"]["autoheal"]["user"], "65534:999")
+
+        # recyclarr exposes empty RECYCLARR_API_KEY / _FILE placeholders and publishes NO host port
+        cp_rec = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "quality-profiles", "config", "--format", "json"],
+            env={k: v for k, v in os.environ.items() if k not in ("RECYCLARR_API_KEY", "RECYCLARR_API_KEY_FILE")},
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(cp_rec.returncode, 0, cp_rec.stderr + cp_rec.stdout)
+        rec_svc = json.loads(cp_rec.stdout)["services"]["recyclarr"]
+        self.assertEqual(rec_svc["environment"]["RECYCLARR_API_KEY"], "")
+        self.assertEqual(rec_svc["environment"]["RECYCLARR_API_KEY_FILE"], "")
+        self.assertFalse(rec_svc.get("ports"), "recyclarr must NOT publish any host port")
 
         # diun needs outbound internet access (default) alongside internal socket-proxy-net
         cp_upd = subprocess.run(

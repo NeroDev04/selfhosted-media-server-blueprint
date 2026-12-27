@@ -389,6 +389,11 @@ class DoctorTests(unittest.TestCase):
 
     def test_healthy_oneshot_allowed_no_port_conflict_and_secret_presence_only(self) -> None:
         self._install_clean(profiles=["quality-profiles", "tools"], add_secret=True)
+        dummy_rec_key = "r" * 64
+        self.env_out.write_text(
+            self.env_out.read_text(encoding="utf-8") + f"\nRECYCLARR_API_KEY={dummy_rec_key}\n",
+            encoding="utf-8",
+        )
         calls: list[list[str]] = []
 
         def fake_runner(argv, **_kw):
@@ -415,7 +420,9 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(rep["install_state"], "healthy", rep)
         self.assertEqual(rep["exit_code"], doctor.EXIT_HEALTHY)
         self.assertEqual(rep["secret_presence"].get("CODE_SERVER_PASSWORD"), "present")
+        self.assertEqual(rep["secret_presence"].get("RECYCLARR_API_KEY"), "present")
         self.assertNotIn(self.secret, json.dumps(rep))
+        self.assertNotIn(dummy_rec_key, json.dumps(rep))
         # Doctor never invokes mutating docker compose commands
         for argv in calls:
             for forbidden in ("up", "down", "rm", "pull", "prune", "restart", "stop"):
@@ -711,7 +718,8 @@ class DoctorTests(unittest.TestCase):
         )
         self.assertEqual(rep["install_state"], "unhealthy")
         self.assertEqual(rep["exit_code"], doctor.EXIT_UNHEALTHY)
-        self.assertTrue(any("18989" in i and "radarr" in i and "sonarr" in i for i in rep["issues"]), rep["issues"])
+        conflict_hits = [i for i in rep["issues"] if "18989" in i and "radarr" in i and "sonarr" in i]
+        self.assertEqual(len(conflict_hits), 1, rep["issues"])
         # Inactive profile prowlarr (usenet not enabled) must NOT appear in conflict message
         self.assertFalse(any("prowlarr" in i for i in rep["issues"]), rep["issues"])
         self.assertFalse(any(":18989/" in u for u in seen_urls), seen_urls)
@@ -731,6 +739,49 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(rep_ok["install_state"], "healthy", rep_ok["issues"])
         self.assertTrue(any(":18989/ping" in u for u in seen_urls), seen_urls)
         self.assertTrue(any(":22989/ping" in u for u in seen_urls), seen_urls)
+
+    def test_quality_profiles_recyclarr_api_key_validation_and_presence(self) -> None:
+        self._install_clean(profiles=["quality-profiles"])
+        cfg = ic.load_config_file(self.state_out, self.schema)
+        plan = ic.build_plan(cfg, self.schema, env_example=self.env_example, env_output=self.env_out, state_output=self.state_out, dry_run=True)
+
+        def ok_runner(argv, **_kw):
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: no such network")
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            return _fake_cp(0, "")
+
+        # Missing both RECYCLARR_API_KEY and RECYCLARR_API_KEY_FILE fails closed
+        r_miss = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=ic.REPO_ROOT, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(r_miss["ready"])
+        self.assertTrue(any("RECYCLARR_API_KEY" in b for b in r_miss["blockers"]), r_miss["blockers"])
+        d_miss = doctor.run_doctor(schema=self.schema, env_example=self.env_example, env_output=self.env_out, state_output=self.state_out, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertEqual(d_miss["secret_presence"].get("RECYCLARR_API_KEY"), "missing")
+
+        # Too-short key fails closed WITHOUT echoing the value
+        short_dummy = "too-short-dummy-123"
+        orig_env = self.env_out.read_text(encoding="utf-8")
+        self.env_out.write_text(orig_env + f"\nRECYCLARR_API_KEY={short_dummy}\n", encoding="utf-8")
+        r_short = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=ic.REPO_ROOT, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(r_short["ready"])
+        self.assertTrue(any("at least 32 characters" in b for b in r_short["blockers"]), r_short["blockers"])
+        self.assertNotIn(short_dummy, json.dumps(r_short))
+
+        # Valid 32+ char key passes readiness without echoing value
+        valid_dummy = "a" * 64
+        self.env_out.write_text(orig_env + f"\nRECYCLARR_API_KEY={valid_dummy}\n", encoding="utf-8")
+        r_ok = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=ic.REPO_ROOT, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(any("RECYCLARR_API_KEY" in b for b in r_ok["blockers"]), r_ok["blockers"])
+        self.assertNotIn(valid_dummy, json.dumps(r_ok))
+        d_ok = doctor.run_doctor(schema=self.schema, env_example=self.env_example, env_output=self.env_out, state_output=self.state_out, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertEqual(d_ok["secret_presence"].get("RECYCLARR_API_KEY"), "present")
+        self.assertNotIn(valid_dummy, json.dumps(d_ok))
+
+        # RECYCLARR_API_KEY_FILE alone also satisfies readiness and doctor presence
+        self.env_out.write_text(orig_env + "\nRECYCLARR_API_KEY_FILE=/config/api_key\n", encoding="utf-8")
+        r_file = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=ic.REPO_ROOT, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(any("RECYCLARR_API_KEY" in b for b in r_file["blockers"]), r_file["blockers"])
 
 
 if __name__ == "__main__":

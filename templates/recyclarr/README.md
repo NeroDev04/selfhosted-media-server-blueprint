@@ -23,14 +23,29 @@ python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de 
 ```
 
 > [!NOTE]
-> **Recyclarr v9.x note:** CLI subcommands (`sync --preview`, `list`, `config create`) talk to `recyclarr serve`. Run `docker compose --profile quality-profiles up -d recyclarr && docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview` (or run `recyclarr serve` temporarily in a one-off container before executing `recyclarr sync --preview`). Only Recyclarr major version `9.x` is supported (fail-closed otherwise).
+> **Recyclarr v9.x Server/Sync & Required Local Key:** Starting in v9, Recyclarr runs an internal HTTP server (`recyclarr serve`, **no host port published**). Configure **either** `RECYCLARR_API_KEY` (minimum 32 characters; generate locally with `openssl rand -hex 32`) **or** `RECYCLARR_API_KEY_FILE` (container path to a `0600` key file) in your local `0600` `.env` before starting the `quality-profiles` profile. No default key is supplied, and startup fails closed when missing or shorter than 32 characters.
+>
+> ```bash
+> # 1. Start Recyclarr v9 server internally (no host port published)
+> docker compose --profile quality-profiles up -d recyclarr
+>
+> # 2. Preview changes safely before syncing
+> docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview
+>
+> # 3. After ANY change to recyclarr.yml, explicitly restart so the v9 server reloads it:
+> docker compose --profile quality-profiles restart recyclarr
+> docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview
+> ```
+>
+> **German TRaSH profile note (observed behavior):** The referenced official `[German] HD/UHD Bluray + WEB` profiles use `German DL` (`+11000`), `German` (`+10000`), and `minFormatScore: 0` (German + original audio preferred, English not strictly required, DE/EN single-language fallback, and **no automatic upgrades** because `upgrade.allowed: false`). Review upstream TRaSH docs before changing scores or enabling upgrades.
 
 ## Quick Local Setup (Manual Starter Skeleton)
 
 1. Copy one of the starter templates above to `${CONFIG_DIR}/recyclarr/recyclarr.yml`.
 2. Add your preferred language, quality definitions, and custom-format `trash_ids` from the official TRaSH-Guides.
-3. Supply API keys locally via environment variables (never commit real keys or filled YAML configs to Git).
-4. Preview before syncing (Recyclarr 9.x requires the explicit `recyclarr` executable in one-off runs):
+3. Set `RECYCLARR_API_KEY` (or `RECYCLARR_API_KEY_FILE`) plus `RADARR_API_KEY` / `SONARR_API_KEY` locally in `0600` `.env` (never commit real keys or filled YAML configs to Git).
+4. Start the server, preview before syncing, and explicitly restart after editing `recyclarr.yml`:
    ```bash
-   docker compose --profile quality-profiles run --rm recyclarr recyclarr sync --preview
+   docker compose --profile quality-profiles up -d recyclarr
+   docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview
    ```

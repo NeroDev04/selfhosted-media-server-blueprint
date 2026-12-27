@@ -1553,12 +1553,22 @@ def check_start_readiness(
             blockers.append(f"Profile 'proxy' requires Caddyfile at {caddyfile} (copy from templates/caddy/Caddyfile.example).")
 
     if "quality-profiles" in profiles:
+        rec_key = env_map.get("RECYCLARR_API_KEY", "").strip()
+        rec_key_file = env_map.get("RECYCLARR_API_KEY_FILE", "").strip()
+        if not rec_key and not rec_key_file:
+            blockers.append(
+                f"Profile 'quality-profiles' requires non-empty local setting 'RECYCLARR_API_KEY' (>=32 chars, e.g. openssl rand -hex 32) or 'RECYCLARR_API_KEY_FILE' in {env_output}."
+            )
+        elif rec_key and not rec_key_file and len(rec_key) < 32:
+            blockers.append(
+                "Profile 'quality-profiles' setting 'RECYCLARR_API_KEY' must be at least 32 characters (value withheld; generate locally with openssl rand -hex 32)."
+            )
         cfg_dir = env_map.get("CONFIG_DIR", "./runtime/config").strip() or "./runtime/config"
         rec_cfg = Path(cfg_dir) / "recyclarr" / "recyclarr.yml"
         if not rec_cfg.is_absolute():
             rec_cfg = repo_root / rec_cfg
         if not rec_cfg.is_file():
-            warnings.append(f"Profile 'quality-profiles' has no {rec_cfg} yet (one-shot container will exit until configured).")
+            warnings.append(f"Profile 'quality-profiles' has no {rec_cfg} yet (configure it and restart recyclarr before syncing).")
 
     if "automation" in profiles and not any(env_map.get(k, "").strip() for k in _AUTOMATION_KEY_NAMES):
         warnings.append("Profile 'automation' has no service API keys set yet; media-sync stays safe/idle until configured locally.")

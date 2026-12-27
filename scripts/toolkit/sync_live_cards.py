@@ -55,11 +55,148 @@ DEFAULT_ALLOWED_POSTER_HOSTS: frozenset[str] = frozenset(
 _STAGE_COLORS: dict[str, int] = {
     "downloading": 0x22C5DC,
     "queued": 0x8292A8,
+    "pending": 0x8292A8,
     "paused": 0xF89544,
+    "importing": 0xF89544,
     "indexing": 0xF89544,
     "completed": 0x25C58C,
     "failed": 0xF05264,
+    "unknown": 0x8292A8,
 }
+
+_STAGE_LABELS: dict[str, dict[str, str]] = {
+    "en": {
+        "downloading": "Downloading",
+        "queued": "Queued",
+        "pending": "Pending",
+        "paused": "Paused",
+        "importing": "Importing",
+        "indexing": "Indexing",
+        "completed": "Completed",
+        "failed": "Failed",
+        "unknown": "Unknown",
+    },
+    "de": {
+        "downloading": "Download läuft",
+        "queued": "Warteschlange",
+        "pending": "Ausstehend",
+        "paused": "Pausiert",
+        "importing": "Importiert",
+        "indexing": "Indizierung",
+        "completed": "Abgeschlossen",
+        "failed": "Fehlgeschlagen",
+        "unknown": "Unbekannt",
+    },
+}
+
+_DETAIL_LABELS: dict[str, dict[str, str]] = {
+    "en": {
+        "left_queue": "Left active download queue.",
+        "sab_failed": "Download failed (check local SABnzbd history).",
+        "sab_pending": "Download post-processing pending.",
+        "arr_failed": "Import failed or blocked (check local *arr queue).",
+        "arr_pending": "Import pending review in *arr queue.",
+        "arr_importing": "Import in progress.",
+        "api_unavailable": "Queue API unavailable; status unknown.",
+    },
+    "de": {
+        "left_queue": "Aktive Download-Warteschlange verlassen.",
+        "sab_failed": "Download fehlgeschlagen (lokalen SABnzbd-Verlauf prüfen).",
+        "sab_pending": "Download-Nachbearbeitung ausstehend.",
+        "arr_failed": "Import fehlgeschlagen oder blockiert (lokale *arr-Warteschlange prüfen).",
+        "arr_pending": "Import wartet auf Prüfung in der *arr-Warteschlange.",
+        "arr_importing": "Import läuft.",
+        "api_unavailable": "Warteschlangen-API nicht erreichbar; Status unbekannt.",
+    },
+}
+
+_SAB_PENDING_STATUSES: frozenset[str] = frozenset(
+    {"queued", "grabbing", "fetching", "extracting", "verifying", "repairing", "moving", "propagating"}
+)
+
+
+def _localize_stage(stage: str, lang: str) -> str:
+    clean = sanitize_text(stage or "Downloading")[:48]
+    table = _STAGE_LABELS.get(lang, _STAGE_LABELS["en"])
+    return table.get(clean.lower(), clean)
+
+
+def _detail_msg(key: str, lang: str) -> str:
+    table = _DETAIL_LABELS.get(lang, _DETAIL_LABELS["en"])
+    return table.get(key, _DETAIL_LABELS["en"].get(key, ""))
+
+
+def classify_terminal_card_state(
+    card_key: str,
+    entry: dict[str, Any],
+    *,
+    sab_queue_available: bool = True,
+    sab_history: Optional[list[dict[str, Any]]] = None,
+    arr_queues: Optional[dict[str, Optional[list[dict[str, Any]]]]] = None,
+    lang: str = "en",
+) -> tuple[str, float, str]:
+    """Classify a tracked card that left the active queue strictly from observed API data.
+
+    Returns ``(canonical_stage, progress_pct, detail_text)`` without exposing raw
+    upstream error strings, release names, credentials, or local file paths.
+    """
+    prev_pct = float(entry.get("last_pct") or 0.0)
+    if not sab_queue_available:
+        return "Unknown", prev_pct, _detail_msg("api_unavailable", lang)
+
+    nzo_id = card_key[4:].strip().lower() if card_key.startswith("sab:") else ""
+    norm_title = normalize_title(str(entry.get("title") or ""))
+
+    # 1. Inspect *arr queues first so post-download import failures override SAB "Completed".
+    arr_api_missing = False
+    if isinstance(arr_queues, dict):
+        for records in arr_queues.values():
+            if records is None:
+                arr_api_missing = True
+                continue
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                dl_id = str(rec.get("downloadId") or "").strip().lower()
+                rec_title = normalize_title(str(rec.get("title") or ""))
+                matched = bool(nzo_id and dl_id and dl_id == nzo_id) or (
+                    not nzo_id and bool(norm_title) and bool(rec_title) and rec_title == norm_title
+                )
+                if not matched:
+                    continue
+                t_status = str(rec.get("trackedDownloadStatus") or "").strip().lower()
+                t_state = str(rec.get("trackedDownloadState") or "").strip().lower()
+                r_status = str(rec.get("status") or "").strip().lower()
+                if t_status == "error" or t_state in ("failed", "importblocked") or r_status == "failed":
+                    return "Failed", 0.0, _detail_msg("arr_failed", lang)
+                if t_state == "importing":
+                    return "Importing", 100.0, _detail_msg("arr_importing", lang)
+                if t_state == "importpending" or t_status == "warning" or r_status in ("delay", "warning"):
+                    return "Pending", 100.0 if t_state == "importpending" else prev_pct, _detail_msg("arr_pending", lang)
+
+    # 2. Inspect SABnzbd history when available.
+    if isinstance(sab_history, list):
+        for row in sab_history:
+            if not isinstance(row, dict):
+                continue
+            h_id = str(row.get("nzo_id") or "").strip().lower()
+            h_name = normalize_title(str(row.get("name") or row.get("filename") or ""))
+            matched = bool(nzo_id and h_id and h_id == nzo_id) or (
+                not nzo_id and bool(norm_title) and bool(h_name) and h_name == norm_title
+            )
+            if not matched:
+                continue
+            h_status = str(row.get("status") or "").strip().lower()
+            if h_status == "failed":
+                return "Failed", 0.0, _detail_msg("sab_failed", lang)
+            if h_status in _SAB_PENDING_STATUSES:
+                return "Pending", prev_pct, _detail_msg("sab_pending", lang)
+
+    # 3. If an *arr queue API was unavailable and no failure was proven, report Unknown instead of Completed.
+    if arr_api_missing:
+        return "Unknown", prev_pct, _detail_msg("api_unavailable", lang)
+
+    return "Completed", 100.0, _detail_msg("left_queue", lang)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -189,17 +326,23 @@ def build_live_embed_payload(
     resolve_poster_dns: bool = True,
     poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
     source: str = "media-sync",
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Render a neutral, data-minimal Discord webhook payload for a live progress card."""
     pct = max(0.0, min(100.0, float(progress_pct)))
     stage_clean = sanitize_text(stage or "Downloading")[:48]
     stage_key = stage_clean.lower()
+    stage_display = _localize_stage(stage_clean, lang)
+    if lang == "de":
+        lbl_stage, lbl_prog, lbl_size = "Status", "Fortschritt", "Größe"
+    else:
+        lbl_stage, lbl_prog, lbl_size = "Stage", "Progress", "Size"
     lines = [
-        f"Stage: **{stage_clean}**",
-        f"Progress: `[{render_progress_bar(pct)}]` {pct:.0f}%",
+        f"{lbl_stage}: **{stage_display}**",
+        f"{lbl_prog}: `[{render_progress_bar(pct)}]` {pct:.0f}%",
     ]
     if size_mb > 0:
-        lines.append(f"Size: {format_size_mb(size_mb)}")
+        lines.append(f"{lbl_size}: {format_size_mb(size_mb)}")
     if eta:
         lines.append(f"ETA: {sanitize_text(eta)[:24]}")
     if quality:
@@ -420,6 +563,7 @@ class LiveCardManager:
         resolve_poster_dns: bool = True,
         poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
         source: str = "media-sync",
+        lang: str = "en",
     ) -> None:
         self.transport = transport
         self.min_edit_sec = max(1.0, float(min_edit_sec))
@@ -430,6 +574,7 @@ class LiveCardManager:
         self.resolve_poster_dns = resolve_poster_dns
         self.poster_resolver_fn = poster_resolver_fn
         self.source = source
+        self.lang = lang if lang in ("en", "de") else "en"
         self._cards: dict[str, dict[str, Any]] = {}
 
     def load(self, data: Any) -> None:
@@ -449,6 +594,9 @@ class LiveCardManager:
         *,
         now: float,
         apply_actions: bool,
+        sab_queue_available: bool = True,
+        sab_history: Optional[list[dict[str, Any]]] = None,
+        arr_queues: Optional[dict[str, Optional[list[dict[str, Any]]]]] = None,
     ) -> dict[str, Any]:
         """Reconcile active items against tracked live cards (zero HTTP unless apply_actions=True)."""
         summary: dict[str, Any] = {
@@ -475,10 +623,11 @@ class LiveCardManager:
             key = str(item["key"])
             active_keys.add(key)
             stage = sanitize_text(item.get("stage") or "Downloading")
+            item_pct = float(item.get("progress_pct") or 0.0)
             payload = build_live_embed_payload(
                 title=str(item.get("title") or "Download"),
                 stage=stage,
-                progress_pct=float(item.get("progress_pct") or 0.0),
+                progress_pct=item_pct,
                 size_mb=float(item.get("size_mb") or 0.0),
                 eta=str(item.get("eta") or ""),
                 quality=str(item.get("quality") or ""),
@@ -488,6 +637,7 @@ class LiveCardManager:
                 resolve_poster_dns=self.resolve_poster_dns,
                 poster_resolver_fn=self.poster_resolver_fn,
                 source=self.source,
+                lang=self.lang,
             )
             fp = _payload_fingerprint(payload)
             entry = self._cards.get(key)
@@ -505,6 +655,7 @@ class LiveCardManager:
                             "message_id": msg_id,
                             "fingerprint": fp,
                             "stage": stage.lower(),
+                            "last_pct": item_pct,
                             "updated_at": now,
                             "title": sanitize_text(item.get("title") or "")[:120],
                         }
@@ -527,7 +678,7 @@ class LiveCardManager:
             if apply_actions:
                 ok, status = self.transport.edit_message(str(entry["message_id"]), payload)
                 if ok:
-                    entry.update({"fingerprint": fp, "stage": stage.lower(), "updated_at": now})
+                    entry.update({"fingerprint": fp, "stage": stage.lower(), "last_pct": item_pct, "updated_at": now})
                 elif status == "http_404":
                     entry.pop("message_id", None)
                     summary["errors"].append(f"edit:{key}:http_404_cleared")
@@ -542,7 +693,18 @@ class LiveCardManager:
                 continue
             entry = self._cards[key]
             msg_id = str(entry.get("message_id") or "")
-            if self.delete_on_complete:
+            term_stage, term_pct, term_detail = classify_terminal_card_state(
+                key,
+                entry,
+                sab_queue_available=sab_queue_available,
+                sab_history=sab_history,
+                arr_queues=arr_queues,
+                lang=self.lang,
+            )
+            term_key = term_stage.lower()
+
+            # Only auto-delete when completion is truly confirmed (never hide failures/outages!)
+            if self.delete_on_complete and term_key == "completed":
                 summary["actions"].append({"key": key, "op": "delete"})
                 if apply_actions and msg_id:
                     ok, status = self.transport.delete_message(msg_id)
@@ -555,30 +717,33 @@ class LiveCardManager:
                     self._cards.pop(key, None)
                 continue
 
-            if str(entry.get("stage") or "").lower() == "completed":
+            if str(entry.get("stage") or "").lower() == term_key:
                 continue
             final_payload = build_live_embed_payload(
                 title=str(entry.get("title") or key),
-                stage="Completed",
-                progress_pct=100.0,
-                detail="Left active download queue.",
+                stage=term_stage,
+                progress_pct=term_pct,
+                detail=term_detail,
                 source=self.source,
+                lang=self.lang,
             )
-            summary["actions"].append({"key": key, "op": "complete"})
+            op_name = "complete" if term_key == "completed" else term_key
+            summary["actions"].append({"key": key, "op": op_name, "stage": term_stage})
             if apply_actions and msg_id:
                 ok, status = self.transport.edit_message(msg_id, final_payload)
                 if ok:
                     entry.update(
                         {
                             "fingerprint": _payload_fingerprint(final_payload),
-                            "stage": "completed",
+                            "stage": term_key,
+                            "last_pct": term_pct,
                             "updated_at": now,
                         }
                     )
                 elif status == "http_404":
                     self._cards.pop(key, None)
                 else:
-                    summary["errors"].append(f"complete:{key}:{status}")
+                    summary["errors"].append(f"{op_name}:{key}:{status}")
                     summary["ok"] = False
             elif apply_actions:
                 self._cards.pop(key, None)

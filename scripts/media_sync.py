@@ -477,6 +477,7 @@ class MediaSyncRuntime:
                         if ev:
                             summary["events"].append(ev)
             except Exception as exc:
+                arr_queues[app_name] = None
                 summary["errors"].append(f"{app_name}: {type(exc).__name__}")
 
         # 4. Failed request retry proposals (read-only) & cached Seerr requests
@@ -927,6 +928,8 @@ class MediaSyncRuntime:
 
         if self.s.live_cards_enabled:
             try:
+                sab_q_ok = (sab_queue is not None) if self.sab.configured else True
+                sab_hist = self.sab.history(limit=25) if (self.sab.configured and sab_q_ok and self.live_cards._cards) else None
                 items = slots_to_card_items(
                     sab_queue,
                     max_active=self.s.live_cards_max_active,
@@ -936,6 +939,9 @@ class MediaSyncRuntime:
                     items,
                     now=now,
                     apply_actions=self.apply_mode,
+                    sab_queue_available=sab_q_ok,
+                    sab_history=sab_hist,
+                    arr_queues=arr_queues if arr_queues else None,
                 )
             except Exception as exc:
                 summary["errors"].append(f"live_cards: {type(exc).__name__}")

@@ -606,9 +606,23 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
         # Frontend static sanity: all getElementById IDs exist and zero innerHTML
         idx_html = (REPO_ROOT / "scripts/web_panel_static/index.html").read_text(encoding="utf-8")
         app_js = (REPO_ROOT / "scripts/web_panel_static/app.js").read_text(encoding="utf-8")
+        css_txt = (REPO_ROOT / "scripts/web_panel_static/styles.css").read_text(encoding="utf-8")
         missing = sorted(set(re.findall(r'getElementById\("([^"]+)"\)', app_js)) - set(re.findall(r'id="([^"]+)"', idx_html)))
         self.assertEqual(missing, [])
         self.assertNotIn("innerHTML", app_js)
+        self.assertIn('rel="icon"', idx_html)
+        self.assertIn("data:image/png;base64,", idx_html)
+        self.assertIn('id="login-mode-pill"', idx_html)
+        self.assertIn('id="bootstrap-warnings"', idx_html)
+        self.assertIn("hash-text", css_txt)
+        self.assertIn("min-width: 0", css_txt)
+        self.assertIn("overflow-wrap: anywhere", css_txt)
+        self.assertIn("withBusyButton", app_js)
+        self.assertIn("stripTicks", app_js)
+        self.assertIn("free_on_root", app_js)
+        self.assertIn("savedServerApplyEnabled", app_js)
+        self.assertIn("apply_actions_lbl", app_js)
+        self.assertTrue(any("[ACTIVE]" in r["en"] and "[AKTIV]" in r["de"] for r in web_panel.ROADMAP_ITEMS))
 
 
 class WebPanelBootstrapIntegrationTests(unittest.TestCase):

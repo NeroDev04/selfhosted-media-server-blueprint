@@ -17,6 +17,7 @@ Guarantees:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,20 +30,58 @@ from toolkit.http_client import HttpClient, sanitize_text
 # Services defined with ``restart: "no"`` in docker-compose.yml.
 ALLOWED_ONESHOT_SERVICES: frozenset[str] = frozenset({"recyclarr"})
 
-# Known local HTTP probe specifications: (env_port_key, default_port, path).
+# Known local HTTP probe specifications: (env_port_key, default_port, path, expect_kind).
+# ``expect_kind`` validates response semantics strictly instead of treating any HTTP 200 as healthy:
+#   - "json": HTTP 200 + valid JSON object (no HTML error/login pages, no status="error")
+#   - "text_health": HTTP 200 + plain text containing "healthy" or "ok" (not HTML)
+#   - "empty_or_text": HTTP 200 + empty or non-HTML text body (for /healthcheck endpoints)
 # Only probed when BIND_ADDRESS is loopback and the service is reported running.
-LOCAL_HTTP_PROBES: dict[str, tuple[str, int, str]] = {
-    "jellyfin": ("JELLYFIN_PORT", 8096, "/health"),
-    "radarr": ("RADARR_PORT", 7878, "/ping"),
-    "sonarr": ("SONARR_PORT", 8989, "/ping"),
-    "prowlarr": ("PROWLARR_PORT", 9696, "/ping"),
-    "bazarr": ("BAZARR_PORT", 6767, "/"),
-    "sabnzbd": ("SABNZBD_PORT", 8080, "/"),
-    "seerr": ("SEERR_PORT", 5055, "/"),
-    "maintainerr": ("MAINTAINERR_PORT", 6246, "/"),
-    "beszel": ("BESZEL_PORT", 8090, "/"),
-    "dozzle": ("DOZZLE_PORT", 8888, "/"),
+LOCAL_HTTP_PROBES: dict[str, tuple[str, int, str, str]] = {
+    "jellyfin": ("JELLYFIN_PORT", 8096, "/health", "text_health"),
+    "radarr": ("RADARR_PORT", 7878, "/ping", "json"),
+    "sonarr": ("SONARR_PORT", 8989, "/ping", "json"),
+    "prowlarr": ("PROWLARR_PORT", 9696, "/ping", "json"),
+    "bazarr": ("BAZARR_PORT", 6767, "/api/system/ping", "json"),
+    "sabnzbd": ("SABNZBD_PORT", 8080, "/api?mode=version&output=json", "json"),
+    "seerr": ("SEERR_PORT", 5055, "/api/v1/status", "json"),
+    "maintainerr": ("MAINTAINERR_PORT", 6246, "/api/app/status", "json"),
+    "beszel": ("BESZEL_PORT", 8090, "/api/health", "json"),
+    "dozzle": ("DOZZLE_PORT", 8888, "/healthcheck", "empty_or_text"),
 }
+
+
+def _evaluate_probe_response(status: int | None, ctype: str, body: str, err: str | None, expect: str) -> tuple[bool, str]:
+    if err is not None:
+        return False, sanitize_text(err)
+    if status != 200:
+        return False, f"HTTP {status}"
+    trimmed = (body or "").strip()
+    low = trimmed.lower()
+    is_html = "html" in ctype or low.startswith("<!doctype") or low.startswith("<html")
+    if expect == "json":
+        if is_html:
+            return False, "unexpected HTML response (expected JSON)"
+        try:
+            parsed = json.loads(trimmed)
+        except json.JSONDecodeError:
+            return False, "invalid JSON response"
+        if not isinstance(parsed, dict):
+            return False, "unexpected JSON type (expected object)"
+        if "code" in parsed and isinstance(parsed["code"], int) and parsed["code"] >= 400:
+            return False, f"JSON status code {parsed['code']}"
+        if isinstance(parsed.get("status"), str) and parsed["status"].strip().lower() in ("error", "fail", "unhealthy"):
+            return False, f"service reported status={parsed['status']}"
+        return True, "HTTP 200 (json)"
+    if expect == "text_health":
+        if is_html or not trimmed:
+            return False, "unexpected empty/HTML health response"
+        if "healthy" in low or low == "ok":
+            return True, "HTTP 200 (text)"
+        return False, "unexpected health response text"
+    # empty_or_text
+    if is_html:
+        return False, "unexpected HTML response"
+    return True, "HTTP 200 (ok)"
 
 EXIT_HEALTHY = 0
 EXIT_UNHEALTHY = 1
@@ -253,6 +292,27 @@ def run_doctor(
     req_sep = env_map.get("MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE", "true").strip().lower() not in ("0", "false", "no", "off")
     canary_name = env_map.get("MOUNT_GUARD_CANARY_NAME", ".mount_ok").strip() or ".mount_ok"
 
+    # Read-only rootless Docker media-folder ownership check (never chowns or modifies files)
+    if install_state != "not_installed" and media_dir:
+        rl = ic.detect_docker_rootless(runner=runner, which=which)
+        puid_raw = env_map.get("PUID", "1000").strip() or "1000"
+        if rl["rootless"] and puid_raw != "0":
+            host_uid = os.geteuid()
+            for sub in ("movies", "tv"):
+                sub_p = Path(media_dir) / sub
+                if sub_p.is_dir() and not sub_p.is_symlink():
+                    try:
+                        st_dir = sub_p.stat()
+                        if st_dir.st_uid == host_uid and not (st_dir.st_mode & 0o002):
+                            warnings.append(
+                                f"Rootless Docker with PUID={puid_raw}: {sub_p} is owned by host uid={host_uid} (mode {oct(st_dir.st_mode & 0o777)}), "
+                                "which appears as 0:0 inside the container and may be unwritable to Radarr/Sonarr. "
+                                "See FIRST_RUN.md (Rootless Docker Notes); never use chmod 777."
+                            )
+                            break
+                    except OSError:
+                        pass
+
     # Compose ps scoped strictly to THIS project's compose file, overlays, profiles, and env file
     services_report: list[dict[str, Any]] = []
     compose_ps_ok = False
@@ -376,21 +436,30 @@ def run_doctor(
 
     client = http_client or HttpClient(user_agent="mediaserver-doctor/1.0")
     if is_loopback:
-        for svc, (port_key, def_port, path) in LOCAL_HTTP_PROBES.items():
+        for svc, (port_key, def_port, path, expect) in LOCAL_HTTP_PROBES.items():
             if svc == "jellyfin" or svc not in running_svcs:
                 continue
             port = _parse_port(env_map.get(port_key, str(def_port)), def_port)
             url = f"http://{probe_host}:{port}{path}"
-            st, _, err = client.request("GET", url, timeout=timeout, max_retries=0)
-            passed = err is None and st is not None and 200 <= st < 400
+            if hasattr(client, "request_raw"):
+                st, ctype, raw_body, err = client.request_raw("GET", url, timeout=timeout, allow_redirects=False, disable_proxy=True)
+                passed, detail = _evaluate_probe_response(st, ctype, raw_body, err, expect)
+            else:
+                # Backward compatibility for minimal fake HTTP clients in unit tests
+                st, body_obj, err = client.request("GET", url, timeout=timeout, max_retries=0)
+                if expect == "json":
+                    passed = err is None and st == 200 and isinstance(body_obj, dict)
+                else:
+                    passed = err is None and st == 200
+                detail = f"HTTP {st}" if err is None else sanitize_text(err)
             http_checks.append({
                 "service": svc,
                 "url": url,
                 "status": "ok" if passed else "fail",
-                "detail": f"HTTP {st}" if err is None else sanitize_text(err),
+                "detail": detail,
             })
             if not passed:
-                issues.append(f"Local HTTP check failed for {svc} ({url}).")
+                issues.append(f"Local HTTP check failed for {svc} ({url}: {detail}).")
     elif running_svcs:
         warnings.append(f"HTTP probes skipped because BIND_ADDRESS={bind_raw!r} is non-loopback.")
 

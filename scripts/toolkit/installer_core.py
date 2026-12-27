@@ -15,8 +15,10 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
@@ -581,6 +583,83 @@ def _planned_directories(cfg: dict[str, Any]) -> list[str]:
     return dirs
 
 
+def _env_values_equal(left: str | None, right: str | None) -> bool:
+    """Compare .env values treating numerically equal floats/ints (e.g. '80' vs '80.0') as unchanged."""
+    if left is None or right is None:
+        return left == right
+    a = left.strip()
+    b = right.strip()
+    if a == b:
+        return True
+    num_re = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+    if num_re.fullmatch(a) and num_re.fullmatch(b):
+        fa, fb = float(a), float(b)
+        if math.isfinite(fa) and math.isfinite(fb):
+            return fa == fb
+    return False
+
+
+def read_subuid_range(username: str | None = None, subuid_path: Path = Path("/etc/subuid")) -> tuple[int, int] | None:
+    """Read invoking user's /etc/subuid range (start, count) read-only for rootless diagnostics."""
+    if subuid_path.is_symlink() or not subuid_path.is_file():
+        return None
+    uid = os.geteuid()
+    uid_str = str(uid)
+    user = username
+    if user is None:
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = os.getenv("USER") or ""
+    try:
+        for raw in subuid_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) != 3:
+                continue
+            name, start_s, count_s = parts
+            if name in (user, uid_str) and start_s.isdigit() and count_s.isdigit():
+                start_i, count_i = int(start_s), int(count_s)
+                if count_i > 0:
+                    return start_i, count_i
+    except OSError:
+        return None
+    return None
+
+
+def detect_docker_rootless(
+    *,
+    runner: Any = subprocess.run,
+    which: Any = shutil.which,
+    subuid_path: Path = Path("/etc/subuid"),
+) -> dict[str, Any]:
+    """Detect whether the local Docker daemon runs in rootless mode (strictly read-only)."""
+    info: dict[str, Any] = {"rootless": False, "subuid_start": None, "subuid_count": None}
+    if not which("docker"):
+        return info
+    try:
+        cp = runner(
+            ["docker", "info", "--format", "{{json .SecurityOptions}}"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if cp.returncode == 0:
+            raw = (cp.stdout or "").strip()
+            if "rootless" in raw.lower():
+                info["rootless"] = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if info["rootless"]:
+        rng = read_subuid_range(subuid_path=subuid_path)
+        if rng is not None:
+            info["subuid_start"], info["subuid_count"] = rng
+    return info
+
+
 def build_plan(
     config: dict[str, Any],
     schema: dict[str, Any],
@@ -610,7 +689,7 @@ def build_plan(
     template_map = _parse_env_file_map(env_example) if env_example.is_file() else {}
     changed_non_default: dict[str, str] = {}
     for k, v in sorted(overrides.items()):
-        if template_map.get(k) != v:
+        if not _env_values_equal(template_map.get(k), v):
             changed_non_default[k] = v
 
     profile_map = {p["id"]: p for p in schema["profiles"]}
@@ -1095,6 +1174,9 @@ def apply_plan(
                             "MEDIA_DIR": cfg_clean["base"]["media_dir"],
                             "TRANSCODE_DIR": cfg_clean["base"]["transcode_dir"],
                             "BACKUP_DIR": cfg_clean["base"]["backup_dir"],
+                            "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": _format_env_value(
+                                cfg_clean["base"]["mount_guard_require_separate_device"]
+                            ),
                         }
                         cp = subprocess.run(cmd, env=sub_env, text=True, capture_output=True, timeout=60, check=False)
                         if cp.returncode != 0:
@@ -1313,6 +1395,22 @@ def check_start_readiness(
                     blockers.append(f"Generated Compose configuration failed validation: {detail or f'exit {cp_cfg.returncode}'}")
             except (OSError, subprocess.SubprocessError) as exc:
                 blockers.append(f"Compose validation failed: {sanitize_text(type(exc).__name__)}")
+
+        # Early read-only warning for rootless Docker user-namespace UID mapping
+        rl = detect_docker_rootless(runner=runner, which=which)
+        if rl["rootless"]:
+            rng_txt = (
+                f" (subuid range {rl['subuid_start']}..{rl['subuid_start'] + rl['subuid_count'] - 1})"
+                if rl["subuid_start"] is not None and rl["subuid_count"] is not None
+                else ""
+            )
+            puid_raw = env_map.get("PUID", "1000").strip() or "1000"
+            if puid_raw != "0":
+                warnings.append(
+                    f"Rootless Docker detected{rng_txt} with PUID={puid_raw}: container UIDs map into subuids on the host "
+                    "(key discovery stays fail-closed on subuid-owned files, and host-owned /data/media dirs appear as 0:0 inside containers). "
+                    "See FIRST_RUN.md (Rootless Docker Notes) — enter API keys manually in 0600 .env and never use chmod 777."
+                )
 
     return {
         "ready": len(blockers) == 0,

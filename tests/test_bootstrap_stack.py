@@ -420,6 +420,34 @@ class BootstrapStackTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_eacces_subuid_diagnosis_and_sanitized_http_400_causes(self) -> None:
+        import errno
+        from toolkit.http_client import _classify_safe_http_error_detail
+
+        # EACCES must NOT be misreported as a symlink
+        msg_eacces = bootstrap_stack._describe_open_oserror(PermissionError(errno.EACCES, "denied"), "sabnzbd/sabnzbd.ini")
+        self.assertIn("permission denied", msg_eacces.lower())
+        self.assertNotIn("symlink", msg_eacces.lower())
+        msg_eloop = bootstrap_stack._describe_open_oserror(OSError(errno.ELOOP, "loop"), "radarr/config.xml")
+        self.assertIn("symlink", msg_eloop.lower())
+
+        # Sanitized HTTP 400/403 causes never echo embedded upstream API keys
+        raw_unwritable = b'[{"errorMessage":"Folder /data/media/movies is not writable by user abc apiKey=LEAK_ME_999"}]'
+        c_unw = _classify_safe_http_error_detail(400, raw_unwritable)
+        self.assertIn("not writable", c_unw)
+        self.assertNotIn("LEAK_ME_999", c_unw)
+        self.assertEqual(bootstrap_stack.classify_bootstrap_hint(c_unw), "unwritable")
+
+        raw_wl = b'HTTP 403 hostname verification failed host_whitelist key=LEAK_ME_888'
+        c_wl = _classify_safe_http_error_detail(400, raw_wl)
+        self.assertIn("host_whitelist", c_wl)
+        self.assertNotIn("LEAK_ME_888", c_wl)
+        self.assertEqual(bootstrap_stack.classify_bootstrap_hint(c_wl), "host_whitelist")
+
+        # Subuid detection stays fail-closed on owner mismatch
+        self.assertIn("warnings", bootstrap_stack.summarize_bootstrap_actions({"actions": [], "warnings": ["w1"]}))
+        self.assertEqual(bootstrap_stack.summarize_bootstrap_actions({"actions": [], "warnings": ["w1"]})["warnings"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

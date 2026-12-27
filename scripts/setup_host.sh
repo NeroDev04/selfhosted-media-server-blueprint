@@ -39,7 +39,7 @@ Options:
   --apply              Execute selected actions (requires root only for /etc installs).
   --no-dirs            Skip local directory creation.
   --profiles LIST      Comma-separated profiles to pre-create CONFIG_DIR/MEDIA_DIR/DATA_ROOT subdirs.
-  --create-canary      Explicitly create DATA_ROOT/${CANARY_NAME} (only after verifying mounts!).
+  --create-canary      Explicitly create DATA_ROOT/${CANARY_NAME} and MEDIA_DIR/${CANARY_NAME} (only after verifying mounts; refuses unmounted fallback when separate device is required!).
   --install-sysctl     Opt-in: copy host/sysctl/99-mediaserver.conf (if no placeholders remain).
   --install-udev       Opt-in: copy host/udev/70-usb-hdd-no-autosuspend.rules (if customized).
   --install-modprobe   Opt-in: copy host/modprobe/disable-powerclamp.conf (if customized).
@@ -157,7 +157,35 @@ if [ "$INIT_DIRS" = true ]; then
     fi
     run_cmd mkdir -p "${DIRS[@]}"
     if [ "$CREATE_CANARY" = true ]; then
+        # Read MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE safely from env or local .env (never source .env!)
+        REQ_SEP="${MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE:-}"
+        if [ -z "$REQ_SEP" ] && [ -f "${REPO_DIR}/.env" ] && [ ! -L "${REPO_DIR}/.env" ]; then
+            REQ_SEP="$(grep -E '^\s*MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE\s*=' "${REPO_DIR}/.env" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'" || true)"
+        fi
+        REQ_SEP="$(printf '%s' "${REQ_SEP:-true}" | tr '[:upper:]' '[:lower:]')"
+        DATA_REAL="$(readlink -f "$DATA_ROOT" 2>/dev/null || realpath -m "$DATA_ROOT" 2>/dev/null || printf '%s' "$DATA_ROOT")"
+        MEDIA_REAL="$(readlink -f "$MEDIA_DIR" 2>/dev/null || realpath -m "$MEDIA_DIR" 2>/dev/null || printf '%s' "$MEDIA_DIR")"
+        if [ -L "${DATA_ROOT}/${CANARY_NAME}" ] || [ -L "${MEDIA_DIR}/${CANARY_NAME}" ]; then
+            echo "ERROR: Refusing to create mount canary at symlink path." >&2
+            exit 1
+        fi
+        if [ "$REQ_SEP" != "0" ] && [ "$REQ_SEP" != "false" ] && [ "$REQ_SEP" != "no" ] && [ "$REQ_SEP" != "off" ]; then
+            if [ "$APPLY" = true ]; then
+                MEDIA_DEV="$(stat -c '%d' "$MEDIA_DIR" 2>/dev/null || echo '')"
+                DATA_DEV="$(stat -c '%d' "$DATA_ROOT" 2>/dev/null || echo '')"
+                ROOT_DEV="$(stat -c '%d' / 2>/dev/null || echo '')"
+                if [ -z "$MEDIA_DEV" ] || [ -z "$DATA_DEV" ] || [ -z "$ROOT_DEV" ] || [ "$MEDIA_DEV" = "$ROOT_DEV" ] || [ "$MEDIA_DEV" = "$DATA_DEV" ]; then
+                    echo "ERROR: Refusing --create-canary because MEDIA_DIR (${MEDIA_DIR}) is not on a separate mounted device from DATA_ROOT (${DATA_ROOT}) and /. Verify mounts first or set MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false for single-disk setups." >&2
+                    exit 1
+                fi
+            else
+                echo "[DRY-RUN] Would verify MEDIA_DIR (${MEDIA_DIR}) is on a separate device from DATA_ROOT (${DATA_ROOT}) and / before creating canaries."
+            fi
+        fi
         run_cmd touch "${DATA_ROOT}/${CANARY_NAME}"
+        if [ "$MEDIA_REAL" != "$DATA_REAL" ]; then
+            run_cmd touch "${MEDIA_DIR}/${CANARY_NAME}"
+        fi
     else
         echo "INFO: Mount canary not created (use --create-canary only after verifying real mounts)."
     fi

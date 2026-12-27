@@ -146,7 +146,7 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
 }
 .lang-btn.active { color: var(--bg); background: var(--accent); border-color: var(--accent); }
 
-.main { padding: 26px 32px; max-width: 1220px; width: 100%; }
+.main { padding: 26px 32px; max-width: 1220px; width: 100%; min-width: 0; }
 
 .topbar {
   display: flex;
@@ -172,6 +172,8 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 18px;
+  min-width: 0;
+  max-width: 100%;
 }
 .panel-card { margin-bottom: 18px; }
 .panel-card h3 { margin: 0 0 12px; font-size: 1.05rem; }
@@ -182,9 +184,10 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
 
 .two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 16px;
 }
+.two-col > *, .apply-grid > * { min-width: 0; }
 
 .prereq-grid {
   display: grid;
@@ -227,6 +230,9 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
   font-weight: 600;
   cursor: pointer;
   font-family: var(--font);
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
 }
 .btn-primary { background: var(--accent-strong); color: #05201e; border-color: var(--accent); }
 .btn-primary:hover { background: var(--accent); }
@@ -294,14 +300,18 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
   padding: 12px 14px;
   font-family: var(--mono);
   font-size: 0.84rem;
+  max-width: 100%;
   overflow-x: auto;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
   margin: 0;
 }
 
-.row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+.row-between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
 .row-between h3 { margin: 0; }
+.hash-text { font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; }
+#plan-overrides-table { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; }
 
 table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -323,14 +333,17 @@ th { color: var(--muted); font-weight: 600; }
   display: grid;
   gap: 10px;
   align-content: start;
+  min-width: 0;
+  max-width: 100%;
 }
 .apply-box h4 { margin: 0; font-size: 0.96rem; }
-.apply-box p { margin: 0; }
+.apply-box p { margin: 0; overflow-wrap: anywhere; }
 .confirm-box {
   display: grid;
   gap: 10px;
   border-top: 1px solid var(--border);
   padding-top: 10px;
+  min-width: 0;
 }
 .bootstrap-actions {
   display: flex;
@@ -339,14 +352,19 @@ th { color: var(--muted); font-weight: 600; }
   margin-top: 10px;
 }
 #bootstrap-panel .option-toggle { margin-top: 6px; }
-#bootstrap-table-wrap { overflow-x: auto; margin-top: 10px; }
-#bootstrap-next-steps { margin-top: 10px; }
+#bootstrap-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; margin-top: 10px; }
+#bootstrap-next-steps { margin-top: 10px; overflow-wrap: anywhere; }
+.alert { overflow-wrap: anywhere; }
+.alert ul { margin: 6px 0 0; padding-left: 18px; }
 
 @media (max-width: 860px) {
+  html, body { overflow-x: clip; }
   .app-shell { grid-template-columns: 1fr; }
-  .sidebar { border-right: none; border-bottom: 1px solid var(--border); }
+  .sidebar { border-right: none; border-bottom: 1px solid var(--border); padding: 14px; }
   .nav { flex-direction: row; flex-wrap: wrap; }
-  .nav-item { width: auto; }
-  .main { padding: 18px 16px; }
+  .nav-item { width: auto; flex: 1 1 auto; text-align: center; }
+  .main { padding: 14px 12px; }
   .topbar { flex-direction: column; }
+  .two-col, .apply-grid, .form-grid, .prereq-grid { grid-template-columns: 1fr; }
+  .pill { white-space: normal; }
 }

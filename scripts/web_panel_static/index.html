@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Self-Hosted Media Server Blueprint — Control Panel</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAOElEQVR42mMQklT+TwlmGOYG6F7ZD8ZkGQDTTMgQBmI04zOEgVjNuAyhvgEUe4EqgUiVaBxBeQEAqTiG4PreT+wAAAAASUVORK5CYII=">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -17,7 +18,7 @@
         </div>
       </div>
       <div class="badge-row">
-        <span class="pill pill-info">READ-ONLY / PLAN-ONLY</span>
+        <span class="pill pill-info" id="login-mode-pill">READ-ONLY / PLAN-ONLY</span>
         <span class="pill pill-ok">127.0.0.1 LOOPBACK</span>
       </div>
       <form id="login-form" autocomplete="off">
@@ -84,7 +85,7 @@
             <div id="selected-summary"></div>
           </div>
           <div class="panel-card">
-            <h3 id="dash-roadmap-heading">Planned Next Phases (Not Active Yet)</h3>
+            <h3 id="dash-roadmap-heading">Status &amp; Roadmap</h3>
             <ul id="roadmap-list" class="roadmap-list"></ul>
           </div>
         </div>
@@ -132,7 +133,7 @@
                 <p class="tiny muted" id="apply-step1-desc">Two-step confirmation bound to plan hash and single-use nonce. Never runs host setup scripts or prints secrets.</p>
                 <button type="button" class="btn btn-secondary" id="prepare-apply-btn">Prepare Apply Preview</button>
                 <div id="apply-confirm-box" class="confirm-box hidden">
-                  <p class="tiny" id="apply-hash-display"></p>
+                  <p class="tiny hash-text" id="apply-hash-display"></p>
                   <label class="option-toggle hidden" id="apply-overwrite-wrap">
                     <input type="checkbox" id="apply-overwrite-cb">
                     <span id="apply-overwrite-lbl">Create 0600 backup and update existing .env (preserve local secrets)</span>
@@ -181,10 +182,11 @@
           </div>
           <div id="bootstrap-summary" class="badge-row hidden"></div>
           <div id="bootstrap-result" class="alert hidden" role="status"></div>
+          <div id="bootstrap-warnings" class="alert alert-warn hidden" role="status"></div>
           <div id="bootstrap-table-wrap" class="hidden"></div>
           <div id="bootstrap-next-steps" class="hidden"></div>
           <div id="bootstrap-confirm-box" class="confirm-box hidden">
-            <p class="tiny" id="bootstrap-hash-display"></p>
+            <p class="tiny hash-text" id="bootstrap-hash-display"></p>
             <label class="option-toggle">
               <input type="checkbox" id="bootstrap-confirm-cb">
               <span id="bootstrap-confirm-lbl">I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)</span>
@@ -209,7 +211,7 @@
         </div>
         <div id="export-status" class="alert alert-ok hidden" role="status"></div>
         <div class="panel-card">
-          <h3 id="export-note-heading">Local CLI Usage (No Auto-Apply in Phase 1)</h3>
+          <h3 id="export-note-heading">Local CLI Usage</h3>
           <pre class="code-box">python3 scripts/install.py --config-file installer-config.json --plan
 python3 scripts/install.py --config-file installer-config.json --apply</pre>
         </div>

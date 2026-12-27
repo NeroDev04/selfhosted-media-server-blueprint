@@ -71,9 +71,9 @@ jobs:
 
           touch "$E2E_ROOT/data/.mount_ok" "$E2E_ROOT/media/.mount_ok"
           COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile usenet --profile automation)
-          "${COMPOSE[@]}" up -d jellyfin sabnzbd radarr sonarr
+          "${COMPOSE[@]}" up -d jellyfin sabnzbd radarr sonarr prowlarr
 
-          SERVICES="jellyfin sabnzbd radarr sonarr"
+          SERVICES="jellyfin sabnzbd radarr sonarr prowlarr"
           for attempt in $(seq 1 48); do
             OUT="$("${COMPOSE[@]}" ps --format json)"
             RES="$(python3 -c '

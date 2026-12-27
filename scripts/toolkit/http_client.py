@@ -107,6 +107,16 @@ class ServiceHealth:
         return all(self.is_healthy(s) for s in services)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects so credentials/API keys are never forwarded."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 class HttpClient:
     """Minimal JSON HTTP client using stdlib urllib with bounded retries."""
 
@@ -133,6 +143,7 @@ class HttpClient:
         max_retries: int = 2,
         backoff_base: float = 0.4,
         backoff_max: float = 4.0,
+        allow_redirects: bool = True,
     ) -> tuple[Optional[int], Any, Optional[str]]:
         """Execute an HTTP request and return (status_code, parsed_json_or_none, sanitized_error)."""
         method_u = method.upper()
@@ -153,7 +164,8 @@ class HttpClient:
         for attempt in range(max_retries + 1):
             req = urllib.request.Request(url, data=body, headers=req_headers, method=method_u)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                open_fn = urllib.request.urlopen if allow_redirects else _NO_REDIRECT_OPENER.open
+                with open_fn(req, timeout=timeout) as resp:
                     status = int(resp.status)
                     raw = resp.read().decode("utf-8", errors="replace") if method_u != "HEAD" else ""
             except urllib.error.HTTPError as exc:

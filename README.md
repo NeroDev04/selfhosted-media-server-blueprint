@@ -17,7 +17,7 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 - **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **159/159** isolated unit/integration tests, Compose validation, ShellCheck, container builds, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **162/162** isolated unit/integration tests, Compose validation, ShellCheck, container builds, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 
@@ -165,7 +165,7 @@ python3 scripts/media_sync.py --mock-demo
 ## Roadmap (Planned — Not Active Yet)
 
 1. **Diagnostics & safe recovery (#1 + #7 — Implemented):** Read-only `--doctor` mode (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) paired with atomic `0600` `install_in_progress` recovery journal, exclusive apply lock, and explicit `--resume`.
-2. **Plug-and-play wiring & authorized panel (#2 → #4):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers), explicit `--enable-apply` Web Panel apply/start, and browser bootstrap preview/apply.
+2. **Plug-and-play wiring & authorized panel (`#2` Implemented; `#3`–`#4` Planned):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; Seerr/Bazarr guided manual) is live; explicit `--enable-apply` Web Panel apply/start and browser bootstrap preview/apply remain planned.
 3. **Reliability & multi-arch (#5, #6, #8 + QA):** Controlled `update_stack.py` (health check & rollback), mount-outage scan guard, synthetic screenshots/browser E2E, ARM64 CI matrix, Jellyfin 12 timing-test fix, and clean-host installer E2E.
 
 Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(None of these items are active yet.)*

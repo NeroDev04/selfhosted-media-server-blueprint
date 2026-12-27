@@ -253,15 +253,17 @@ def main() -> int:
     _wait_http_200("http://127.0.0.1:8096/health", attempts=30, delay=3.0)
     _wait_http_200("http://127.0.0.1:7878/ping")
     _wait_http_200("http://127.0.0.1:8989/ping")
+    _wait_http_200("http://127.0.0.1:9696/ping")
     _wait_http_200("http://127.0.0.1:8080/api?mode=version")
 
     # Gather disposable local keys strictly in memory (never print!)
     radarr_key = _read_xml_apikey(cfg_dir / "radarr" / "config.xml")
     sonarr_key = _read_xml_apikey(cfg_dir / "sonarr" / "config.xml")
+    prowlarr_key = _read_xml_apikey(cfg_dir / "prowlarr" / "config.xml")
     sab_key = _read_sab_apikey(cfg_dir / "sabnzbd" / "sabnzbd.ini")
     jf_key = _provision_jellyfin_apikey("http://127.0.0.1:8096")
-    all_secrets = [radarr_key, sonarr_key, sab_key, jf_key]
-    print("DISPOSABLE_KEYS_READY (4 services, values withheld)")
+    all_secrets = [radarr_key, sonarr_key, prowlarr_key, sab_key, jf_key]
+    print("DISPOSABLE_KEYS_READY (5 services, values withheld)")
 
     # Allow internal Docker service hostname `sabnzbd` in SABnzbd 5.x host_whitelist
     # and create `movies`/`tv` categories (required by Radarr/Sonarr validation).
@@ -313,7 +315,7 @@ def main() -> int:
         print("BOOTSTRAP_DRY_RUN_OK (12 planned, 0 mutated)")
 
         app1_cp = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply"],
+            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply", "--yes"],
             text=True, capture_output=True, check=False,
         )
         _assert_no_secrets(app1_cp.stdout + app1_cp.stderr, all_secrets, "bootstrap apply #1")
@@ -359,7 +361,7 @@ def main() -> int:
 
         # Second run MUST be fully idempotent
         app2_cp = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply"],
+            ["python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"), "--env-file", str(env_path), "--loopback", "--apply", "--yes"],
             text=True, capture_output=True, check=True,
         )
         _assert_no_secrets(app2_cp.stdout + app2_cp.stderr, all_secrets, "bootstrap apply #2")
@@ -370,6 +372,63 @@ def main() -> int:
         assert _snapshot_arr_state("http://127.0.0.1:7878", radarr_key) == r_state1
         assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key) == s_state1
         print("BOOTSTRAP_IDEMPOTENCY_OK (0 changes on 2nd apply)")
+
+        # ---- PART A2: bootstrap_stack.py v2 --discover-keys + Prowlarr -> Radarr/Sonarr (0 indexers!) ----
+        empty_env = Path(td) / "empty.env"
+        empty_env.write_text("", encoding="utf-8")
+        p_dry_cp = subprocess.run(
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(empty_env),
+                "--config-dir", str(cfg_dir),
+                "--discover-keys",
+                "--profiles", "media-management,usenet",
+                "--loopback", "--dry-run",
+            ],
+            text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(p_dry_cp.stdout + p_dry_cp.stderr, all_secrets, "bootstrap v2 discover dry-run")
+        p_dry = json.loads(p_dry_cp.stdout)
+        assert p_dry["ok"] and p_dry["dry_run"], p_dry
+        assert set(p_dry["discovered_key_names"]) >= {"RADARR_API_KEY", "SONARR_API_KEY", "PROWLARR_API_KEY", "SABNZBD_API_KEY"}, p_dry
+        p_planned = [a for a in p_dry["actions"] if a["service"] == "prowlarr" and a["status"] == "planned"]
+        assert len(p_planned) == 2, f"Expected 2 planned Prowlarr app links, got {p_dry}"
+
+        p_app1_cp = subprocess.run(
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(empty_env),
+                "--config-dir", str(cfg_dir),
+                "--discover-keys",
+                "--profiles", "media-management,usenet",
+                "--loopback", "--apply", "--yes",
+            ],
+            text=True, capture_output=True, check=False,
+        )
+        _assert_no_secrets(p_app1_cp.stdout + p_app1_cp.stderr, all_secrets, "bootstrap v2 prowlarr apply #1")
+        assert p_app1_cp.returncode == 0, f"Prowlarr bootstrap failed: {p_app1_cp.stdout} {p_app1_cp.stderr}"
+        p_app1 = json.loads(p_app1_cp.stdout)
+        p_created = [a for a in p_app1["actions"] if a["service"] == "prowlarr" and a["status"] == "created"]
+        assert len(p_created) == 2, p_app1
+        st_idx, body_idx = _http_req("GET", "http://127.0.0.1:9696/api/v1/indexer", headers={"X-Api-Key": prowlarr_key})
+        assert st_idx == 200 and json.loads(body_idx) == [], f"Expected 0 Prowlarr indexers, got HTTP {st_idx}"
+
+        p_app2_cp = subprocess.run(
+            [
+                "python3", str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                "--env-file", str(empty_env),
+                "--config-dir", str(cfg_dir),
+                "--discover-keys",
+                "--profiles", "media-management,usenet",
+                "--loopback", "--apply", "--yes",
+            ],
+            text=True, capture_output=True, check=True,
+        )
+        _assert_no_secrets(p_app2_cp.stdout + p_app2_cp.stderr, all_secrets, "bootstrap v2 prowlarr apply #2")
+        p_app2 = json.loads(p_app2_cp.stdout)
+        p_statuses = {a["status"] for a in p_app2["actions"] if a["service"] == "prowlarr"}
+        assert p_statuses == {"exists"}, p_app2
+        print("BOOTSTRAP_V2_PROWLARR_LIVE_OK (discover-keys, 2 apps linked, 0 indexers, idempotent)")
 
         # ---- PART B: media-sync live API read, negative cases & live SAB speedlimit mutation ----
         base_ms_env = {

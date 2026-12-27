@@ -49,6 +49,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bootstrap_stack  # noqa: E402
+from toolkit import bootstrap_presets as bp  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit import installer_i18n as i18n  # noqa: E402
 from toolkit.http_client import sanitize_text  # noqa: E402
@@ -78,7 +79,7 @@ DISALLOWED_BOOTSTRAP_KEYS = frozenset({
     "url", "urls", "base_url", "host", "port", "ports",
     "config_dir", "env_file", "state_file", "authorized_root",
     "command", "cmd", "args", "argv", "flags", "shell",
-    "save_discovered_env", "apply", "yes", "tags",
+    "save_discovered_env", "apply", "yes", "tags", "preset_backup_file",
     "movies_root", "tv_root", "movies_category", "tv_category",
     "radarr_url", "sonarr_url", "prowlarr_url", "sabnzbd_url", "jellyfin_url",
     "api_key", "apikey", "radarr_api_key", "sonarr_api_key", "prowlarr_api_key",
@@ -292,6 +293,9 @@ def _format_bootstrap_response(
         "env_modified": False,
         "indexers_configured": 0,
         "discover_keys": bool(discover_keys),
+        "preset_profile": str(report.get("preset_profile") or "none"),
+        "preset_lang": str(report.get("preset_lang") or "en"),
+        "preset_backup_saved": bool(report.get("preset_backup_saved")),
         "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
         "summary": bootstrap_stack.summarize_bootstrap_actions(report),
         "actions": actions_out,
@@ -1228,6 +1232,16 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     self._send_json(400, {"error": "invalid_storage_path", "details": [_redact_text(e, state.repo_root) for e in path_errs]})
                     return
                 discover_keys = body.get("discover_keys") is True
+                raw_preset = body.get("preset_profile", "none")
+                raw_preset_lang = body.get("preset_lang", "en")
+                if not isinstance(raw_preset, str) or not isinstance(raw_preset_lang, str):
+                    self._send_json(400, {"error": "invalid_preset_option"})
+                    return
+                try:
+                    preset_profile, preset_lang = bp.validate_preset_options(raw_preset, raw_preset_lang)
+                except ValueError as exc:
+                    self._send_json(400, {"error": "invalid_preset_option", "detail": str(exc)})
+                    return
                 req_lang = str(body.get("lang") or "en").strip().lower()
                 lang = req_lang if req_lang in i18n.SUPPORTED_LANGS else i18n.DEFAULT_LANG
                 if is_apply and body.get("confirm_bootstrap") is not True:
@@ -1378,11 +1392,16 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         save_discovered_env=False,
                         env_file_path=None,
                         http_timeout=state._bootstrap_timeout_sec,
+                        preset_profile=preset_profile,
+                        preset_lang=preset_lang,
+                        preset_backup_file=None,
                     )
                     plan_sha = bootstrap_stack.compute_bootstrap_plan_sha256(
                         preview,
                         profiles=profiles,
                         discover_keys=discover_keys,
+                        preset_profile=preset_profile,
+                        preset_lang=preset_lang,
                     )
                     ctx_sha = hashlib.sha256(
                         json.dumps(
@@ -1392,6 +1411,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                                 "config_sha256": _config_sha256(clean_cfg),
                                 "profiles": sorted(profiles),
                                 "discover_keys": bool(discover_keys),
+                                "preset_profile": preset_profile,
+                                "preset_lang": preset_lang,
                                 "ports": ports,
                                 "plan_sha256": plan_sha,
                             },
@@ -1482,6 +1503,11 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         if not ok_n:
                             self._send_json(409, {"error": n_err})
                             return
+                        backup_path = (
+                            state.state_output_path.parent / "bootstrap-presets-backup.json"
+                            if preset_profile != "none"
+                            else None
+                        )
                         applied_report = bootstrap_stack.run_bootstrap(
                             ctx["env_map"],
                             apply=True,
@@ -1497,6 +1523,9 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                             save_discovered_env=False,
                             env_file_path=None,
                             http_timeout=state._bootstrap_timeout_sec,
+                            preset_profile=preset_profile,
+                            preset_lang=preset_lang,
+                            preset_backup_file=backup_path,
                         )
                         payload = _format_bootstrap_response(
                             applied_report,

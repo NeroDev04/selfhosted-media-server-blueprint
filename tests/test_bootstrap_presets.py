@@ -1,0 +1,448 @@
+"""Isolated unit & integration tests for optional first-run presets (bootstrap_presets.py)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+import urllib.parse
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import bootstrap_stack  # noqa: E402
+from toolkit import bootstrap_presets as bp  # noqa: E402
+
+
+class _FakeHttpClient:
+    """In-memory fake matching HttpClient.request() for Radarr 7.x, Sonarr 4.x, SABnzbd 5.x."""
+
+    def __init__(self, *, radarr_ver: str = "7.1.2.11103", sonarr_ver: str = "4.0.20.3014", sab_ver: str = "5.2.0") -> None:
+        self.calls: list[tuple[str, str, object]] = []
+        self.fail_put_substring: str | None = None
+        self.fail_marker: str | None = None
+        self.radarr_ver = radarr_ver
+        self.sonarr_ver = sonarr_ver
+        self.sab_ver = sab_ver
+
+        self.radarr_naming: dict[str, object] = {
+            "id": 1,
+            "renameMovies": False,
+            "replaceIllegalCharacters": True,
+            "colonReplacementFormat": "smart",
+            "standardMovieFormat": "{Movie Title} ({Release Year}) {Quality Full}",
+            "movieFolderFormat": "{Movie Title} ({Release Year})",
+        }
+        self.radarr_mm: dict[str, object] = {
+            "id": 1,
+            "downloadPropersAndRepacks": "preferAndUpgrade",
+            "minimumFreeSpaceWhenImporting": 100,
+            "importExtraFiles": False,
+        }
+        self.radarr_ui: dict[str, object] = {
+            "id": 1,
+            "firstDayOfWeek": 0,
+            "timeFormat": "h(:mm)a",
+            "shortDateFormat": "MMM D YYYY",
+        }
+        self.sonarr_naming: dict[str, object] = {
+            "id": 1,
+            "renameEpisodes": False,
+            "replaceIllegalCharacters": True,
+            "multiEpisodeStyle": 5,
+            "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}",
+            "seriesFolderFormat": "{Series Title}",
+            "seasonFolderFormat": "Season {season}",
+            "specialsFolderFormat": "Specials",
+        }
+        self.sonarr_mm: dict[str, object] = {
+            "id": 1,
+            "downloadPropersAndRepacks": "preferAndUpgrade",
+            "minimumFreeSpaceWhenImporting": 100,
+            "importExtraFiles": False,
+        }
+        self.sonarr_ui: dict[str, object] = {
+            "id": 1,
+            "firstDayOfWeek": 0,
+            "timeFormat": "h(:mm)a",
+            "shortDateFormat": "MMM D YYYY",
+        }
+        self.sab_misc: dict[str, object] = {
+            "download_dir": "Downloads/incomplete",
+            "complete_dir": "Downloads/complete",
+            "auto_browser": 1,
+            "check_new_rel": 1,
+            "language": "en",
+            "host_whitelist": ["abc123def456"],
+        }
+        self.sab_cats: list[dict[str, object]] = [
+            {"name": "*", "dir": ""},
+            {"name": "movies", "dir": "movies"},
+        ]
+        self.sab_servers: list[dict[str, object]] = []
+        self.arr_roots: dict[str, list[dict[str, object]]] = {"radarr": [{"path": "/data/media/movies"}], "sonarr": [{"path": "/data/media/tv"}]}
+        self.arr_tags: dict[str, list[dict[str, object]]] = {"radarr": [], "sonarr": []}
+        self.arr_clients: dict[str, list[dict[str, object]]] = {"radarr": [], "sonarr": []}
+        self.arr_notifs: dict[str, list[dict[str, object]]] = {"radarr": [], "sonarr": []}
+
+    def mutations(self) -> list[tuple[str, str, object]]:
+        out = []
+        for method, url, data in self.calls:
+            if method in ("PUT", "POST", "DELETE"):
+                out.append((method, url, data))
+            elif "mode=set_config" in url:
+                out.append((method, url, data))
+        return out
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        data: object = None,
+        timeout: float = 8.0,
+        service: str | None = None,
+        max_retries: int = 0,
+        allow_redirects: bool = False,
+        disable_proxy: bool = True,
+    ) -> tuple[int | None, object, str | None]:
+        assert allow_redirects is False
+        assert disable_proxy is True
+        self.calls.append((method, url, data))
+        if self.fail_put_substring and method == "PUT" and self.fail_put_substring in url:
+            err = f"HTTP 500 apikey={self.fail_marker or 'SECRET'}"
+            return 500, None, err
+
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+        path = parsed.path
+
+        if port in (7878, 8989):
+            app = "radarr" if port == 7878 else "sonarr"
+            if method == "GET":
+                if path == "/api/v3/rootfolder":
+                    return 200, self.arr_roots[app], None
+                if path == "/api/v3/tag":
+                    return 200, self.arr_tags[app], None
+                if path == "/api/v3/downloadclient":
+                    return 200, self.arr_clients[app], None
+                if path == "/api/v3/notification":
+                    return 200, self.arr_notifs[app], None
+                if path == "/api/v3/system/status":
+                    return 200, {"version": self.radarr_ver if app == "radarr" else self.sonarr_ver}, None
+                if path == "/api/v3/config/naming":
+                    return 200, dict(self.radarr_naming if app == "radarr" else self.sonarr_naming), None
+                if path == "/api/v3/config/mediamanagement":
+                    return 200, dict(self.radarr_mm if app == "radarr" else self.sonarr_mm), None
+                if path == "/api/v3/config/ui":
+                    return 200, dict(self.radarr_ui if app == "radarr" else self.sonarr_ui), None
+            if method == "POST":
+                assert isinstance(data, dict)
+                if path == "/api/v3/tag":
+                    self.arr_tags[app].append(data)
+                elif path == "/api/v3/downloadclient":
+                    self.arr_clients[app].append(data)
+                elif path == "/api/v3/notification":
+                    self.arr_notifs[app].append(data)
+                return 201, data, None
+            if method == "PUT":
+                assert isinstance(data, dict)
+                if path.startswith("/api/v3/config/naming"):
+                    if app == "radarr":
+                        self.radarr_naming = dict(data)
+                    else:
+                        self.sonarr_naming = dict(data)
+                    return 202, data, None
+                if path.startswith("/api/v3/config/mediamanagement"):
+                    if app == "radarr":
+                        self.radarr_mm = dict(data)
+                    else:
+                        self.sonarr_mm = dict(data)
+                    return 202, data, None
+                if path.startswith("/api/v3/config/ui"):
+                    if app == "radarr":
+                        self.radarr_ui = dict(data)
+                    else:
+                        self.sonarr_ui = dict(data)
+                    return 202, data, None
+
+        if port == 8080 and path == "/api":
+            qs = urllib.parse.parse_qs(parsed.query)
+            mode = qs.get("mode", [""])[0]
+            if mode == "version":
+                return 200, {"version": self.sab_ver}, None
+            if mode == "get_config":
+                sec = qs.get("section", [""])[0]
+                if sec == "misc":
+                    return 200, {"config": {"misc": dict(self.sab_misc)}}, None
+                if sec == "categories":
+                    return 200, {"config": {"categories": list(self.sab_cats)}}, None
+            if mode == "set_config":
+                sec = qs.get("section", [""])[0]
+                if sec == "misc":
+                    kw = qs["keyword"][0]
+                    val = qs["value"][0]
+                    if kw == "host_whitelist":
+                        self.sab_misc["host_whitelist"] = [p.strip() for p in val.split(",") if p.strip()]
+                    elif kw in ("auto_browser", "check_new_rel"):
+                        self.sab_misc[kw] = int(val)
+                    else:
+                        self.sab_misc[kw] = val
+                    return 200, {"config": {"misc": {kw: self.sab_misc[kw]}}}, None
+                if sec == "categories":
+                    name = qs["name"][0]
+                    self.sab_cats.append({"name": name, "dir": qs.get("dir", [name])[0]})
+                    return 200, {"config": {"categories": list(self.sab_cats)}}, None
+
+        return 404, None, f"unhandled {method} {url}"
+
+
+class BootstrapPresetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rad_key = "SYNTH_RAD_KEY_PRESET_1111"
+        self.son_key = "SYNTH_SON_KEY_PRESET_2222"
+        self.sab_key = "SYNTH_SAB_KEY_PRESET_3333"
+        self.env = {
+            "RADARR_API_KEY": self.rad_key,
+            "SONARR_API_KEY": self.son_key,
+            "SABNZBD_API_KEY": self.sab_key,
+        }
+        self.all_secrets = [self.rad_key, self.son_key, self.sab_key]
+
+    def test_validate_preset_options_closed_allowlist(self) -> None:
+        self.assertEqual(bp.validate_preset_options("none", "en"), ("none", "en"))
+        self.assertEqual(bp.validate_preset_options("conservative", "de"), ("conservative", "de"))
+        with self.assertRaises(ValueError):
+            bp.validate_preset_options("aggressive", "en")
+        with self.assertRaises(ValueError):
+            bp.validate_preset_options("conservative", "fr")
+
+    def test_dry_run_makes_zero_mutations_and_no_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backup = Path(td) / "presets-backup.json"
+            fake = _FakeHttpClient()
+            report = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=False,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=backup,
+            )
+            self.assertTrue(report["ok"], report)
+            self.assertTrue(report["dry_run"])
+            self.assertFalse(report["preset_backup_saved"])
+            self.assertFalse(backup.exists())
+            self.assertEqual(fake.mutations(), [])
+            summary = bootstrap_stack.summarize_bootstrap_actions(report)
+            self.assertGreater(summary["planned"], 5)
+            for sec in self.all_secrets:
+                self.assertNotIn(sec, json.dumps(report))
+
+    def test_apply_idempotent_backup_0600_and_zero_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backup = Path(td) / "presets-backup.json"
+            fake = _FakeHttpClient()
+            rep1 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=backup,
+            )
+            self.assertTrue(rep1["ok"], rep1)
+            self.assertTrue(rep1["preset_backup_saved"])
+            self.assertTrue(backup.is_file())
+            mode = stat.S_IMODE(os.stat(backup).st_mode)
+            self.assertEqual(mode, 0o600)
+            bk_text = backup.read_text(encoding="utf-8")
+            for sec in self.all_secrets:
+                self.assertNotIn(sec, bk_text)
+                self.assertNotIn(sec, json.dumps(rep1))
+
+            # Verify expected conservative & DE settings applied
+            self.assertTrue(fake.radarr_naming["renameMovies"])
+            self.assertEqual(fake.radarr_mm["downloadPropersAndRepacks"], "doNotPrefer")
+            self.assertEqual(fake.radarr_mm["minimumFreeSpaceWhenImporting"], 2048)
+            self.assertTrue(fake.radarr_mm["importExtraFiles"])
+            self.assertEqual(fake.radarr_ui["timeFormat"], "HH:mm")
+            self.assertTrue(fake.sonarr_naming["renameEpisodes"])
+            self.assertEqual(fake.sonarr_ui["firstDayOfWeek"], 1)
+            self.assertEqual(fake.sab_misc["download_dir"], "/data/usenet/incomplete")
+            self.assertEqual(fake.sab_misc["complete_dir"], "/data/usenet/complete")
+            self.assertEqual(fake.sab_misc["auto_browser"], 0)
+            self.assertEqual(fake.sab_misc["check_new_rel"], 0)
+            self.assertEqual(fake.sab_misc["language"], "de")
+            self.assertEqual(fake.sab_misc["host_whitelist"], ["abc123def456", "sabnzbd"])
+            self.assertNotIn("*", fake.sab_misc["host_whitelist"])
+            self.assertEqual(fake.sab_servers, [])
+            self.assertIn("tv", [c["name"] for c in fake.sab_cats])
+
+            # Second apply MUST be fully idempotent (zero extra mutations)
+            mut_before = len(fake.mutations())
+            rep2 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=backup,
+            )
+            self.assertTrue(rep2["ok"], rep2)
+            self.assertEqual(len(fake.mutations()), mut_before)
+            sum2 = bootstrap_stack.summarize_bootstrap_actions(rep2)
+            self.assertEqual(sum2["updated"], 0)
+            self.assertEqual(sum2["created"], 0)
+            self.assertEqual(sum2["planned"], 0)
+
+    def test_preserves_customized_values_and_wildcard_whitelist(self) -> None:
+        fake = _FakeHttpClient()
+        fake.radarr_naming["standardMovieFormat"] = "{Movie Title} - CUSTOM"
+        fake.radarr_mm["minimumFreeSpaceWhenImporting"] = 4096
+        fake.sonarr_ui["timeFormat"] = "custom-fmt"
+        fake.sab_misc["download_dir"] = "/custom/inc"
+        fake.sab_misc["host_whitelist"] = ["*"]
+
+        with tempfile.TemporaryDirectory() as td:
+            backup = Path(td) / "bk.json"
+            rep = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=backup,
+            )
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(fake.radarr_naming["standardMovieFormat"], "{Movie Title} - CUSTOM")
+            self.assertFalse(fake.radarr_naming["renameMovies"])
+            self.assertEqual(fake.radarr_mm["minimumFreeSpaceWhenImporting"], 4096)
+            # Untouched sibling fields still filled safely
+            self.assertEqual(fake.radarr_mm["downloadPropersAndRepacks"], "doNotPrefer")
+            self.assertEqual(fake.sonarr_ui["timeFormat"], "custom-fmt")
+            self.assertEqual(fake.sab_misc["download_dir"], "/custom/inc")
+            self.assertEqual(fake.sab_misc["host_whitelist"], ["*"])
+            statuses = {(a["service"], a["target"]): a["status"] for a in rep["actions"] if a["kind"] == "preset"}
+            self.assertEqual(statuses[("radarr", "naming")], "skipped_customized")
+
+    def test_unsupported_major_versions_fail_closed(self) -> None:
+        fake = _FakeHttpClient(radarr_ver="6.9.0", sonarr_ver="3.0.10", sab_ver="4.5.5")
+        rep = bootstrap_stack.run_bootstrap(
+            self.env,
+            apply=True,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake,
+            profiles={"media-management", "usenet"},
+            preset_profile="conservative",
+            preset_lang="en",
+            preset_backup_file=None,
+        )
+        self.assertTrue(rep["ok"], rep)
+        preset_acts = [a for a in rep["actions"] if a["kind"] == "preset"]
+        self.assertEqual(len(preset_acts), 3)
+        self.assertTrue(all(a["status"] == "skipped_unsupported_version" for a in preset_acts), preset_acts)
+        # Only tags/clients/notifs may have been POSTed — zero config PUTs or SAB set_config!
+        self.assertFalse(any(m == "PUT" or "mode=set_config" in u for m, u, _ in fake.mutations()))
+
+    def test_symlink_backup_refuses_mutations_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "real.json"
+            target.write_text("{}", encoding="utf-8")
+            link = Path(td) / "link.json"
+            link.symlink_to(target)
+            fake = _FakeHttpClient()
+            rep = bootstrap_stack.run_bootstrap(
+                {"RADARR_API_KEY": self.rad_key},
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management"},
+                preset_profile="conservative",
+                preset_lang="en",
+                preset_backup_file=link,
+            )
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["preset_backup_saved"])
+            self.assertFalse(any(m == "PUT" for m, _u, _d in fake.mutations()))
+            self.assertFalse(fake.radarr_naming["renameMovies"])
+
+    def test_error_marker_secret_never_leaks_and_plan_sha_binds_preset(self) -> None:
+        marker = "SYNTH_PUT_ERROR_MARKER_99999"
+        fake = _FakeHttpClient()
+        fake.fail_put_substring = "/api/v3/config/naming"
+        fake.fail_marker = marker
+        rep_none = bootstrap_stack.run_bootstrap(
+            {"RADARR_API_KEY": self.rad_key},
+            apply=False,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake,
+            profiles={"media-management"},
+            preset_profile="none",
+        )
+        rep_en = bootstrap_stack.run_bootstrap(
+            {"RADARR_API_KEY": self.rad_key},
+            apply=False,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake,
+            profiles={"media-management"},
+            preset_profile="conservative",
+            preset_lang="en",
+        )
+        rep_de = bootstrap_stack.run_bootstrap(
+            {"RADARR_API_KEY": self.rad_key},
+            apply=False,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake,
+            profiles={"media-management"},
+            preset_profile="conservative",
+            preset_lang="de",
+        )
+        sha_none = bootstrap_stack.compute_bootstrap_plan_sha256(rep_none, preset_profile="none", preset_lang="en")
+        sha_en = bootstrap_stack.compute_bootstrap_plan_sha256(rep_en, preset_profile="conservative", preset_lang="en")
+        sha_de = bootstrap_stack.compute_bootstrap_plan_sha256(rep_de, preset_profile="conservative", preset_lang="de")
+        self.assertEqual(len({sha_none, sha_en, sha_de}), 3)
+
+        rep_err = bootstrap_stack.run_bootstrap(
+            {"RADARR_API_KEY": self.rad_key},
+            apply=True,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake,
+            profiles={"media-management"},
+            preset_profile="conservative",
+            preset_lang="en",
+        )
+        self.assertFalse(rep_err["ok"])
+        blob = json.dumps(rep_err)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn(self.rad_key, blob)
+        self.assertIn("beibehalten", bootstrap_stack._localize_note("preserved: timeFormat", "de"))
+
+
+if __name__ == "__main__":
+    unittest.main()

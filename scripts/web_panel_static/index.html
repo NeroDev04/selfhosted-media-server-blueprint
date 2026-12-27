@@ -177,6 +177,23 @@
             <input type="checkbox" id="bootstrap-discover-cb">
             <span id="bootstrap-discover-lbl">Opt-in: allow safe local API-key discovery from authorized CONFIG_DIR (kept in backend memory only, never saved to .env or sent to the browser)</span>
           </label>
+          <div class="form-grid" id="bootstrap-preset-controls">
+            <div class="option-card">
+              <label for="bootstrap-preset-select" id="bootstrap-preset-lbl" class="stat-label">First-run presets (opt-in)</label>
+              <select id="bootstrap-preset-select">
+                <option value="none" id="bootstrap-preset-opt-none">None (links &amp; tags only)</option>
+                <option value="conservative" id="bootstrap-preset-opt-conservative">Conservative defaults (Radarr 7.x / Sonarr 4.x / SABnzbd 5.x)</option>
+              </select>
+              <p class="tiny muted" id="bootstrap-preset-desc">Fills only untouched upstream defaults with 0600 backup; never overwrites custom user settings, auth, Usenet servers, or indexers.</p>
+            </div>
+            <div class="option-card hidden" id="bootstrap-preset-lang-wrap">
+              <label for="bootstrap-preset-lang-select" id="bootstrap-preset-lang-lbl" class="stat-label">Preset locale</label>
+              <select id="bootstrap-preset-lang-select">
+                <option value="en" id="bootstrap-preset-lang-opt-en">English (keep upstream date/UI defaults)</option>
+                <option value="de" id="bootstrap-preset-lang-opt-de">German (DE date/time defaults + SABnzbd UI DE)</option>
+              </select>
+            </div>
+          </div>
           <div class="bootstrap-actions">
             <button type="button" class="btn btn-secondary" id="preview-bootstrap-btn">Preview API Links</button>
           </div>

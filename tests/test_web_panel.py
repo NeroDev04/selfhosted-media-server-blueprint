@@ -1051,6 +1051,46 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     mk_txt = raw_mk.decode("utf-8")
                     self.assertNotIn(marker_xml, mk_txt)
                     self.assertNotIn("SYNTH_INNER_888", mk_txt)
+
+                    # Preset validation: invalid preset_profile / preset_lang / non-string / disallowed preset_backup_file -> 400
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "aggressive"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "conservative", "preset_lang": "fr"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": 123}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_backup_file": "/tmp/x.json"}, sess_a)[0], 400)
+
+                    # Nonce issued for preset_profile="none" MUST be rejected when apply sends preset_profile="conservative"
+                    prev_none = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none"}, sess_a)[2])
+                    st_pdrift, _, raw_pdrift = self._req(
+                        p_port,
+                        "POST",
+                        "/api/bootstrap/apply",
+                        {
+                            "config": cfg_both,
+                            "preset_profile": "conservative",
+                            "preset_lang": "de",
+                            "nonce": prev_none["nonce"],
+                            "plan_sha256": prev_none["plan_sha256"],
+                            "confirm_bootstrap": True,
+                        },
+                        sess_a,
+                    )
+                    self.assertEqual(st_pdrift, 409, raw_pdrift)
+                    self.assertFalse((state_file.parent / "bootstrap-presets-backup.json").exists())
+
+                    # Preview with conservative preset writes zero backup files
+                    st_pp, _, raw_pp = self._req(
+                        p_port,
+                        "POST",
+                        "/api/bootstrap/preview",
+                        {"config": cfg_both, "preset_profile": "conservative", "preset_lang": "de", "lang": "de"},
+                        sess_a,
+                    )
+                    self.assertEqual(st_pp, 200, raw_pp)
+                    pp_obj = json.loads(raw_pp)
+                    self.assertEqual(pp_obj["preset_profile"], "conservative")
+                    self.assertEqual(pp_obj["preset_lang"], "de")
+                    self.assertFalse(pp_obj["preset_backup_saved"])
+                    self.assertFalse((state_file.parent / "bootstrap-presets-backup.json").exists())
                 finally:
                     p_srv.shutdown()
                     p_srv.server_close()

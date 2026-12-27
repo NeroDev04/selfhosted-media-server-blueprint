@@ -143,6 +143,8 @@ for root, dirs, files in os.walk(root_dir):
         if not name.endswith((".db", ".sqlite", ".sqlite3")):
             continue
         p = os.path.join(root, name)
+        if os.path.islink(p):
+            continue
         try:
             if os.path.getsize(p) > 0:
                 with open(p, "rb") as fh:
@@ -196,7 +198,7 @@ if os.path.isdir(config_root):
             if name in SKIP_FILES or not name.endswith((".db", ".sqlite", ".sqlite3")):
                 continue
             src_path = os.path.join(root, name)
-            if os.path.getsize(src_path) == 0:
+            if os.path.islink(src_path) or os.path.getsize(src_path) == 0:
                 continue
             with open(src_path, "rb") as fh:
                 if fh.read(16) != b"SQLite format 3\x00":

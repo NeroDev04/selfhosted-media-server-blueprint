@@ -223,6 +223,21 @@ class ComposeAndEnvTests(unittest.TestCase):
         mon_cfg = json.loads(cp_mon.stdout)
         self.assertEqual(mon_cfg["services"]["socket-proxy"]["user"], "65534:65534")
 
+        # diun needs outbound internet access (default) alongside internal socket-proxy-net
+        cp_upd = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "updates", "config", "--format", "json"],
+            env={k: v for k, v in os.environ.items() if k != "DOCKER_GID"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_upd.returncode, 0, cp_upd.stderr + cp_upd.stdout)
+        upd_cfg = json.loads(cp_upd.stdout)
+        self.assertEqual(
+            set(upd_cfg["services"]["diun"].get("networks", {}).keys()),
+            {"default", "socket-proxy-net"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

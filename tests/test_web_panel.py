@@ -335,6 +335,13 @@ class WebPanelTests(unittest.TestCase):
         st_b, _, _ = self._req("GET", "/api/status", headers={"Authorization": f"Bearer {self.token}"})
         self.assertEqual(st_b, 200)
 
+        # /favicon.ico returns 204 No Content with security headers and no body
+        st_fav, fav_hdrs, fav_body = self._req("GET", "/favicon.ico")
+        self.assertEqual(st_fav, 204)
+        self.assertEqual(fav_body, b"")
+        self.assertNotIn("content-length", fav_hdrs)
+        self.assertEqual(fav_hdrs.get("x-content-type-options"), "nosniff")
+
         # Existing .env stays completely untouched
         self.assertEqual(
             self.env_file.read_text(encoding="utf-8"),
@@ -579,6 +586,11 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
         sp_nm = json.loads(data_sp_nm)
         self.assertFalse(sp_nm["ready"])
         self.assertTrue(any("mountpoint" in b.lower() for b in sp_nm["blockers"]), sp_nm)
+        self.assertIn("blockers_i18n", sp_nm)
+        self.assertEqual(sp_nm["blockers_i18n"]["en"], sp_nm["blockers"])
+        self.assertTrue(any("Mountpoint-Verzeichnis" in b and "`" not in b for b in sp_nm["blockers_i18n"]["de"]), sp_nm["blockers_i18n"])
+        self.assertNotIn(self.secret, json.dumps(sp_nm))
+        self.assertIn("warnings_i18n", sp_nm)
 
         # Create nested mountpoint data/media -> Start prepare succeeds -> Start executes ONLY exact core compose up -d
         (self.auth_root / "data" / "media").mkdir()
@@ -616,9 +628,17 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
         self.assertIn('id="bootstrap-warnings"', idx_html)
         self.assertIn("hash-text", css_txt)
         self.assertIn("min-width: 0", css_txt)
+        self.assertIn("#bootstrap-table-wrap table { min-width: 580px; }", css_txt)
+        self.assertIn("#plan-overrides-table table { min-width: 320px; }", css_txt)
         self.assertIn("overflow-wrap: anywhere", css_txt)
         self.assertIn("withBusyButton", app_js)
         self.assertIn("stripTicks", app_js)
+        self.assertIn("stripTicks(loc.description)", app_js)
+        self.assertIn("stripTicks(locCat.description)", app_js)
+        self.assertIn("loginError", app_js)
+        self.assertIn("pickI18n", app_js)
+        self.assertIn("pickI18nList", app_js)
+        self.assertIn("renderAll();\n      refreshPlan(true);", app_js)
         self.assertIn("free_on_root", app_js)
         self.assertIn("savedServerApplyEnabled", app_js)
         self.assertIn("apply_actions_lbl", app_js)
@@ -920,6 +940,27 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     prev1 = json.loads(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True}, sess_a)[2])
                     self.assertFalse(prev1["ok"])  # Sonarr 401 honest partial failure!
                     self.assertTrue(any(e["hint_code"] == "auth_failed" for e in prev1["errors"]), prev1["errors"])
+                    self.assertTrue(
+                        all(
+                            "en" in e.get("message_i18n", {}) and "de" in e.get("message_i18n", {})
+                            and "en" in e.get("hint_i18n", {}) and "de" in e.get("hint_i18n", {})
+                            for e in prev1["errors"]
+                        ),
+                        prev1["errors"],
+                    )
+                    self.assertTrue(any("Authentifizierung" in e["hint_i18n"]["de"] or "API-Key" in e["hint_i18n"]["de"] for e in prev1["errors"]), prev1["errors"])
+                    self.assertTrue(
+                        all(
+                            "en" in a.get("detail_i18n", {}) and "de" in a.get("detail_i18n", {})
+                            and "en" in a.get("hint_i18n", {}) and "de" in a.get("hint_i18n", {})
+                            for a in prev1["actions"]
+                        ),
+                        prev1["actions"],
+                    )
+                    self.assertIn("warnings_i18n", prev1)
+                    self.assertIn("next_steps_i18n", prev1)
+                    self.assertEqual(prev1["warnings_i18n"]["en"], prev1["warnings"])
+                    self.assertEqual(prev1["next_steps_i18n"]["en"], prev1["next_steps"])
                     self.assertEqual(prev1["indexers_configured"], 0)
                     self.assertFalse(prev1["env_modified"])
                     self.assertEqual(prev1["saved_env_key_names"], [])

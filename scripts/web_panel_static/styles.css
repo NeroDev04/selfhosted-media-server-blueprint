@@ -312,6 +312,7 @@ code { font-family: var(--mono); font-size: 0.88em; background: rgba(148, 163, 1
 .row-between h3 { margin: 0; }
 .hash-text { font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; }
 #plan-overrides-table { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; }
+#plan-overrides-table table { min-width: 320px; }
 
 table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -353,6 +354,7 @@ th { color: var(--muted); font-weight: 600; }
 }
 #bootstrap-panel .option-toggle { margin-top: 6px; }
 #bootstrap-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; margin-top: 10px; }
+#bootstrap-table-wrap table { min-width: 580px; }
 #bootstrap-next-steps { margin-top: 10px; overflow-wrap: anywhere; }
 .alert { overflow-wrap: anywhere; }
 .alert ul { margin: 6px 0 0; padding-left: 18px; }

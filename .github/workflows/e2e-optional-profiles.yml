@@ -11,6 +11,7 @@ on:
       - scripts/require_mount_entrypoint.sh
       - scripts/diun_collect.sh
       - scripts/setup_host.sh
+      - scripts/verify_ci_arch.sh
       - .github/workflows/e2e-optional-profiles.yml
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - scripts/require_mount_entrypoint.sh
       - scripts/diun_collect.sh
       - scripts/setup_host.sh
+      - scripts/verify_ci_arch.sh
       - .github/workflows/e2e-optional-profiles.yml
 
 permissions:
@@ -27,7 +29,15 @@ permissions:
 
 jobs:
   e2e-optional-media-apps:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
       E2E_ROOT: /tmp/bp-opt-media
@@ -36,6 +46,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -111,12 +124,14 @@ jobs:
             if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
             if [ "$attempt" -eq 24 ]; then
               "${COMPOSE[@]}" ps
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
               "${COMPOSE[@]}" logs --tail 50
               exit 1
             fi
             sleep 5
           done
           "${COMPOSE[@]}" ps
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
 
       - name: Verify loopback-only bindings, APIs, read-only mounts, and Caddy proxy
         run: |
@@ -177,7 +192,15 @@ jobs:
           sudo rm -rf "$E2E_ROOT"
 
   e2e-optional-ops:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     env:
       E2E_ROOT: /tmp/bp-opt-ops
@@ -186,6 +209,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -265,12 +291,14 @@ jobs:
             if [ "$RES" = "ALL_HEALTHY" ]; then break; fi
             if [ "$attempt" -eq 36 ]; then
               "${COMPOSE[@]}" ps
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
               "${COMPOSE[@]}" logs --tail 50
               exit 1
             fi
             sleep 5
           done
           "${COMPOSE[@]}" ps
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin bazarr seerr maintainerr caddy
           echo "AUTOHEAL_HEALTHY_NONROOT_OK"
 
       - name: Verify autoheal restarts ONLY labeled unhealthy containers
@@ -421,6 +449,13 @@ jobs:
             curl -fsS --max-time 5 "$url" >/dev/null
             echo "OK ${url}"
           done
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers socket-proxy beszel beszel-agent dozzle diun autoheal code-server
+
+      - name: Verify dual-arch manifests for token-gated remote profiles (cloudflared, tailscale)
+        if: matrix.arch == 'amd64'
+        run: |
+          ./scripts/verify_ci_arch.sh --expected-arch amd64 \
+            --manifest-dual cloudflare/cloudflared:2026.12.2 tailscale/tailscale:v1.106.6
 
       - name: Teardown isolated optional ops stack
         if: always()

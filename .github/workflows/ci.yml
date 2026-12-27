@@ -10,10 +10,22 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -45,17 +57,33 @@ jobs:
             scripts/docker_maintenance.sh \
             scripts/setup_host.sh \
             scripts/run_tests.sh \
+            scripts/verify_ci_arch.sh \
             tests/update_stack_e2e.sh \
             templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example
 
   container-smoke:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
+
       - name: Build default media-sync image (stdlib-only)
         run: docker build -f compose/media-sync.Dockerfile -t media-sync-ci:default .
+
+      - name: Assert native media-sync default image architecture
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images media-sync-ci:default
 
       - name: Smoke-test default media-sync image (hardened, no mounts, no network)
         run: |
@@ -75,6 +103,9 @@ jobs:
       - name: Build media-sync image with opt-in INSTALL_FFMPEG=true
         run: docker build -f compose/media-sync.Dockerfile --build-arg INSTALL_FFMPEG=true -t media-sync-ci:ffmpeg .
 
+      - name: Assert native media-sync ffmpeg image architecture
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images media-sync-ci:ffmpeg
+
       - name: Smoke-test media-sync image with ffprobe
         run: |
           HARDEN=(--rm --read-only --tmpfs /tmp:size=16m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000 --network none)
@@ -83,11 +114,22 @@ jobs:
           python3 -c 'import json; d=json.load(open("/tmp/cfg_ff.json")); assert d["ok"] and d["dry_run"] and not d["retention_delete_enabled"], d'
 
   web-panel-apply-e2e:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -169,14 +211,26 @@ jobs:
           assert token not in (iso / "panel.log").read_text(encoding="utf-8")
           print("WEB_PANEL_APPLY_START_E2E_OK (0600 files, only jellyfin started, 0 token leaks)")
           PY
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers jellyfin
           E2E_OK=1
 
   update-stack-e2e:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -184,4 +238,6 @@ jobs:
           python-version: "3.12"
 
       - name: Isolated real-container update_stack.py E2E (dry-run, healthy update, health-failure rollback)
-        run: ./tests/update_stack_e2e.sh
+        run: |
+          ./tests/update_stack_e2e.sh
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images registry:2 python:3.12-alpine

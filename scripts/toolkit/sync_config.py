@@ -218,6 +218,11 @@ class SyncSettings:
     auto_retention_allowed_roots: tuple[str, ...] = ()
     favorite_sync_remove_unfavorited: bool = False
     enable_sab_tuning_apply: bool = False
+    enable_scan_guard: bool = False
+    scan_guard_stable_cycles: int = 3
+    scan_guard_pause_jellyfin_task: bool = False
+    scan_guard_alerts_enabled: bool = False
+    scan_guard_confirm_identity_hash: str = ""
 
     @classmethod
     def from_env(cls) -> SyncSettings:
@@ -348,6 +353,11 @@ class SyncSettings:
             auto_retention_allowed_roots=tuple(p.strip() for p in env_str("MEDIA_SYNC_AUTO_RETENTION_ALLOWED_ROOTS", "").split(",") if p.strip()),
             favorite_sync_remove_unfavorited=env_bool("MEDIA_SYNC_FAVORITE_SYNC_REMOVE_UNFAVORITED", False),
             enable_sab_tuning_apply=env_bool("MEDIA_SYNC_ENABLE_SAB_TUNING_APPLY", False),
+            enable_scan_guard=env_bool("MEDIA_SYNC_ENABLE_SCAN_GUARD", False),
+            scan_guard_stable_cycles=env_int("MEDIA_SYNC_SCAN_GUARD_STABLE_CYCLES", 3, min_val=1, max_val=100),
+            scan_guard_pause_jellyfin_task=env_bool("MEDIA_SYNC_SCAN_GUARD_PAUSE_JELLYFIN_TASK", False),
+            scan_guard_alerts_enabled=env_bool("MEDIA_SYNC_SCAN_GUARD_ALERTS_ENABLED", False),
+            scan_guard_confirm_identity_hash=env_str("MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH", ""),
         )
 
     def validate(self) -> list[str]:
@@ -388,6 +398,8 @@ class SyncSettings:
             errors.append("MEDIA_SYNC_AUTO_RETENTION_MAX_PER_CYCLE must be between 1 and 5.")
         if self.auto_retention_failed_cooldown_sec < 60.0:
             errors.append("MEDIA_SYNC_AUTO_RETENTION_FAILED_COOLDOWN_SEC must be >= 60.0.")
+        if not (1 <= self.scan_guard_stable_cycles <= 100):
+            errors.append("MEDIA_SYNC_SCAN_GUARD_STABLE_CYCLES must be between 1 and 100.")
         return errors
 
     def configured_services(self) -> list[str]:

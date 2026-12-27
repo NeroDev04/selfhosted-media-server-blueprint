@@ -852,7 +852,11 @@ def run_auto_retention_task(
                 elif live_match["kind"] in ("movie", "series_last_season") and rm.get("id") is not None:
                     seerr.delete_media(rm["id"])
         if hasattr(jellyfin, "trigger_refresh"):
-            jellyfin.trigger_refresh()
+            post_m_ok, _ = guard.verify_integrity()
+            if post_m_ok:
+                jellyfin.trigger_refresh()
+            else:
+                res["refresh_suppressed_mount_guard"] = True
         if persist_state_fn is not None:
             persist_state_fn()
     return res

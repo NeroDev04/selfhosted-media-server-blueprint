@@ -212,6 +212,33 @@ class JellyfinApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
+    def scheduled_tasks(self, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        """Read Jellyfin scheduled tasks (used by opt-in scan guard)."""
+        data = self._get("/ScheduledTasks", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def update_task_triggers(
+        self,
+        task_id: str,
+        triggers: list[dict[str, Any]],
+        *,
+        timeout: float = 8.0,
+    ) -> bool:
+        """Replace triggers for one specific Jellyfin scheduled task (never stops services/streams)."""
+        if not self.configured or not task_id or not isinstance(triggers, list):
+            return False
+        safe_id = urllib.parse.quote(str(task_id).strip(), safe="")
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/ScheduledTasks/{safe_id}/Triggers",
+            headers=self._headers(),
+            data=triggers,
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
+
     def user_watch_items(self, user_id: str, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
         """Fetch user Movie/Series/Season/Episode watch & favorite states (read-only)."""
         safe_id = urllib.parse.quote(user_id, safe="")

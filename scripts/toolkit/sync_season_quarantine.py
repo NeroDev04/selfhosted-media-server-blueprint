@@ -561,11 +561,16 @@ def run_season_quarantine_task(
     if res["errors"] and res["quarantined_files"]:
         res["partial_failure"] = True
 
-    if res["quarantined_files"] and hasattr(sonarr, "post_command"):
-        for sid in sorted({e["series_id"] for e in selected}):
-            sonarr.post_command({"name": "RescanSeries", "seriesId": sid})
-    if res["quarantined_files"] and hasattr(jellyfin, "trigger_refresh"):
-        jellyfin.trigger_refresh()
+    if res["quarantined_files"]:
+        post_m_ok, _ = guard.verify_integrity()
+        if post_m_ok:
+            if hasattr(sonarr, "post_command"):
+                for sid in sorted({e["series_id"] for e in selected}):
+                    sonarr.post_command({"name": "RescanSeries", "seriesId": sid})
+            if hasattr(jellyfin, "trigger_refresh"):
+                jellyfin.trigger_refresh()
+        else:
+            res["refresh_suppressed_mount_guard"] = True
     return res
 
 

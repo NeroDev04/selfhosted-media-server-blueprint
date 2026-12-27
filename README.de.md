@@ -17,7 +17,7 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 - **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **174/174** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **179/179** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 
@@ -168,10 +168,10 @@ python3 scripts/media_sync.py --mock-demo
 ## Roadmap
 
 1. **Diagnose & sicheres Recovery (#1 + #7 — Umgesetzt):** Read-only-`--doctor`-Modus (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) kombiniert mit atomarem `0600`-`install_in_progress`-Recovery-Journal, exklusivem Apply-Lock und explizitem `--resume`.
-2. **Plug-and-play-Verdrahtung, autorisiertes Panel & kontrollierte Updates (`#2`, `#3`, `#4`, `#5` — Umgesetzt):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr bewusst manuell geführt), explizites Opt-in `--enable-apply` im Web-Panel, Browser-Bootstrap-Vorschau/Apply (Key-Discovery nur im RAM, `.env` unverändert) sowie CLI-only `scripts/update_stack.py` (Dry-run-Standard, unveränderliche `@sha256`-Digests, verifiziertes Pflicht-Backup, `--no-deps`, Health-Checks, DE/EN-Rollback-Anleitung) sind umgesetzt.
-3. **Zuverlässigkeit & Multi-Arch (`#6`, `#8` + Installer-E2E):** Mount-Ausfall-Schutz, synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix und echter Installer-E2E. *(Jellyfin-12-`BoxSet`-Timing-Test in PR #24 behoben.)*
+2. **Plug-and-play-Verdrahtung, autorisiertes Panel, Updates & Scan-Guard (`#2`, `#3`, `#4`, `#5`, `#6` — Umgesetzt):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr manuell geführt), opt-in `--enable-apply` im Web-Panel, Browser-Bootstrap-Vorschau/Apply, CLI-only `scripts/update_stack.py` (unveränderliche `@sha256`, Pflicht-Backup, `--no-deps`, DE/EN-Rollback) sowie der opt-in Storage-Ausfall-Scan-Guard (`scan_guard.py`, Identitätsbindung, Hysterese, reversible Jellyfin-`RefreshLibrary`-Trigger-Pause) sind umgesetzt.
+3. **Visuelle QS & Multi-Arch (`#8` + Installer-E2E):** Synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix und echter Installer-E2E. *(Jellyfin-12-`BoxSet`-Timing-Test in PR #24 behoben.)*
 
-Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Die Punkte #6, #8 und der echte Installer-E2E sind weiterhin geplant.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Punkt #8 und der echte Installer-E2E sind weiterhin geplant.)*
 
 ## Über dieses Projekt
 

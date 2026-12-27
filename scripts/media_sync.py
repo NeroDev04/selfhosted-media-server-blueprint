@@ -40,6 +40,7 @@ from toolkit.http_client import HttpClient, ServiceHealth  # noqa: E402
 from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
+from toolkit.scan_guard import default_scan_guard_state, evaluate_scan_guard  # noqa: E402
 from toolkit.sync_access import run_access_sync_task  # noqa: E402
 from toolkit.sync_collections import run_collection_sync_task  # noqa: E402
 from toolkit.sync_cards import (  # noqa: E402
@@ -217,6 +218,7 @@ class MediaSyncRuntime:
         self._prev_cpu = read_proc_stat()
         self._throttle_tier = TIER_UNLIMITED
         self._storage_stage = 0
+        self._scan_guard_state: dict[str, Any] = default_scan_guard_state()
         self._consistency_cadence = _Cadence(settings.consistency_cadence_sec)
         self._retention_cadence = _Cadence(settings.retention_cadence_sec)
         self._load_state()
@@ -257,8 +259,23 @@ class MediaSyncRuntime:
             self._sab_tuning_backup = dict(raw["sab_tuning_backup"])
         self._storage_stage = int(raw.get("storage_stage", 0) or 0)
         self._throttle_tier = int(raw.get("throttle_tier", TIER_UNLIMITED) or TIER_UNLIMITED)
+        if isinstance(raw.get("scan_guard"), dict):
+            self._scan_guard_state = dict(raw["scan_guard"])
+
+    def _state_dir_safe_to_write(self) -> bool:
+        """Never create directories inside an unmounted/missing DATA_ROOT during a storage outage."""
+        if not self.s.enable_scan_guard:
+            return True
+        st_path = Path(self.s.state_file).resolve()
+        data_root = Path(self.s.data_dir).resolve() if self.s.data_dir else None
+        if data_root is not None and (st_path == data_root or data_root in st_path.parents):
+            if not os.path.isdir(self.s.data_dir) or not os.path.isfile(self.guard.data_canary_path):
+                return False
+        return True
 
     def _save_state(self, *, force: bool = False) -> bool:
+        if not self._state_dir_safe_to_write():
+            return False
         data = {
             "cards_seen": self.cards.export(),
             "retry_state": self.breaker.export(),
@@ -278,6 +295,7 @@ class MediaSyncRuntime:
             "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
             "throttle_tier": self._throttle_tier,
+            "scan_guard": self._scan_guard_state,
         }
         return self.store.save(self.s.state_file, data, force=force)
 
@@ -323,6 +341,38 @@ class MediaSyncRuntime:
         }
 
         m_ok, m_errs = self.guard.verify_integrity()
+        sg_blocked = False
+        sg_res: Optional[dict[str, Any]] = None
+        if self.s.enable_scan_guard:
+            extra_sg: dict[str, str] = {}
+            if self.s.downloads_dir:
+                extra_sg["downloads_dir"] = self.s.downloads_dir
+            if self.s.incomplete_dir:
+                extra_sg["incomplete_dir"] = self.s.incomplete_dir
+            if self.s.season_quarantine_dir:
+                extra_sg["season_quarantine_dir"] = self.s.season_quarantine_dir
+            sg_res = evaluate_scan_guard(
+                guard=self.guard,
+                state=self._scan_guard_state,
+                extra_paths=extra_sg or None,
+                required_stable_cycles=self.s.scan_guard_stable_cycles,
+                confirm_identity_hash=self.s.scan_guard_confirm_identity_hash,
+                pause_jellyfin_task=self.s.scan_guard_pause_jellyfin_task,
+                jellyfin=self.jellyfin,
+                apply_actions=self.apply_mode,
+                persist_fn=lambda: self._save_state(force=True),
+                now=now,
+            )
+            m_ok = bool(sg_res["mount_ok"])
+            sg_blocked = bool(sg_res["blocked"])
+            summary["scan_guard"] = {k: v for k, v in sg_res.items() if k != "cards"}
+            if sg_blocked:
+                m_errs = list(sg_res["errors"]) or [f"scan_guard:{sg_res['status']}"]
+            for _dedup_k, sg_card in sg_res["cards"]:
+                summary["events"].append(sg_card)
+                if self.s.scan_guard_alerts_enabled and self.apply_mode and self.notifier.enabled:
+                    payload = card_to_webhook_payload(sg_card, notify_format=self.s.notify_format, source="media-sync")
+                    self.notifier.send(payload.get("title", sg_card["title"]), sg_card.get("lines", []), severity=sg_card["severity"])
         summary["mount_ok"] = m_ok
         if not m_ok:
             summary["errors"].extend(f"mount_guard: {e}" for e in m_errs)
@@ -455,7 +505,19 @@ class MediaSyncRuntime:
                     summary["errors"].append(f"jellyfin_audit: {type(exc).__name__}")
 
         # 6. Storage retention safeguard planner (fail-closed, proposal-only by default!)
-        if force_all or self._retention_cadence.due(now_mono):
+        if sg_blocked:
+            summary["retention"] = {
+                "stage": self._storage_stage,
+                "blocked": True,
+                "block_reasons": [f"scan_guard:{summary['scan_guard']['status']}"],
+                "applied_deletions": 0,
+                "dry_run": not self.apply_mode,
+            }
+            summary["tasks"]["scan_guard"] = {
+                "blocked": True,
+                "reason": f"scan_guard:{summary['scan_guard']['status']}",
+            }
+        elif force_all or self._retention_cadence.due(now_mono):
             combined_items: Optional[list[dict[str, Any]]] = None
             exclusions: Optional[list[dict[str, Any]]] = None
             if self.radarr.configured or self.sonarr.configured:
@@ -663,6 +725,11 @@ class MediaSyncRuntime:
                         summary["errors"].append(f"auto_retention: {type(exc).__name__}")
 
         # 7. Optional opt-in task loops (all disabled by default; triple opt-in for mutations!)
+        if sg_blocked:
+            self._write_heartbeat()
+            self._save_state()
+            return summary
+
         if self.s.enable_auto_import:
             for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
                 if not client.configured:

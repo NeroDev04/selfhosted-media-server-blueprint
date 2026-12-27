@@ -475,6 +475,30 @@
       "prerequisites": ["Profile `automation` und `usenet`."],
       "impact": "Aktualisiert bestimmte SABnzbd-Misc-Einstellungen beim Start."
     },
+    "enable_scan_guard": {
+      "title": "Storage-Ausfall-Scan-Guard",
+      "description": "Prüft Baseline-Mount-/Canary-Identität (st_dev, st_ino, Canary-Hash), blockiert Blueprint-Scans, Refreshes, Imports und Löschungen bei Ausfall/Fallback-FS/I/O-Fehler und fordert N stabile Prüfungen vor Recovery.",
+      "prerequisites": ["Profil `automation` aktiv."],
+      "impact": "Speichert atomaren 0600-`scan_guard`-Status in `media_sync_state.json`; legt nie Fallback-Canaries an und löscht keine Dateien."
+    },
+    "scan_guard_stable_cycles": {
+      "title": "Scan-Guard-Stabilisierungszyklen",
+      "description": "Aufeinanderfolgende gesunde Mount-Prüfungen mit übereinstimmender Identität vor Aufhebung eines Ausfalls.",
+      "prerequisites": ["`enable_scan_guard` aktiv."],
+      "impact": "Verhindert Flapping-Recovery nach kurzzeitigen Mount-Aussetzern (Standard: 3)."
+    },
+    "scan_guard_pause_jellyfin_task": {
+      "title": "Jellyfin-Scan-Task bei Ausfall pausieren",
+      "description": "Sichert die `RefreshLibrary`-Trigger in Jellyfin (0600) vor dem Leeren während eines Ausfalls und stellt sie nach verifizierter Stabilisierung exakt wieder her. Stoppt weder Jellyfin, Streams, LibraryMonitor noch *arr-Rescans.",
+      "prerequisites": ["`enable_scan_guard` aktiv und Jellyfin-API-Key gesetzt."],
+      "impact": "Ändert während bestätigter Ausfälle reversibel NUR die `RefreshLibrary`-Task-Trigger in Jellyfin."
+    },
+    "scan_guard_alerts_enabled": {
+      "title": "Scan-Guard-Ausfall- & Recovery-Warnungen",
+      "description": "Sendet genau einen deduplizierten Webhook-Alert pro Ausfall-, Identitätswechsel- oder Recovery-Fenster.",
+      "prerequisites": ["`enable_scan_guard` aktiv und lokale `NOTIFY_WEBHOOK_URL` gesetzt."],
+      "impact": "Sendet bereinigte Ausfall-/Wiederkehr-Benachrichtigungen bei aktivem Flag."
+    },
     "retention_delete_enabled": {
       "title": "Retention-/Löschaktionen erlauben",
       "description": "Master-Freigabe, bevor deletion_sync oder auto_retention Änderungen ausführen dürfen.",

@@ -25,6 +25,7 @@ from typing import Any
 
 import healthcheck
 from toolkit import installer_core as ic
+from toolkit.scan_guard import summarize_scan_guard_for_doctor
 from toolkit.http_client import HttpClient, sanitize_text
 
 # Services defined with ``restart: "no"`` in docker-compose.yml.
@@ -463,6 +464,46 @@ def run_doctor(
     elif running_svcs:
         warnings.append(f"HTTP probes skipped because BIND_ADDRESS={bind_raw!r} is non-loopback.")
 
+    # Read-only inspection of persisted media-sync scan_guard state (no secrets, symlink-safe)
+    scan_guard_summary: dict[str, Any] = {
+        "active": False,
+        "status": "inactive",
+        "consecutive_stable": 0,
+        "required_stable_cycles": 0,
+        "jellyfin_refresh_paused": False,
+        "manual_confirm_required": False,
+        "last_errors": [],
+    }
+    ms_state_raw = (env_map.get("MEDIA_SYNC_STATE_FILE") or "").strip()
+    if not ms_state_raw and data_dir:
+        ms_state_raw = str(Path(data_dir) / "media_sync_state.json")
+    if ms_state_raw:
+        ms_path = Path(ms_state_raw)
+        if not ms_path.is_absolute():
+            ms_path = repo_root / ms_path
+        if ms_path.is_file() and not ms_path.is_symlink():
+            try:
+                if ms_path.stat().st_size <= 5 * 1024 * 1024:
+                    ms_obj = json.loads(ms_path.read_text(encoding="utf-8"))
+                    if isinstance(ms_obj, dict) and isinstance(ms_obj.get("scan_guard"), dict):
+                        scan_guard_summary = summarize_scan_guard_for_doctor(ms_obj["scan_guard"])
+            except (OSError, json.JSONDecodeError, ValueError):
+                warnings.append("Unable to read media-sync scan_guard state (check permissions/JSON).")
+    if scan_guard_summary["status"] == "outage":
+        issues.append("Storage-outage scan guard is ACTIVE (outage) — scans, refreshes, imports, and deletions are paused.")
+        if install_state == "healthy":
+            install_state = "unhealthy"
+        next_steps.append("Verify storage mounts and canaries before waiting for stabilization cycles to complete.")
+    elif scan_guard_summary["status"] == "manual_confirm_required":
+        issues.append("Storage-outage scan guard requires MANUAL mount-identity confirmation (possible fallback FS or changed disk).")
+        if install_state == "healthy":
+            install_state = "unhealthy"
+        next_steps.append("Inspect real mount identity and confirm via MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH after verification.")
+    elif scan_guard_summary["status"] == "stabilizing":
+        warnings.append(
+            f"Storage-outage scan guard is stabilizing ({scan_guard_summary['consecutive_stable']}/{scan_guard_summary['required_stable_cycles']} healthy checks)."
+        )
+
     # Aggregate final install_state when installed cleanly
     if install_state == "healthy":
         if readiness is not None and not readiness["ready"]:
@@ -514,6 +555,7 @@ def run_doctor(
         "overlays": list(plan.get("overlays", [])),
         "compose_command_display": " ".join(prefix_cmd),
         "recovery": recovery_summary,
+        "scan_guard": scan_guard_summary,
         "prerequisites": prereqs,
         "healthcheck": hc_result,
         "secret_presence": secret_presence,

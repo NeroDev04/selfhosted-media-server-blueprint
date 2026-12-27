@@ -1,0 +1,137 @@
+# Öffentliche Entwicklungs-Roadmap
+
+[English](ROADMAP.md) | Deutsch | [← Zurück zur README](README.de.md)
+
+Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
+
+> [!NOTE]
+> **Status:** Alle unten aufgeführten Punkte haben den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+
+## Unverhandelbare Prinzipien & Sicherheitsgrenzen
+
+- **Keine vordefinierten Quellen oder Indexer:** Keine gebündelten Usenet-Provider, Torrent-Tracker, Indexer-Listen oder urheberrechtlich geschützten Downloads.
+- **Keine Secrets in Code, UI-Antworten, Logs oder State:** API-Keys, Passwörter und Tokens bleiben lokal in `0600`-`.env` bzw. Upstream-Konfigurationsdateien und werden nie im Browser oder in Git ausgegeben.
+- **Kein roher Docker-Socket im Web-Control-Panel:** Phase 1 bleibt strikt read-only / plan-only; spätere lokale Änderungen erfordern ein explizites Start-Flag (`--enable-apply`), CSRF-Schutz und hash-gebundene Bestätigung.
+- **Keine ungeprüften Updates oder `:latest`-Tags:** Alle Dienste bleiben per Versions-Tag oder Digest gepinnt; Auto-Updates bleiben standardmäßig aus.
+- **Fail-closed-Defaults & Eigenentwicklung:** Nur Loopback (`127.0.0.1`), Mount-Canary-Guards, Dry-run-Vorschauen, keine Fremdcode-Übernahme und möglichst reine Python-Standardbibliothek.
+
+## Priorisierte Etappen
+
+| Etappe | Punkte | Status | Ziel |
+| :--- | :--- | :--- | :--- |
+| **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | Geplant | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
+| **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | Geplant | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`, Seerr→Jellyfin/`*arr`) mit **0 Indexern** |
+| **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | Geplant | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
+| **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | Geplant | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
+| **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | Geplant | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
+| **6. Mount-Ausfall-Schutz** | **#6** Opt-in-Blockade für Bibliotheks-Scans in `media-sync` | Geplant | Schutz der Bibliotheks-Metadaten bei fehlenden oder wackeligen Speicher-Mounts |
+| **7. Visuelle E2E & ARM64-Matrix** | **#8** Reproduzierbare synthetische Screenshots / Browser-E2E + ARM64-CI-Matrix | Geplant | Verifizierte UI-Regressionen, ehrliche anonymisierte Vorschauen und vollwertige ARM64-Abdeckung |
+
+## Detaillierte Roadmap-Punkte
+
+### #1 — Read-only-`doctor`-Diagnosemodus *(Etappe 1, gemeinsam mit #7)*
+- **Status:** Geplant
+- **Nutzen:** Gibt Einsteigern einen einzigen Read-only-Befehl für Host-Voraussetzungen, unvollständige Installationszustände, Container-Health (`docker compose ps --format json`), HTTP-Erreichbarkeit und Mount-Canaries — samt konkreten Copy-Paste-Fix-Befehlen ohne Fehlalarme durch eigene laufende Ports.
+- **Aufwand:** Klein
+- **Abhängigkeiten:** Keine (gemeinsam mit #7, damit abgebrochene Zustände sofort erkannt werden).
+- **Wiederverwendbare Bausteine:** `scripts/healthcheck.py`, `scripts/toolkit/installer_core.py` (`check_start_readiness()`), `scripts/toolkit/installer_i18n.py`.
+- **Acceptance-Tests:**
+  - Synthetischer abgebrochener Zustand erzeugt klare Warnung/Fehler mit Exit≠0 und exaktem `--resume`-Befehl.
+  - Fehlender oder `unhealthy`-Container liefert Exit≠0 samt konkretem Diagnosehinweis.
+  - Regulär belegte Post-Install-Ports lösen keine falschen Konfliktfehler aus.
+  - Ausgabe funktioniert sauber auf EN und DE (`--lang en|de`) ohne Secret- oder Pfad-Leaks.
+
+### #7 — Sicherer `install_in_progress`-Recovery-Marker & `--resume` *(Etappe 1, gemeinsam mit #1)*
+- **Status:** Geplant
+- **Nutzen:** Speichert einen atomaren `0600`-Statusübergang rund um mehrstufige Apply-Läufe, damit abgebrochene Vorgänge keinen unbemerkt halb fertigen Stack hinterlassen.
+- **Aufwand:** Klein
+- **Abhängigkeiten:** Gekoppelt mit #1 (`doctor` meldet den Marker).
+- **Wiederverwendbare Bausteine:** `scripts/toolkit/installer_core.py` (State-JSON `0600`), `tests/test_installer.py`.
+- **Acceptance-Tests:**
+  - Simulierter Abbruch mitten im Apply hinterlässt `install_in_progress: true` in der `0600`-Statusdatei (ohne Secrets).
+  - `install.py --resume` und `doctor` erkennen den unvollständigen Marker zuverlässig.
+  - Nach erfolgreichem Resume wird `install_in_progress` idempotent entfernt, ohne bestehende lokale Secrets zu überschreiben.
+
+### #2 — Optionales idempotentes `scripts/bootstrap_stack.py` v2 *(Etappe 2)*
+- **Status:** Geplant
+- **Nutzen:** Schließt die Lücke zwischen „Container laufen“ und „Stack ist verknüpft und nutzbar“ durch optionale Dry-run-first-Verdrahtung: symlink-sichere lokale `config.xml`-Key-Erkennung (ohne Echo), Prowlarr→`*arr`-Registrierung und Seerr→Jellyfin/`*arr`-Verknüpfung — strikt mit **0 vordefinierten Indexern oder Usenet-Servern**.
+- **Aufwand:** Mittel
+- **Abhängigkeiten:** #1 (Readiness-Prüfung vor API-Aufrufen).
+- **Wiederverwendbare Bausteine:** `scripts/bootstrap_stack.py`, `scripts/toolkit/http_client.py` (`sanitize_text`), `scripts/toolkit/installer_core.py`.
+- **Acceptance-Tests:**
+  - Symlink-`config.xml`-Pfade werden abgewiesen; reguläre Dateien werden ohne jede API-Key-Ausgabe gelesen.
+  - Ein zweiter Lauf gegen einen bereits verknüpften Stack führt **0 ändernde POST/PUT-Aufrufe** aus (Idempotenz).
+  - Es werden nachweislich **0 Indexer** und **0 Usenet-Server** angelegt.
+  - Einzelne `401`- oder Timeout-Fehler bleiben pro Dienst isoliert und brechen gesunde Dienste nicht ab.
+
+### #3 — Explizit lokal autorisiertes Apply & Start im Web-Panel *(Etappe 3)*
+- **Status:** Geplant
+- **Nutzen:** Ermöglicht die lokale Einrichtung direkt im Browser, während `scripts/web_panel.py` ohne explizites Opt-in-Flag (`--enable-apply`) weiterhin strikt read-only / plan-only bleibt.
+- **Aufwand:** Mittel
+- **Abhängigkeiten:** #1 und #7 empfohlen; separates Bestätigungs-Nonce / `plan_sha256`-Bindung.
+- **Wiederverwendbare Bausteine:** `scripts/web_panel.py` (Auth-, CSRF-, Host/Origin-, CSP-Guards), `scripts/toolkit/installer_core.py` (`apply_plan()`, `check_start_readiness()`, `start_stack()`).
+- **Acceptance-Tests:**
+  - Ohne `--enable-apply` liefern `/api/apply` und `/api/start` weiterhin `404`.
+  - Mit `--enable-apply` werden fehlendes CSRF, falsche `Origin`, fehlendes `CONFIRM` oder veralteter `plan_sha256` abgewiesen (`403`/`409`).
+  - Eine gültige autorisierte Anfrage legt ein `0600`-Backup (bei vorhandener `.env`) an, bewahrt bestehende Secrets und startet ausschließlich die gewählten Profile/Overlays.
+  - Keine Secret-Werte oder privaten absoluten Host-Pfade in HTTP-Antworten oder Logs.
+
+### #4 — Web-Panel-Vorschau & Apply-Gate für `bootstrap_stack.py` *(Etappe 4)*
+- **Status:** Geplant
+- **Nutzen:** Rundet den lokalen First-Run-Ablauf im Browser ab: zeigt geplante Dienstverknüpfungen secret-frei an und erlaubt `bootstrap_stack.py --apply` nur nach expliziter Freigabe.
+- **Aufwand:** Klein–Mittel
+- **Abhängigkeiten:** #2 und #3.
+- **Wiederverwendbare Bausteine:** `scripts/bootstrap_stack.py` (strukturiertes JSON aus `run_bootstrap()`), `scripts/web_panel.py` (`--enable-apply`-Gate).
+- **Acceptance-Tests:**
+  - Der Vorschau-Endpunkt liefert nur geplante Verknüpfungen ohne API-Keys oder Tokens.
+  - Apply erfordert `--enable-apply`, gültiges CSRF, explizite Bestätigung und passenden `plan_sha256`.
+  - Teilfehler (`401`/Timeout) werden pro Dienst sauber ausgewiesen, ohne übrige Dienste abzubrechen.
+
+### #5 — Kontrollierte Stack-Updates (`scripts/update_stack.py`) *(Etappe 5)*
+- **Status:** Geplant
+- **Nutzen:** Bietet einen Dry-run-Standard-Update-Workflow mit Vorabprüfungen (blockiert unvollständigen State und Symlinks), Image-Tag-/Digest-Diff, gezieltem `pull`/`up -d` nur für gewählte Profile, Health-Polling nach dem Update und exakten Rollback-Befehlen.
+- **Aufwand:** Mittel
+- **Abhängigkeiten:** #1 (`doctor`/Health-Checks) und #7 (`install_in_progress`-Guard).
+- **Wiederverwendbare Bausteine:** `scripts/container_update_report.py`, `scripts/toolkit/installer_core.py` (`start_stack()`), `scripts/healthcheck.py`.
+- **Acceptance-Tests:**
+  - Verweigert Updates bei `install_in_progress: true` oder symlinkten Konfigurationsdateien.
+  - Zeigt exakte Vorher-/Nachher-Versionstags/-Digests (kein `:latest`, kein blindes `image prune`).
+  - Simulierter Health-Fehler nach dem Update liefert Exit≠0 samt exakten Rollback-Schritten auf die vorherigen gepinnten Images.
+
+### #6 — Opt-in Mount-Ausfall-Schutz für Bibliotheks-Scans *(Etappe 6)*
+- **Status:** Geplant
+- **Nutzen:** Verhindert, dass `media-sync` Bibliotheks-Scans im Medienserver anstößt, wenn ein Speicher-Mount fehlt oder die Geräte-ID wechselt, und schützt so vor unnötigen Metadaten-Veränderungen bei kurzzeitigen Ausfällen.
+- **Aufwand:** Klein
+- **Abhängigkeiten:** Keine.
+- **Wiederverwendbare Bausteine:** `scripts/toolkit/storage.py` (`StorageGuard`), `scripts/toolkit/media_server_checks.py`, `scripts/toolkit/sync_cards.py`.
+- **Acceptance-Tests:**
+  - Simuliertes fehlendes `.mount_ok` oder Geräte-ID-Wechsel unterdrückt Refresh-Trigger vollständig.
+  - Erzeugt genau eine deduplizierte Warnkarte pro Ausfallfenster.
+  - Scans starten erst wieder nach `N` aufeinanderfolgenden stabilen Speicherprüfungen.
+
+### #8 — Reproduzierbare synthetische Screenshots / Browser-E2E & ARM64-CI-Matrix *(Etappe 7)*
+- **Status:** Geplant
+- **Nutzen:** Ersetzt manuelle Screenshot-Aufnahmen durch einen isolierten Browser-Job gegen synthetische Fixtures (Token nie sichtbar) und prüft Tests sowie Compose-Konfiguration nativ auf `arm64`/`aarch64`.
+- **Aufwand:** Klein–Mittel
+- **Abhängigkeiten:** Keine (in separatem/optionalem Workflow, damit schnelle PR-CI schlank bleibt).
+- **Wiederverwendbare Bausteine:** `README.md`, `README.de.md`, `scripts/run_tests.sh`, `.github/workflows/`.
+- **Acceptance-Tests:**
+  - Automatisierter Browser-E2E durchläuft Login, EN/DE-Wechsel, Wizard-Validierung, Plan-Vorschau und JSON-Export gegen synthetische Daten ohne CSP-/Konsolenfehler.
+  - Erzeugte PNG-Vorschauen enthalten keine Tokens, Secrets oder echten Host-Pfade.
+  - Die ARM64-CI-Matrix führt `./scripts/run_tests.sh` und `docker compose config --quiet` fehlerfrei aus.
+
+## Qualitäts- & Zuverlässigkeitsaufgaben
+
+| Aufgabe | Status | Umfang | Akzeptanzkriterien |
+| :--- | :--- | :--- | :--- |
+| **Bekannter Jellyfin-12-`BoxSet`-Timing-Test** | Geplant | Ursache der sporadischen asynchronen Löschverzögerung in `tests/live_e2e_harness.py` analysieren (gelöschtes Test-`BoxSet` bleibt in Jellyfin 12 kurz sichtbar) | Ursache dokumentiert und sauber über Bereitschafts-/Konsistenzprüfung behoben, **ohne** Lösch-/Erhalt-Assertions abzuschwächen; wiederholte Live-E2E-Läufe stabil grün |
+| **Echter Installer-E2E-Workflow** | Geplant | Isolierten Clean-Host-CI-Job für `install.py --apply --yes` → Bereitschaftsprüfungen → optionales `--start-stack` → `doctor`-Prüfung ergänzen | Läuft in sauberem temporärem Verzeichnis/Host nur mit synthetischen Medien; bestätigt `0600`-`.env`/State, exakt gewählte Profile/Overlays, Erhalt lokaler Secrets beim Wiederholen und sauberes Aufräumen |
+
+## Bewusste Nicht-Ziele (außerhalb des Scopes)
+
+- **Kein privilegierter All-in-One-Monolith:** Container bleiben isoliert nach dem Least-Privilege-Prinzip (kein `SYS_ADMIN`, kein `apparmor: unconfined`, keine unauthentifizierte `0.0.0.0`-Steuer-API).
+- **Keine vordefinierten öffentlichen Tracker, Indexer oder Usenet-Provider:** Nutzer konfigurieren ausschließlich eigene rechtmäßig autorisierte Quellen lokal.
+- **Keine `:latest`-Image-Tags oder blinde Auto-Updates:** Gepinnte, reproduzierbare Versionen/Digests bleiben Pflicht.
+- **Kein roher Docker-Socket im Web-Control-Panel.**
+- **Keine schwere Orchestrierungs-Umschreibung oder ungepflegte Dritt-Daemon-Abhängigkeit** (reine Python-Stdlib + Docker Compose bleiben die Wartbarkeitsbasis).
+- **Keine Fremdcode-Übernahme:** Alle Roadmap-Umsetzungen entstehen eigenständig im Repository unter MIT-Lizenz.

@@ -163,17 +163,18 @@ python3 scripts/media_sync.py --mock-demo
 
 ## Roadmap (Planned — Not Active Yet)
 
-1. **Locally authorized Web Panel Apply & Start:** Explicit confirmation flows and readiness checks (Docker, Compose config, mount canaries, local secret presence) before writing `.env` or starting only the selected profiles/overlays.
-2. **Optional automated local API linking:** Reuse the existing `scripts/bootstrap_stack.py` helper inside the panel (dry-run preview first, zero secret echoing) to wire Jellyfin/Radarr/Sonarr/SABnzbd locally.
-3. **Plug-and-play for lawfully authorized media:** Frictionless local setup while personal providers, indexers, and user accounts always remain individual and user-managed.
+1. **Diagnostics & safe recovery (#1 + #7):** Read-only `doctor` mode paired with atomic `install_in_progress` recovery marker and `--resume`.
+2. **Plug-and-play wiring & authorized panel (#2 → #4):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers), explicit `--enable-apply` Web Panel apply/start, and browser bootstrap preview/apply.
+3. **Reliability & multi-arch (#5, #6, #8 + QA):** Controlled `update_stack.py` (health check & rollback), mount-outage scan guard, synthetic screenshots/browser E2E, ARM64 CI matrix, Jellyfin 12 timing-test fix, and clean-host installer E2E.
 
-*(None of the roadmap items above are active in Phase 1.)*
+Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(None of these items are active yet.)*
 
 ## Documentation
 
 | File | Contents |
 | :--- | :--- |
 | [FEATURES.md](FEATURES.md) | Full capability matrix, 3 storage modes, common commands, CI status & honest limitations ([DE](FEATURES.de.md)) |
+| [ROADMAP.md](ROADMAP.md) | Prioritized development roadmap, dependencies, non-goals & acceptance tests ([DE](ROADMAP.de.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, wizard, manual setup, mount guard, enabling opt-in profiles |
 | [FIRST_RUN.md](FIRST_RUN.md) | Service wiring (`bootstrap_stack.py`), Single- vs. Two-Tier storage, LAN/Caddy proxy, upgrade/rollback |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Repository layout, `media-sync` safety flow, source-level parity matrix |

@@ -443,6 +443,105 @@ class TestLiveCards(unittest.TestCase):
         items = slots_to_card_items({"slots": slots}, max_active=3)
         self.assertEqual(len(items), 3)
 
+    def test_visual_embed_hierarchy_truncation_fields_and_block_bar(self) -> None:
+        from toolkit.sync_cards import build_event_card, card_to_webhook_payload, render_progress_bar, truncate_card_title
+        from toolkit.notify import build_payload
+
+        # ASCII default preserved for existing CLI/demo callers; block style opt-in
+        self.assertEqual(render_progress_bar(50.0), "######------")
+        self.assertEqual(render_progress_bar(50.0, length=10, style="block"), "█████░░░░░")
+
+        long_t = "The Remarkably Extended Synthetic Documentary Series About Historical Cartography And Navigation (2025)"
+        capped = truncate_card_title(long_t, max_len=64)
+        self.assertLessEqual(len(capped), 64)
+        self.assertTrue(capped.endswith("…"))
+
+        dl_en = build_live_embed_payload(
+            title=long_t,
+            stage="Downloading",
+            progress_pct=64.0,
+            size_mb=2048.0,
+            eta="0:12:30",
+            quality="1080p / HEVC",
+            poster_url="https://attacker.invalid/bad.png",
+            resolve_poster_dns=False,
+            lang="en",
+        )
+        emb = dl_en["embeds"][0]
+        self.assertEqual(dl_en["allowed_mentions"], {"parse": []})
+        self.assertIn("DOWNLOADING", emb["author"]["name"])
+        self.assertIn("█", emb["description"])
+        self.assertIn("2.00 GiB", emb["description"])
+        self.assertNotIn("thumbnail", emb)
+        field_names = [f["name"] for f in emb["fields"]]
+        self.assertEqual(field_names, ["Stage", "ETA", "Format"])
+        self.assertEqual(emb["color"], 0x22C5DC)
+
+        fail_de = build_live_embed_payload(
+            title="Signal Drift (2025)",
+            stage="Failed",
+            progress_pct=0.0,
+            detail="Import fehlgeschlagen.",
+            lang="de",
+        )
+        femb = fail_de["embeds"][0]
+        self.assertEqual(femb["color"], 0xEF4444)
+        self.assertIn("FEHLGESCHLAGEN", femb["author"]["name"])
+        self.assertIn("> Import fehlgeschlagen.", femb["description"])
+        self.assertEqual([f["name"] for f in femb["fields"]], ["Hinweis"])
+        self.assertFalse(femb["fields"][0]["inline"])
+
+        # Status/event card and notify.build_payload share consistent structure + guard
+        ev = build_event_card(
+            "queue_issue",
+            "Queue Check api_key=SHOULD_NOT_LEAK",
+            ["Item: Sample Film", "Status: stuck_deadman", "Review locally."],
+            severity="warn",
+        )
+        ev_d = card_to_webhook_payload(ev, notify_format="discord", source="media-sync", lang="de")
+        self.assertEqual(ev_d["allowed_mentions"], {"parse": []})
+        self.assertNotIn("SHOULD_NOT_LEAK", json.dumps(ev_d))
+        self.assertIn("WARNUNG", ev_d["embeds"][0]["author"]["name"])
+        self.assertTrue(len(ev_d["embeds"][0].get("fields", [])) >= 2)
+        ntf_d = build_payload("Notice", ["Key: Value", "Check locally."], severity="error", notify_format="discord", lang="en")
+        self.assertEqual(ntf_d["embeds"][0]["color"], 0xEF4444)
+        self.assertIn("ACTION NEEDED", ntf_d["embeds"][0]["author"]["name"])
+
+    def test_panorama_embed_counts_severity_color_and_guards(self) -> None:
+        from toolkit.sync_live_cards import build_panorama_embed_payload
+
+        pano_en = build_panorama_embed_payload(
+            [
+                {"title": "Doc One (2025)", "stage": "Downloading", "progress_pct": 64.0, "size_mb": 2048.0},
+                {"title": "Series S01E02", "stage": "Importing", "progress_pct": 100.0},
+                {"title": "Fail Item token=SECRET_XYZ", "stage": "Failed", "progress_pct": 0.0},
+                {"title": "Unknown Item", "stage": "Unknown", "progress_pct": 40.0},
+                {"title": "Done Item", "stage": "Completed", "progress_pct": 100.0},
+            ],
+            poster_url="http://127.0.0.1/blocked.png",
+            resolve_poster_dns=False,
+            max_items=3,
+            lang="en",
+        )
+        raw = json.dumps(pano_en)
+        self.assertNotIn("SECRET_XYZ", raw)
+        self.assertEqual(pano_en["allowed_mentions"], {"parse": []})
+        emb = pano_en["embeds"][0]
+        self.assertNotIn("thumbnail", emb)
+        # Highest severity (failed) sets crimson accent bar
+        self.assertEqual(emb["color"], 0xEF4444)
+        self.assertIn("PANORAMA", emb["author"]["name"])
+        self.assertIn("… and 2 more items", emb["description"])
+        self.assertIn("█", emb["description"])
+        fmap = {f["name"]: f["value"] for f in emb["fields"]}
+        self.assertEqual(fmap["Failed"], "1")
+        self.assertEqual(fmap["Unknown"], "1")
+        self.assertEqual(fmap["Active"], "1")
+
+        pano_empty_de = build_panorama_embed_payload([], lang="de")
+        self.assertIn("keine aktiven", pano_empty_de["embeds"][0]["description"].lower())
+        self.assertEqual(pano_empty_de["embeds"][0]["color"], 0x64748B)
+
 
 if __name__ == "__main__":
     unittest.main()

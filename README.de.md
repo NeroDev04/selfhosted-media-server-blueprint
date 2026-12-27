@@ -23,7 +23,7 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 - **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **208/208** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **210/210** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 
@@ -116,7 +116,9 @@ Vollständiger Modulaufbau und Paritätsinventar: [ARCHITECTURE.md](ARCHITECTURE
 ## Vorschauen & Screenshots
 
 > [!NOTE]
-> **Screenshot-Status (ehrlicher Hinweis):** Automatisierte synthetische PNG-Screenshots des Web-Control-Panels (`EN`/`DE`, `1280×800` & `390×844`, Read-only & `--enable-apply`) entstehen deterministisch auf **nativen `amd64`- und `arm64`-Runnern** als 14-Tage-CI-Artefakte über **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, gepinntes `playwright==1.66.1`, keine externen Requests, keine Secrets). Statische PNG-Binärdateien werden bewusst nicht in Git eingecheckt; Live-Discord-Karten-PNGs und Terminal-Aufzeichnungen werden in CI nicht erzeugt.
+> **Screenshot-Status (ehrlicher Hinweis):** Web-Control-Panel-PNG-Screenshots (`EN`/`DE`, `1280×800` & `390×844`, Read-only & `--enable-apply`) entstehen deterministisch auf **nativen `amd64`- und `arm64`-Runnern** als 14-Tage-CI-Artefakte über **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, gepinntes `playwright==1.66.1`, keine externen Requests, keine Secrets). Unten steht eine kompakte, synthetische Discord-Kartenvorschau aus den **echten** Python-Embed-Payloads (`tests/render_card_previews.py`, nur lokaler SVG-Platzhalter, `allowed_mentions: {"parse": []}`); der vollständige 20-Dateien-Vorher/Nachher-Vergleich liegt als CI-Artefakt `discord-card-previews` bereit.
+
+![Synthetische Discord-Vorschau für Live-, Fehler-, Unbekannt- und Panorama-Karten (DE)](docs/previews/discord-cards-de.png)
 
 So lassen sich echte, secret-freie Vorschauen lokal mit synthetischen Fixture-Daten prüfen oder aufnehmen:
 

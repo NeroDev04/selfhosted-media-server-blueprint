@@ -11,8 +11,12 @@ on:
       - scripts/toolkit/installer_i18n.py
       - scripts/toolkit/installer_schema.json
       - scripts/toolkit/bootstrap_presets.py
+      - scripts/toolkit/sync_cards.py
+      - scripts/toolkit/sync_live_cards.py
+      - scripts/toolkit/notify.py
       - scripts/verify_ci_arch.sh
       - tests/visual_browser_e2e.py
+      - tests/render_card_previews.py
       - tests/requirements-visual-e2e.txt
       - .github/workflows/e2e-visual-browser.yml
   pull_request:
@@ -23,8 +27,12 @@ on:
       - scripts/toolkit/installer_i18n.py
       - scripts/toolkit/installer_schema.json
       - scripts/toolkit/bootstrap_presets.py
+      - scripts/toolkit/sync_cards.py
+      - scripts/toolkit/sync_live_cards.py
+      - scripts/toolkit/notify.py
       - scripts/verify_ci_arch.sh
       - tests/visual_browser_e2e.py
+      - tests/render_card_previews.py
       - tests/requirements-visual-e2e.txt
       - .github/workflows/e2e-visual-browser.yml
 
@@ -72,5 +80,42 @@ jobs:
         with:
           name: visual-e2e-${{ matrix.arch }}
           path: visual-e2e-${{ matrix.arch }}/
+          retention-days: 14
+          if-no-files-found: warn
+
+  card-previews:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository (full history for BEFORE comparison ref)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify native runner architecture (amd64)
+        run: ./scripts/verify_ci_arch.sh --expected-arch amd64
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Playwright & Chromium
+        run: |
+          python -m pip install --disable-pip-version-check -r tests/requirements-visual-e2e.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Render Before/After Discord card PNGs from real Python payloads
+        run: |
+          python3 tests/render_card_previews.py \
+            --before-ref fc38fb4 \
+            --out-dir discord-card-previews
+
+      - name: Upload Before/After Discord card preview artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discord-card-previews
+          path: discord-card-previews/
           retention-days: 14
           if-no-files-found: warn

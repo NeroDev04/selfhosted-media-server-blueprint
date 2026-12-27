@@ -14,10 +14,93 @@ RE_HEVC = re.compile(r"\b(HEVC|H265|H\.265|X265)\b", re.IGNORECASE)
 RE_H264 = re.compile(r"\b(H264|H\.264|X264|AVC)\b", re.IGNORECASE)
 
 
-def render_progress_bar(pct: float, *, length: int = 12) -> str:
+DISCORD_SEVERITY_COLORS: dict[str, int] = {
+    "ok": 0x22C55E,
+    "info": 0x22C5DC,
+    "warn": 0xF59E0B,
+    "error": 0xEF4444,
+    "unknown": 0x8B95A5,
+}
+
+_SEVERITY_EYEBROWS: dict[str, dict[str, str]] = {
+    "en": {
+        "ok": "✓ STATUS  ·  OK",
+        "info": "● STATUS  ·  INFO",
+        "warn": "▲ STATUS  ·  WARNING",
+        "error": "✕ STATUS  ·  ACTION NEEDED",
+        "unknown": "? STATUS  ·  UNKNOWN",
+    },
+    "de": {
+        "ok": "✓ STATUS  ·  OK",
+        "info": "● STATUS  ·  INFO",
+        "warn": "▲ STATUS  ·  WARNUNG",
+        "error": "✕ STATUS  ·  PRÜFUNG NÖTIG",
+        "unknown": "? STATUS  ·  UNBEKANNT",
+    },
+}
+
+
+def render_progress_bar(pct: float, *, length: int = 12, style: str = "ascii") -> str:
     clamped = max(0.0, min(100.0, float(pct)))
     filled = int(round(length * (clamped / 100.0)))
+    if style == "block":
+        return f"{'█' * filled}{'░' * (length - filled)}"
     return f"{'#' * filled}{'-' * (length - filled)}"
+
+
+def truncate_card_title(text: str, *, max_len: int = 96) -> str:
+    """Truncate sanitized titles cleanly at a word boundary for card readability."""
+    clean = sanitize_text(text)
+    if len(clean) <= max_len:
+        return clean
+    clipped = clean[: max_len - 1].rstrip()
+    if " " in clipped[max_len // 2 :]:
+        clipped = clipped.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{clipped}…"
+
+
+def _format_discord_status_embed(
+    title: str,
+    lines: list[str],
+    *,
+    severity: str,
+    source: str,
+    lang: str = "en",
+) -> dict[str, Any]:
+    """Build a structured, accessible Discord embed shared by status/event cards."""
+    sev = severity.lower() if severity.lower() in DISCORD_SEVERITY_COLORS else "info"
+    eyebrows = _SEVERITY_EYEBROWS.get(lang, _SEVERITY_EYEBROWS["en"])
+    clean_lines = [sanitize_text(line) for line in lines if sanitize_text(line)]
+
+    fields: list[dict[str, Any]] = []
+    narrative: list[str] = []
+    for line in clean_lines:
+        if ":" in line and len(fields) < 6:
+            k, v = line.split(":", 1)
+            fk, fv = k.strip()[:48], v.strip()[:256]
+            if fk and fv and len(fk) <= 28 and not fk.lower().startswith(("http", "https")):
+                fields.append({"name": fk, "value": fv, "inline": len(fv) <= 36})
+                continue
+        narrative.append(line)
+
+    # Keep structured readability in description for clients/tests inspecting description only.
+    if narrative:
+        desc_parts = [f"> {n}" if sev in ("warn", "error", "unknown") else n for n in narrative]
+        description = "\n".join(desc_parts)
+    else:
+        description = "\n".join(clean_lines)
+
+    footer_label = "Status-Hinweis" if lang == "de" else "Status Notice"
+    embed: dict[str, Any] = {
+        "author": {"name": eyebrows.get(sev, eyebrows["info"])},
+        "title": truncate_card_title(title or "Event")[:256],
+        "description": description[:3800],
+        "color": DISCORD_SEVERITY_COLORS.get(sev, 0x8B95A5),
+        "footer": {"text": f"{sanitize_text(source)[:64]}  ·  {footer_label}"[:100]},
+    }
+    if fields:
+        embed["fields"] = fields
+    return {"embeds": [embed], "allowed_mentions": {"parse": []}}
 
 
 def format_size_mb(size_mb: float) -> str:
@@ -113,24 +196,14 @@ def card_to_webhook_payload(
     *,
     notify_format: str = "generic",
     source: str = "media-sync",
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Format a card for generic JSON webhooks or opt-in Discord embeds."""
     severity = str(card.get("severity", "info")).lower()
     title = sanitize_text(card.get("title", "Event"))
     lines = [sanitize_text(line) for line in card.get("lines", [])]
     if notify_format.lower() == "discord":
-        colors = {"ok": 0x25C58C, "info": 0x22C5DC, "warn": 0xF89544, "error": 0xF05264}
-        return {
-            "embeds": [
-                {
-                    "title": title[:256],
-                    "description": "\n".join(lines)[:3800],
-                    "color": colors.get(severity, 0x8292A8),
-                    "footer": {"text": source[:100]},
-                }
-            ],
-            "allowed_mentions": {"parse": []},
-        }
+        return _format_discord_status_embed(title, lines, severity=severity, source=source, lang=lang)
     return {
         "source": source,
         "kind": str(card.get("kind", "event")),

@@ -30,6 +30,7 @@
    - `scripts/toolkit/sync_cards.py` sanitizes every event and progress card field.
    - `scripts/backup_configs.sh` excludes `.env` by default (`BACKUP_INCLUDE_ENV=false`).
    - `scripts/setup_wizard.py` never prompts for or writes real secrets.
+   - `scripts/install.py` / `scripts/toolkit/installer_core.py` reject secret keys in installer config/state files, never print or log secret values, refuse to overwrite existing `.env` or write to symlinks without explicit `--allow-overwrite` (creating a `0600` backup and keeping existing local secret values verbatim), require explicit confirmation for risky/destructive options, and never call `sudo`, touch firewall rules, run remote scripts, or start containers automatically.
 
 ## Risks of Optional Profiles (Read Before Enabling)
 

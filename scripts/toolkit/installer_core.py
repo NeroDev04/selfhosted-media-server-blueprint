@@ -1,0 +1,791 @@
+"""Pure, stdlib-only installer engine shared by CLI and future web control panel.
+
+Design boundaries:
+  - Zero interactive I/O (no ``input()`` calls) and zero secret storage.
+  - Reuses ``setup_wizard`` detection/rendering helpers and ``sync_config``
+    invariants instead of duplicating configuration logic.
+  - Delegates directory/canary creation to ``scripts/setup_host.sh``.
+  - Never calls ``sudo``, never modifies firewall rules, never downloads/runs
+    remote scripts, and never starts containers automatically.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
+
+import setup_wizard
+from toolkit.sync_config import SyncSettings
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SCHEMA_PATH = Path(__file__).resolve().with_name("installer_schema.json")
+SUPPORTED_SCHEMA_VERSION = "1.0.0"
+
+SECRET_KEY_RE = re.compile(r"(?i)(?:api_?key|password|token|secret|webhook_url)")
+UNSAFE_VALUE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+SUPPORTED_HOST_ACTIONS = frozenset({"prepare_directories", "create_mount_canary"})
+
+
+def load_schema(schema_path: Path = DEFAULT_SCHEMA_PATH) -> dict[str, Any]:
+    """Load and sanity-check the versioned installer JSON schema."""
+    data = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != SUPPORTED_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported installer schema version: {data.get('schema_version')!r} (expected {SUPPORTED_SCHEMA_VERSION})"
+        )
+    for required_key in ("categories", "base_fields", "profiles", "overlays", "options", "host_actions"):
+        if not isinstance(data.get(required_key), list):
+            raise ValueError(f"Installer schema missing list field: {required_key}")
+    return data
+
+
+def _secret_key_set(schema: dict[str, Any]) -> set[str]:
+    return {str(k).upper() for k in schema.get("secret_env_keys", [])}
+
+
+def _is_secret_key(key: str, schema: dict[str, Any]) -> bool:
+    return key.upper() in _secret_key_set(schema) or bool(SECRET_KEY_RE.search(key))
+
+
+def check_prerequisites(
+    *,
+    meminfo_path: Path = Path("/proc/meminfo"),
+    dri_path: Path = Path("/dev/dri"),
+    docker_sock: Path = Path("/var/run/docker.sock"),
+    nvidia_path: Path = Path("/dev/nvidia0"),
+) -> dict[str, Any]:
+    """Read-only prerequisite & host capability probe reusing setup_wizard."""
+    host = setup_wizard.detect_host_environment(
+        meminfo_path=meminfo_path,
+        dri_path=dri_path,
+        docker_sock=docker_sock,
+        nvidia_path=nvidia_path,
+    )
+    docker_compose_ok = False
+    if host["docker_available"]:
+        try:
+            cp = subprocess.run(
+                ["docker", "compose", "version"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            docker_compose_ok = cp.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            docker_compose_ok = False
+
+    checks: list[dict[str, Any]] = [
+        {
+            "id": "os",
+            "title": "Operating System",
+            "status": "ok" if host["os"] == "Linux" else "warn",
+            "detail": f"{host['os']} ({host['machine']})" + ("" if host["os"] == "Linux" else " - verified on Linux x86_64 only"),
+            "required": False,
+        },
+        {
+            "id": "python3",
+            "title": "Python 3.10+",
+            "status": "ok",
+            "detail": f"Python {host['python']}",
+            "required": True,
+        },
+        {
+            "id": "docker",
+            "title": "Docker Engine CLI",
+            "status": "ok" if host["docker_available"] else "missing",
+            "detail": "docker found on PATH" if host["docker_available"] else "Install Docker Engine before starting containers",
+            "required": False,
+        },
+        {
+            "id": "docker_compose",
+            "title": "Docker Compose Plugin",
+            "status": "ok" if docker_compose_ok else "missing",
+            "detail": "docker compose plugin available" if docker_compose_ok else "Install Docker Compose v2 plugin before starting containers",
+            "required": False,
+        },
+        {
+            "id": "bash",
+            "title": "GNU Bash & POSIX sh",
+            "status": "ok" if (shutil.which("bash") and shutil.which("sh")) else "missing",
+            "detail": "bash/sh available" if (shutil.which("bash") and shutil.which("sh")) else "Required for helper scripts (setup_host.sh, backup_configs.sh)",
+            "required": False,
+        },
+        {
+            "id": "tar_gzip",
+            "title": "tar & gzip",
+            "status": "ok" if (shutil.which("tar") and shutil.which("gzip")) else "missing",
+            "detail": "tar/gzip available" if (shutil.which("tar") and shutil.which("gzip")) else "Required for backup_configs.sh / restore_from_backup.sh",
+            "required": False,
+        },
+        {
+            "id": "ffprobe",
+            "title": "ffprobe (optional)",
+            "status": "ok" if host["ffprobe_available"] else "warn",
+            "detail": "available for media_audit.py --probe" if host["ffprobe_available"] else "not installed (only needed for optional ffprobe audits)",
+            "required": False,
+        },
+        {
+            "id": "rclone",
+            "title": "rclone (optional)",
+            "status": "ok" if shutil.which("rclone") else "warn",
+            "detail": "available for optional encrypted off-site backups" if shutil.which("rclone") else "not installed (only needed for optional off-site backups)",
+            "required": False,
+        },
+    ]
+    host["docker_compose_available"] = docker_compose_ok
+    host["recommended_tier"] = setup_wizard.recommend_hardware_tier(host["mem_total_mib"])
+    host["suggested_gpu_overlay"] = setup_wizard.recommend_gpu_overlay(
+        host["dri_devices"], bool(host.get("nvidia_device"))
+    )
+    return {
+        "schema_version": SUPPORTED_SCHEMA_VERSION,
+        "host": host,
+        "checks": checks,
+    }
+
+
+def default_config(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean, safe default configuration matching .env.example."""
+    base = {f["id"]: copy.deepcopy(f["default"]) for f in schema["base_fields"]}
+    options = {o["id"]: copy.deepcopy(o["default"]) for o in schema["options"]}
+    host_actions = {h["id"]: bool(h["default"]) for h in schema["host_actions"]}
+    return {
+        "schema_version": schema["schema_version"],
+        "base": base,
+        "profiles": [],
+        "overlays": [],
+        "options": options,
+        "host_actions": host_actions,
+    }
+
+
+def _scan_for_secrets(obj: Any, schema: dict[str, Any], prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_s = str(k)
+            path = f"{prefix}.{key_s}" if prefix else key_s
+            if _is_secret_key(key_s, schema):
+                found.append(path)
+            else:
+                found.extend(_scan_for_secrets(v, schema, path))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            found.extend(_scan_for_secrets(item, schema, f"{prefix}[{idx}]"))
+    return found
+
+
+def normalize_config(raw: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """Merge a partial config dict onto safe defaults without injecting secrets."""
+    cfg = default_config(schema)
+    if not isinstance(raw, dict):
+        raise ValueError("Configuration must be a JSON object.")
+    secret_hits = _scan_for_secrets(raw, schema)
+    if secret_hits:
+        raise ValueError(
+            "Secrets are forbidden in installer config/state files: " + ", ".join(secret_hits)
+        )
+    allowed_top = {"schema_version", "base", "profiles", "overlays", "options", "host_actions"}
+    unknown_top = sorted(set(raw.keys()) - allowed_top)
+    if unknown_top:
+        raise ValueError(f"Unknown top-level config keys: {', '.join(unknown_top)}")
+    if "schema_version" in raw and raw["schema_version"] != schema["schema_version"]:
+        raise ValueError(
+            f"Unsupported config schema_version: {raw['schema_version']!r} (expected {schema['schema_version']})"
+        )
+
+    if "base" in raw:
+        if not isinstance(raw["base"], dict):
+            raise ValueError("config.base must be an object.")
+        base_ids = {f["id"] for f in schema["base_fields"]}
+        unknown_base = sorted(set(raw["base"].keys()) - base_ids)
+        if unknown_base:
+            raise ValueError(f"Unknown base config keys: {', '.join(unknown_base)}")
+        cfg["base"].update(raw["base"])
+
+    for list_key in ("profiles", "overlays"):
+        if list_key in raw:
+            if not isinstance(raw[list_key], list) or not all(isinstance(x, str) for x in raw[list_key]):
+                raise ValueError(f"config.{list_key} must be a list of strings.")
+            # Preserve order while deduplicating
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for item in raw[list_key]:
+                clean = item.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    deduped.append(clean)
+            cfg[list_key] = deduped
+
+    if "options" in raw:
+        if not isinstance(raw["options"], dict):
+            raise ValueError("config.options must be an object.")
+        opt_ids = {o["id"] for o in schema["options"]}
+        unknown_opts = sorted(set(raw["options"].keys()) - opt_ids)
+        if unknown_opts:
+            raise ValueError(f"Unknown option keys: {', '.join(unknown_opts)}")
+        cfg["options"].update(raw["options"])
+
+    if "host_actions" in raw:
+        if not isinstance(raw["host_actions"], dict):
+            raise ValueError("config.host_actions must be an object.")
+        ha_ids = {h["id"] for h in schema["host_actions"]}
+        unknown_ha = sorted(set(raw["host_actions"].keys()) - ha_ids)
+        if unknown_ha:
+            raise ValueError(f"Unknown host_actions keys: {', '.join(unknown_ha)}")
+        cfg["host_actions"].update(raw["host_actions"])
+
+    return cfg
+
+
+def load_config_file(path: Path, schema: dict[str, Any]) -> dict[str, Any]:
+    """Load and normalize a JSON config/state file (rejecting secrets & unknown keys)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return normalize_config(raw, schema)
+
+
+def _check_typed_value(field: dict[str, Any], value: Any, scope: str) -> str | None:
+    ftype = field["type"]
+    fid = field["id"]
+    if ftype == "bool":
+        if not isinstance(value, bool):
+            return f"{scope}.{fid} must be a boolean."
+    elif ftype == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{scope}.{fid} must be an integer."
+        if "min" in field and value < field["min"]:
+            return f"{scope}.{fid} must be >= {field['min']}."
+        if "max" in field and value > field["max"]:
+            return f"{scope}.{fid} must be <= {field['max']}."
+    elif ftype == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{scope}.{fid} must be a number."
+        if "min" in field and float(value) < float(field["min"]):
+            return f"{scope}.{fid} must be >= {field['min']}."
+        if "max" in field and float(value) > float(field["max"]):
+            return f"{scope}.{fid} must be <= {field['max']}."
+    elif ftype == "enum":
+        choices = field.get("choices", [])
+        if value not in choices:
+            return f"{scope}.{fid} must be one of: {', '.join(str(c) for c in choices)}."
+    elif ftype in ("string", "path"):
+        if not isinstance(value, str):
+            return f"{scope}.{fid} must be a string."
+        if UNSAFE_VALUE_RE.search(value):
+            return f"{scope}.{fid} contains invalid control characters or newlines."
+        if field.get("required") and not value.strip():
+            return f"{scope}.{fid} is required and cannot be empty."
+        if "=" in value and ftype == "path":
+            return f"{scope}.{fid} must not contain '='."
+    return None
+
+
+def validate_config(config: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """Validate types, dependencies, conflicts, storage hysteresis, and risk confirmations."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    confirmations: list[dict[str, str]] = []
+
+    try:
+        cfg = normalize_config(config, schema)
+    except ValueError as exc:
+        return {
+            "valid": False,
+            "errors": [str(exc)],
+            "warnings": [],
+            "requires_confirmations": [],
+        }
+
+    base = cfg["base"]
+    profiles = set(cfg["profiles"])
+    overlays = set(cfg["overlays"])
+    options = cfg["options"]
+    host_actions = cfg["host_actions"]
+
+    profile_map = {p["id"]: p for p in schema["profiles"]}
+    overlay_map = {o["id"]: o for o in schema["overlays"]}
+    option_map = {o["id"]: o for o in schema["options"]}
+    ha_map = {h["id"]: h for h in schema["host_actions"]}
+
+    for field in schema["base_fields"]:
+        err = _check_typed_value(field, base.get(field["id"]), "base")
+        if err:
+            errors.append(err)
+
+    if isinstance(base.get("bind_address"), str):
+        bind = base["bind_address"].strip()
+        if bind and bind not in ("127.0.0.1", "::1", "localhost"):
+            warnings.append(
+                f"base.bind_address={bind!r} exposes ports beyond loopback; ensure firewall/TLS/auth are configured."
+            )
+            confirmations.append(
+                {
+                    "id": "base.bind_address",
+                    "risk_level": "high",
+                    "reason": f"Non-loopback BIND_ADDRESS ({bind}) exposes container ports beyond localhost.",
+                }
+            )
+
+    for pid in cfg["profiles"]:
+        if pid not in profile_map:
+            errors.append(f"Unknown profile: {pid!r}")
+            continue
+        meta = profile_map[pid]
+        if meta.get("requires_confirmation"):
+            confirmations.append(
+                {
+                    "id": f"profile.{pid}",
+                    "risk_level": meta.get("risk_level", "medium"),
+                    "reason": meta.get("impact", meta["title"]),
+                }
+            )
+
+    for oid in cfg["overlays"]:
+        if oid not in overlay_map:
+            errors.append(f"Unknown overlay: {oid!r}")
+            continue
+        meta = overlay_map[oid]
+        for conflict in meta.get("conflicts_with", []):
+            if conflict in overlays and oid < conflict:
+                errors.append(f"Overlays {oid!r} and {conflict!r} conflict and cannot both be enabled.")
+        req_any = meta.get("requires_any_profiles", [])
+        if req_any and not (profiles & set(req_any)):
+            errors.append(
+                f"Overlay {oid!r} requires at least one of these profiles: {', '.join(req_any)}."
+            )
+        for rp in meta.get("requires_profiles", []):
+            if rp not in profiles:
+                errors.append(f"Overlay {oid!r} requires profile {rp!r}.")
+        if meta.get("requires_confirmation"):
+            confirmations.append(
+                {
+                    "id": f"overlay.{oid}",
+                    "risk_level": meta.get("risk_level", "medium"),
+                    "reason": meta.get("impact", meta["title"]),
+                }
+            )
+
+    for opt_id, opt_val in options.items():
+        meta = option_map[opt_id]
+        err = _check_typed_value(meta, opt_val, "options")
+        if err:
+            errors.append(err)
+            continue
+
+        is_non_default = opt_val != meta["default"]
+        is_enabled_bool = meta["type"] == "bool" and opt_val is True
+
+        if is_non_default:
+            for rp in meta.get("requires_profiles", []):
+                if rp not in profiles:
+                    errors.append(f"Option {opt_id!r} requires profile {rp!r}.")
+            for ro in meta.get("requires_options", []):
+                if not bool(options.get(ro)):
+                    errors.append(f"Option {opt_id!r} requires option {ro!r} to be enabled.")
+            for r_key, r_val in meta.get("requires_option_values", {}).items():
+                if options.get(r_key) != r_val:
+                    errors.append(
+                        f"Option {opt_id!r} requires option {r_key!r} to equal {r_val!r}."
+                    )
+            for rov in meta.get("requires_overlays", []):
+                if rov not in overlays:
+                    errors.append(f"Option {opt_id!r} requires overlay {rov!r}.")
+
+        if meta.get("requires_confirmation") and is_non_default and is_enabled_bool:
+            confirmations.append(
+                {
+                    "id": f"option.{opt_id}",
+                    "risk_level": meta.get("risk_level", "medium"),
+                    "reason": meta.get("impact", meta["title"]),
+                }
+            )
+        if "requires_confirmation_when_value" in meta and opt_val == meta["requires_confirmation_when_value"]:
+            confirmations.append(
+                {
+                    "id": f"option.{opt_id}",
+                    "risk_level": meta.get("risk_level", "high"),
+                    "reason": meta.get("impact", meta["title"]),
+                }
+            )
+        if "warn_when_value" in meta and opt_val == meta["warn_when_value"]:
+            warnings.append(f"options.{opt_id}={opt_val!r}: {meta.get('impact', meta['title'])}")
+
+    if options.get("media_sync_live_cards_minimize_data") is False:
+        warnings.append(
+            "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false may expose release names and paths in webhook messages."
+        )
+
+    for ha_id, enabled in host_actions.items():
+        if not isinstance(enabled, bool):
+            errors.append(f"host_actions.{ha_id} must be a boolean.")
+            continue
+        if enabled:
+            meta = ha_map[ha_id]
+            for req_ha in meta.get("requires_host_actions", []):
+                if not host_actions.get(req_ha):
+                    errors.append(f"Host action {ha_id!r} requires {req_ha!r} to be enabled.")
+
+    # Reuse SyncSettings hysteresis validation directly so rules never diverge.
+    s1 = float(options.get("storage_stage1_trigger_pct", 80.0)) if isinstance(options.get("storage_stage1_trigger_pct"), (int, float)) else 80.0
+    s2 = float(options.get("storage_stage2_trigger_pct", 90.0)) if isinstance(options.get("storage_stage2_trigger_pct"), (int, float)) else 90.0
+    s3 = float(options.get("storage_stage3_trigger_pct", 95.0)) if isinstance(options.get("storage_stage3_trigger_pct"), (int, float)) else 95.0
+    sync_probe = SyncSettings(
+        notify_format=str(options.get("notify_format", "generic")),
+        storage_stage1_trigger_pct=s1,
+        storage_stage1_target_pct=max(0.5, s1 - 5.0),
+        storage_stage2_trigger_pct=s2,
+        storage_stage2_target_pct=max(0.5, s2 - 5.0),
+        storage_stage3_trigger_pct=s3,
+        storage_stage3_target_pct=max(0.5, s3 - 3.0),
+    )
+    errors.extend(sync_probe.validate())
+
+    # Advisory mount-separation check (read-only)
+    if base.get("data_root") and base.get("media_dir"):
+        sep, sep_reason = setup_wizard.detect_storage_separation(
+            str(base["data_root"]), str(base["media_dir"])
+        )
+        if base.get("mount_guard_require_separate_device") is True and sep is False:
+            warnings.append(
+                f"MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true but DATA_ROOT and MEDIA_DIR currently share a device ({sep_reason}). "
+                "Mount a dedicated media drive before starting containers or set this to false for single-disk testing."
+            )
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "requires_confirmations": confirmations,
+    }
+
+
+def _parse_env_file_map(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip()] = v
+    return values
+
+
+def _format_env_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+def build_compose_command_multi(profiles: list[str], overlay_files: list[str]) -> str:
+    parts = ["docker compose", "-f docker-compose.yml"]
+    for ov in overlay_files:
+        parts.append(f"-f {ov}")
+    for prof in profiles:
+        parts.append(f"--profile {prof}")
+    parts.append("up -d")
+    return " ".join(parts)
+
+
+def _compute_env_overrides(
+    cfg: dict[str, Any],
+    schema: dict[str, Any],
+    host: dict[str, Any],
+) -> tuple[dict[str, str], str, dict[str, str]]:
+    tier_choice = cfg["base"]["tier"]
+    tier = (
+        setup_wizard.recommend_hardware_tier(host.get("mem_total_mib"))
+        if tier_choice == "auto"
+        else str(tier_choice)
+    )
+    limits = setup_wizard.recommend_service_limits(tier, int(host.get("cpu_count") or 1))
+    overrides: dict[str, str] = {
+        "PUID": str(host.get("puid", 1000)),
+        "PGID": str(host.get("pgid", 1000)),
+        **limits,
+    }
+    if host.get("video_gid"):
+        overrides["VIDEO_GID"] = str(host["video_gid"])
+    if host.get("render_gid"):
+        overrides["RENDER_GID"] = str(host["render_gid"])
+    if host.get("docker_gid") and any(p in cfg["profiles"] for p in ("monitoring", "updates")):
+        overrides["DOCKER_GID"] = str(host["docker_gid"])
+
+    for field in schema["base_fields"]:
+        ek = field.get("env_key")
+        if ek:
+            overrides[ek] = _format_env_value(cfg["base"][field["id"]])
+
+    for opt in schema["options"]:
+        ek = opt["env_key"]
+        val = cfg["options"][opt["id"]]
+        overrides[ek] = _format_env_value(val)
+        if opt["id"] == "storage_stage1_trigger_pct":
+            overrides["STORAGE_STAGE1_TARGET_PCT"] = f"{max(0.5, float(val) - 5.0):.1f}"
+        elif opt["id"] == "storage_stage2_trigger_pct":
+            overrides["STORAGE_STAGE2_TARGET_PCT"] = f"{max(0.5, float(val) - 5.0):.1f}"
+        elif opt["id"] == "storage_stage3_trigger_pct":
+            overrides["STORAGE_STAGE3_TARGET_PCT"] = f"{max(0.5, float(val) - 3.0):.1f}"
+
+    # Reuse setup_wizard internal Docker URL helper when automation/requests enabled
+    overrides.update(setup_wizard.build_internal_url_overrides(cfg["profiles"]))
+    # Ensure no secret key ever leaks into computed overrides
+    for k in list(overrides):
+        if _is_secret_key(k, schema):
+            overrides.pop(k, None)
+    return overrides, tier, limits
+
+
+def _planned_directories(cfg: dict[str, Any]) -> list[str]:
+    base = cfg["base"]
+    dirs = [
+        base["config_dir"],
+        f"{base['config_dir']}/jellyfin",
+        base["data_root"],
+        f"{base['data_root']}/media",
+        base["media_dir"],
+        f"{base['media_dir']}/movies",
+        f"{base['media_dir']}/tv",
+        base["transcode_dir"],
+        base["backup_dir"],
+    ]
+    prof_subdirs = {
+        "media-management": ["radarr", "sonarr", "bazarr"],
+        "usenet": ["sabnzbd", "prowlarr"],
+        "requests": ["seerr"],
+        "retention": ["maintainerr"],
+        "quality-profiles": ["recyclarr"],
+        "monitoring": ["beszel", "beszel_agent"],
+        "updates": ["diun"],
+        "remote-tailscale": ["tailscale"],
+        "tools": ["code-server"],
+        "proxy": ["caddy", "caddy/data", "caddy/config"],
+    }
+    for prof in cfg["profiles"]:
+        for sub in prof_subdirs.get(prof, []):
+            dirs.append(f"{base['config_dir']}/{sub}")
+        if prof == "usenet":
+            dirs.extend([f"{base['data_root']}/usenet/incomplete", f"{base['data_root']}/usenet/complete"])
+    return dirs
+
+
+def build_plan(
+    config: dict[str, Any],
+    schema: dict[str, Any],
+    *,
+    env_example: Path = REPO_ROOT / ".env.example",
+    env_output: Path = REPO_ROOT / ".env",
+    state_output: Path = REPO_ROOT / "runtime" / "installer-state.json",
+    host_info: dict[str, Any] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Build a deterministic, secret-free installation plan JSON."""
+    validation = validate_config(config, schema)
+    cfg = normalize_config(config, schema) if validation["valid"] or isinstance(config, dict) else default_config(schema)
+    host = host_info if host_info is not None else check_prerequisites()["host"]
+    overrides, tier, limits = _compute_env_overrides(cfg, schema, host)
+
+    overlay_map = {o["id"]: o for o in schema["overlays"]}
+    overlay_files = [overlay_map[oid]["file"] for oid in cfg["overlays"] if oid in overlay_map]
+    compose_cmd = build_compose_command_multi(cfg["profiles"], overlay_files)
+
+    existing_env_exists = env_output.is_file()
+    existing_env_map = _parse_env_file_map(env_output) if existing_env_exists else {}
+    preserved_secret_keys = sorted(
+        k for k, v in existing_env_map.items() if _is_secret_key(k, schema) and v != ""
+    )
+
+    template_map = _parse_env_file_map(env_example) if env_example.is_file() else {}
+    changed_non_default: dict[str, str] = {}
+    for k, v in sorted(overrides.items()):
+        if template_map.get(k) != v:
+            changed_non_default[k] = v
+
+    profile_map = {p["id"]: p for p in schema["profiles"]}
+    manual_steps: list[str] = [
+        "Review generated .env and enter any required API keys, tokens, or webhook URLs locally (never share .env).",
+        "Verify mount canary files (.mount_ok) exist on your mounted storage before starting containers.",
+        f"Start your selected stack manually after review: {compose_cmd}",
+    ]
+    for pid in cfg["profiles"]:
+        manual_steps.extend(profile_map.get(pid, {}).get("manual_steps", []))
+    for oid in cfg["overlays"]:
+        manual_steps.extend(overlay_map.get(oid, {}).get("manual_steps", []))
+    if "automation" in cfg["profiles"]:
+        manual_steps.append("Verify media-sync config with `python3 scripts/media_sync.py --config-check`.")
+
+    return {
+        "schema_version": schema["schema_version"],
+        "dry_run": bool(dry_run),
+        "validation": validation,
+        "env_example": str(env_example),
+        "env_output": str(env_output),
+        "state_output": str(state_output),
+        "existing_env_detected": existing_env_exists,
+        "existing_env_preserved_secrets_count": len(preserved_secret_keys),
+        "resource_tier": tier,
+        "jellyfin_limits": {
+            "memory": limits["JELLYFIN_MEM_LIMIT"],
+            "reservation": limits["JELLYFIN_MEM_RESERVATION"],
+            "cpus": limits["JELLYFIN_CPUS"],
+        },
+        "profiles": cfg["profiles"],
+        "overlays": cfg["overlays"],
+        "overlay_files": overlay_files,
+        "compose_command": compose_cmd,
+        "env_overrides": overrides,
+        "env_changes_vs_example": changed_non_default,
+        "host_actions": cfg["host_actions"],
+        "directories_planned": _planned_directories(cfg) if cfg["host_actions"].get("prepare_directories") else [],
+        "manual_next_steps": manual_steps,
+    }
+
+
+def _atomic_write_private(path: Path, content: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink target: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _merge_preserving_existing_secrets(
+    base_rendered: str,
+    existing_env_path: Path,
+    schema: dict[str, Any],
+) -> str:
+    """Keep any already-configured local secret values verbatim without printing or logging them."""
+    existing = _parse_env_file_map(existing_env_path)
+    secret_overrides = {
+        k: v for k, v in existing.items() if _is_secret_key(k, schema) and v != ""
+    }
+    if not secret_overrides:
+        return base_rendered
+    return setup_wizard.render_env_content(base_rendered, secret_overrides)
+
+
+def apply_plan(
+    config: dict[str, Any],
+    schema: dict[str, Any],
+    *,
+    env_example: Path = REPO_ROOT / ".env.example",
+    env_output: Path = REPO_ROOT / ".env",
+    state_output: Path = REPO_ROOT / "runtime" / "installer-state.json",
+    repo_root: Path = REPO_ROOT,
+    host_info: dict[str, Any] | None = None,
+    dry_run: bool = True,
+    allow_overwrite: bool = False,
+    confirm_risky: bool = False,
+    run_host_setup: bool = True,
+) -> dict[str, Any]:
+    """Validate and optionally apply the installation plan atomically with mode 0600."""
+    plan = build_plan(
+        config,
+        schema,
+        env_example=env_example,
+        env_output=env_output,
+        state_output=state_output,
+        host_info=host_info,
+        dry_run=dry_run,
+    )
+    result: dict[str, Any] = {
+        "applied": False,
+        "dry_run": bool(dry_run),
+        "plan": plan,
+        "actions_taken": [],
+        "backup_env_path": "",
+        "error": "",
+    }
+    validation = plan["validation"]
+    if not validation["valid"]:
+        result["error"] = "Configuration validation failed."
+        return result
+
+    if validation["requires_confirmations"] and not confirm_risky and not dry_run:
+        result["error"] = "Risky/destructive options require explicit confirmation (--confirm-risky)."
+        return result
+
+    if dry_run:
+        result["actions_taken"].append("dry_run_only_no_changes")
+        return result
+
+    if not env_example.is_file():
+        result["error"] = f".env.example not found at {env_example}"
+        return result
+
+    env_exists = env_output.exists()
+    if env_exists and not allow_overwrite:
+        result["error"] = f"{env_output} already exists. Refusing to overwrite without --allow-overwrite."
+        return result
+
+    if env_exists and allow_overwrite:
+        ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        bak_path = env_output.parent / f"{env_output.name}.bak.{ts}"
+        _atomic_write_private(bak_path, env_output.read_text(encoding="utf-8", errors="replace"))
+        result["backup_env_path"] = str(bak_path)
+        result["actions_taken"].append(f"backed_up_existing_env:{bak_path}")
+
+    rendered = setup_wizard.render_env_content(
+        env_example.read_text(encoding="utf-8"),
+        plan["env_overrides"],
+    )
+    if env_exists:
+        rendered = _merge_preserving_existing_secrets(rendered, env_output, schema)
+
+    _atomic_write_private(env_output, rendered)
+    result["actions_taken"].append(f"wrote_env:{env_output} (0600)")
+
+    # Persist secret-free normalized config state for safe resume/repeatability
+    cfg_clean = normalize_config(config, schema)
+    _atomic_write_private(state_output, json.dumps(cfg_clean, indent=2, sort_keys=True) + "\n")
+    result["actions_taken"].append(f"wrote_state:{state_output} (0600)")
+
+    # Optionally delegate directory & DATA_ROOT canary setup to scripts/setup_host.sh
+    ha = cfg_clean["host_actions"]
+    if run_host_setup and ha.get("prepare_directories"):
+        setup_script = repo_root / "scripts" / "setup_host.sh"
+        if not setup_script.is_file():
+            result["error"] = f"setup_host.sh not found at {setup_script}"
+            return result
+        cmd = ["bash", str(setup_script), "--apply"]
+        if cfg_clean["profiles"]:
+            cmd.extend(["--profiles", ",".join(cfg_clean["profiles"])])
+        if ha.get("create_mount_canary"):
+            cmd.append("--create-canary")
+        sub_env = {
+            **os.environ,
+            "CONFIG_DIR": cfg_clean["base"]["config_dir"],
+            "DATA_ROOT": cfg_clean["base"]["data_root"],
+            "MEDIA_DIR": cfg_clean["base"]["media_dir"],
+            "TRANSCODE_DIR": cfg_clean["base"]["transcode_dir"],
+            "BACKUP_DIR": cfg_clean["base"]["backup_dir"],
+        }
+        cp = subprocess.run(cmd, env=sub_env, text=True, capture_output=True, timeout=60, check=False)
+        if cp.returncode != 0:
+            result["error"] = f"setup_host.sh failed (exit {cp.returncode}): {(cp.stderr or cp.stdout).strip()[:300]}"
+            return result
+        result["actions_taken"].append("ran_setup_host_apply")
+
+    result["applied"] = True
+    return result

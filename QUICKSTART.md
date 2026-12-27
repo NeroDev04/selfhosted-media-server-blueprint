@@ -16,25 +16,35 @@ No AI assistant is required. Use either the guided setup wizard or the manual st
 > [!NOTE]
 > Verified on Linux `x86_64`. On ARM64, macOS, or Windows, confirm image behavior, GNU `tar` options, and bind mounts locally before relying on them.
 
-## 2. Option A: Guided Setup Wizard (Recommended)
+## 2. Option A: Guided Linux Installer (Recommended)
 
-The wizard inspects your OS, CPU/RAM (selecting `compact`, `balanced`, or `performance` limits via `--tier auto`), free disk space, real `DATA_ROOT` vs. `MEDIA_DIR` filesystem device IDs, UID/GID, Docker socket GID, `video`/`render` GIDs, `/dev/dri`, and NVIDIA device nodes, then previews a safe `.env` with **all secrets left empty**:
+`scripts/install.py` walks through host prerequisites, storage paths, mount separation, resource tier, all 13 optional Compose profiles, all 5 overlays (including GPU and optional EBML integrity hooks), and every opt-in environment feature with clear English explanations of purpose, prerequisites, impact, risk level, and safe defaults. It uses the versioned schema in `scripts/toolkit/installer_schema.json` and pure logic in `scripts/toolkit/installer_core.py` (reusing `setup_wizard.py`, `sync_config.py`, and `setup_host.sh`), so a future web control panel can reuse the exact same API.
 
 ```bash
-# Dry-run preview (makes zero changes)
-python3 scripts/setup_wizard.py
+# Guided interactive walkthrough (defaults to dry-run; type 'q' at any prompt to abort)
+python3 scripts/install.py
 
-# Write .env (mode 0600) after interactive confirmation
-python3 scripts/setup_wizard.py --write-env
+# Browse every real option, prerequisite, impact, and default
+python3 scripts/install.py --list-options
+
+# Non-interactive prerequisite probe, validation, and JSON plan (zero changes)
+python3 scripts/install.py --check-prereqs --json
+python3 scripts/install.py --profiles media-management,usenet,automation --overlays integrity-hooks --plan --json
+
+# Resume from previous non-secret state or apply explicitly (creates 0600 files; never asks for secrets)
+python3 scripts/install.py --resume --profiles media-management,usenet --prepare-dirs --apply --yes
 ```
 
-Non-interactive example (still dry-run unless `--write-env` is added):
+Safety notes:
+- Existing `.env` files are never overwritten unless you explicitly confirm / pass `--allow-overwrite` (which creates a `0600` `.env.bak.<timestamp>` backup and preserves existing local secret lines verbatim).
+- Destructive or security-sensitive options require explicit confirmation (`CONFIRM` interactively or `--confirm-risky` non-interactively).
+- The installer never calls `sudo`, never opens firewall ports, never fetches remote scripts, and never starts containers automatically.
+
+The concise `scripts/setup_wizard.py` helper remains available and unchanged:
+
 ```bash
-python3 scripts/setup_wizard.py \
-  --non-interactive \
-  --profiles media-management,usenet,automation,monitoring \
-  --gpu none \
-  --timezone UTC
+python3 scripts/setup_wizard.py
+python3 scripts/setup_wizard.py --write-env
 ```
 
 ## 3. Option B: Manual Configuration

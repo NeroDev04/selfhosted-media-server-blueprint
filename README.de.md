@@ -163,17 +163,18 @@ python3 scripts/media_sync.py --mock-demo
 
 ## Roadmap (geplant — noch nicht aktiv)
 
-1. **Lokal autorisiertes Apply & Start im Web-Panel:** Explizite Bestätigungen und Bereitschaftsprüfungen (Docker, Compose-Konfiguration, Mount-Canaries, vorhandene lokale Secrets), bevor `.env` geschrieben oder ausschließlich die gewählten Profile/Overlays gestartet werden.
-2. **Optionale automatische lokale API-Verdrahtung:** Wiederverwendung des bestehenden `scripts/bootstrap_stack.py` (zuerst Dry-run-Vorschau, keine Secret-Ausgabe) zum lokalen Verbinden von Jellyfin/Radarr/Sonarr/SABnzbd.
-3. **Plug-and-Play für autorisierte Medien:** Einfache lokale Einrichtung, während persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
+1. **Diagnose & sicheres Recovery (#1 + #7):** Read-only-`doctor`-Modus kombiniert mit atomarem `install_in_progress`-Recovery-Marker und `--resume`.
+2. **Plug-and-play-Verdrahtung & autorisiertes Panel (#2 → #4):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer), explizites `--enable-apply` im Web-Panel und Browser-Bootstrap-Vorschau/Apply.
+3. **Zuverlässigkeit & Multi-Arch (#5, #6, #8 + QS):** Kontrolliertes `update_stack.py` (Health-Check & Rollback), Mount-Ausfall-Schutz, synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix, Jellyfin-12-Timing-Test und echter Installer-E2E.
 
-*(Keiner dieser Roadmap-Punkte ist in Phase 1 aktiv.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Keiner dieser Punkte ist bisher aktiv.)*
 
 ## Dokumentation
 
 | Datei | Inhalt |
 | :--- | :--- |
 | [FEATURES.de.md](FEATURES.de.md) | Vollständige Funktionsmatrix, 3 Speichermodi, Befehle, CI-Stand & ehrliche Grenzen ([EN](FEATURES.md)) |
+| [ROADMAP.de.md](ROADMAP.de.md) | Priorisierte Entwicklungs-Roadmap, Abhängigkeiten, Nicht-Ziele & Acceptance-Tests ([EN](ROADMAP.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, Wizard, manuelles Setup, Mount-Guard, Aktivierung optionaler Profile |
 | [FIRST_RUN.md](FIRST_RUN.md) | Dienstverdrahtung (`bootstrap_stack.py`), Single-/Two-Tier-Speicher, LAN/Caddy-Proxy, Upgrade/Rollback |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Repository-Layout, `media-sync`-Sicherheitsfluss, Paritätsmatrix |

@@ -116,7 +116,9 @@ Vollständiger Modulaufbau und Paritätsinventar: [ARCHITECTURE.md](ARCHITECTURE
 ## Vorschauen & Screenshots
 
 > [!NOTE]
-> **Screenshot-Status (ehrlicher Hinweis):** Automatisierte synthetische PNG-Screenshots des Web-Control-Panels (`EN`/`DE`, `1280×800` & `390×844`, Read-only & `--enable-apply`) entstehen deterministisch auf **nativen `amd64`- und `arm64`-Runnern** als 14-Tage-CI-Artefakte über **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, gepinntes `playwright==1.66.1`, keine externen Requests, keine Secrets). Statische PNG-Binärdateien werden bewusst nicht in Git eingecheckt; Live-Discord-Karten-PNGs und Terminal-Aufzeichnungen werden in CI nicht erzeugt.
+> **Screenshot-Status (ehrlicher Hinweis):** Web-Control-Panel-PNG-Screenshots (`EN`/`DE`, `1280×800` & `390×844`, Read-only & `--enable-apply`) entstehen deterministisch auf **nativen `amd64`- und `arm64`-Runnern** als 14-Tage-CI-Artefakte über **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, gepinntes `playwright==1.66.1`, keine externen Requests, keine Secrets). Unten steht eine kompakte, synthetische Discord-Kartenvorschau aus den **echten** Python-Embed-Payloads (`tests/render_card_previews.py`, nur lokaler SVG-Platzhalter, `allowed_mentions: {"parse": []}`); der vollständige 20-Dateien-Vorher/Nachher-Vergleich liegt als CI-Artefakt `discord-card-previews` bereit.
+
+![Synthetische Discord-Vorschau für Live-, Fehler-, Unbekannt- und Panorama-Karten (DE)](docs/previews/discord-cards-de.png)
 
 So lassen sich echte, secret-freie Vorschauen lokal mit synthetischen Fixture-Daten prüfen oder aufnehmen:
 

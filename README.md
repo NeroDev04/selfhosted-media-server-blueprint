@@ -116,7 +116,9 @@ Full module layout and source-level parity inventory: [ARCHITECTURE.md](ARCHITEC
 ## Previews & Screenshots
 
 > [!NOTE]
-> **Screenshot status (honest disclosure):** Automated synthetic PNG screenshots of the Web Control Panel (`EN`/`DE`, `1280×800` & `390×844`, read-only & `--enable-apply`) are generated deterministically on **both native `amd64` and `arm64`** runners as 14-day CI artifacts by **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, pinned `playwright==1.66.1`, zero external requests, zero secrets). Static PNG binaries are intentionally not committed to Git; live Discord card PNGs and installer terminal recordings are not generated in CI.
+> **Screenshot status (honest disclosure):** Web Control Panel PNG screenshots (`EN`/`DE`, `1280×800` & `390×844`, read-only & `--enable-apply`) are generated deterministically on **both native `amd64` and `arm64`** runners as 14-day CI artifacts by **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, pinned `playwright==1.66.1`, zero external requests, zero secrets). Below is a compact, synthetic Discord card preview rendered from the **real** Python embed payloads (`tests/render_card_previews.py`, local SVG placeholder only, `allowed_mentions: {"parse": []}`); full 20-file Before/After comparisons are uploaded as the `discord-card-previews` CI artifact.
+
+![Synthetic Discord live, failed, unknown, and panorama card previews (EN)](docs/previews/discord-cards-en.png)
 
 To inspect or capture authentic, secret-free previews locally using synthetic fixtures:
 

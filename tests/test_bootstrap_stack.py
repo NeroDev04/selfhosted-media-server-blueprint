@@ -579,6 +579,128 @@ class BootstrapStackTests(unittest.TestCase):
             rad_srv.shutdown(); rad_srv.server_close()
             son_srv.shutdown(); son_srv.server_close()
 
+    def test_duplicate_host_port_conflict_blocks_before_requests_and_ignores_inactive_profiles(self) -> None:
+        import subprocess
+
+        state = _FakeArrState()
+        srv, _url = _start_fake_arr(state, "synth-conflict-key")
+        port = srv.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env_file = Path(td) / "dup.env"
+                env_file.write_text(
+                    f"RADARR_PORT={port}\nSONARR_PORT={port}\n"
+                    "RADARR_API_KEY=synth-conflict-key\nSONARR_API_KEY=synth-conflict-key\n",
+                    encoding="utf-8",
+                )
+                clean_env = {k: v for k, v in os.environ.items() if not k.endswith("_PORT") and not k.endswith("_URL")}
+                for lang, expected in (("en", "Host port conflict"), ("de", "Host-Port-Konflikt")):
+                    cp = subprocess.run(
+                        [
+                            sys.executable, str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                            "--env-file", str(env_file), "--profiles", "media-management",
+                            "--loopback", "--dry-run", "--human", "--lang", lang,
+                        ],
+                        env=clean_env, text=True, capture_output=True, timeout=20,
+                    )
+                    self.assertEqual(cp.returncode, 2, cp.stdout + cp.stderr)
+                    self.assertIn(expected, cp.stderr)
+                cp_json = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                        "--env-file", str(env_file), "--profiles", "media-management",
+                        "--loopback", "--dry-run", "--json",
+                    ],
+                    env=clean_env, text=True, capture_output=True, timeout=20,
+                )
+                self.assertEqual(cp_json.returncode, 2)
+                self.assertIn("Host port conflict", json.loads(cp_json.stdout)["error"])
+                # Zero HTTP requests made when conflicting
+                self.assertEqual(state.posts, [])
+
+                # Inactive usenet profile port matching active radarr port must NOT block
+                rep_ok = bootstrap_stack.run_bootstrap(
+                    {
+                        "RADARR_PORT": str(port),
+                        "SONARR_PORT": str(port + 1 if port < 65535 else port - 1),
+                        "PROWLARR_PORT": str(port),
+                        "RADARR_API_KEY": "synth-conflict-key",
+                    },
+                    profiles={"media-management"},
+                    use_loopback=True,
+                    use_os_env=False,
+                    apply=False,
+                )
+                self.assertTrue(any(a["service"] == "radarr" for a in rep_ok["actions"]))
+                self.assertNotIn("prowlarr", rep_ok["configured_services"])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_key_parser_errors_never_leak_xml_tags_content_or_markers(self) -> None:
+        import subprocess
+
+        marker_root = "MARKER_ROOT_TAG_9911"
+        marker_body = "MARKER_BODY_SECRET_9922"
+        marker_bad_key = "MARKER_BAD_KEY_9933!"
+        marker_sab = "MARKER_SAB_BAD_9944!"
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "config"
+            rad_dir = cfg_dir / "radarr"
+            son_dir = cfg_dir / "sonarr"
+            pro_dir = cfg_dir / "prowlarr"
+            sab_dir = cfg_dir / "sabnzbd"
+            for d in (rad_dir, son_dir, pro_dir, sab_dir):
+                d.mkdir(parents=True)
+            # 1. Unexpected XML root tag containing marker secret
+            (rad_dir / "config.xml").write_text(
+                f"<{marker_root}><ApiKey>{marker_body}</ApiKey></{marker_root}>", encoding="utf-8"
+            )
+            # 2. Invalid XML syntax containing marker secret
+            (son_dir / "config.xml").write_text(f"<Config><ApiKey>{marker_body}", encoding="utf-8")
+            # 3. Rejected ApiKey format containing marker
+            (pro_dir / "config.xml").write_text(f"<Config><ApiKey>{marker_bad_key}</ApiKey></Config>", encoding="utf-8")
+            # 4. Rejected sabnzbd.ini format containing marker
+            (sab_dir / "sabnzbd.ini").write_text(f"api_key = {marker_sab}\n", encoding="utf-8")
+
+            disc, names, warns = bootstrap_stack.discover_local_api_keys(
+                cfg_dir, services={"radarr", "sonarr", "prowlarr", "sabnzbd"}
+            )
+            self.assertEqual(disc, {})
+            self.assertEqual(names, [])
+            self.assertEqual(len(warns), 4)
+            joined = "\n".join(warns)
+            for m in (marker_root, marker_body, marker_bad_key, marker_sab):
+                self.assertNotIn(m, joined)
+            self.assertIn("unexpected XML root tag", joined)
+            self.assertIn("invalid XML syntax", joined)
+            self.assertIn("API key format rejected", joined)
+            self.assertIn("SABnzbd API key format rejected", joined)
+
+            # Verify CLI human (EN/DE) and JSON outputs leak zero marker secrets
+            env_file = Path(td) / "empty.env"
+            env_file.write_text("", encoding="utf-8")
+            for extra in (["--json"], ["--human", "--lang", "en"], ["--human", "--lang", "de"]):
+                cp = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "scripts" / "bootstrap_stack.py"),
+                        "--env-file", str(env_file), "--discover-keys",
+                        "--config-dir", str(cfg_dir),
+                        "--profiles", "media-management,usenet",
+                        "--loopback", "--dry-run", *extra,
+                    ],
+                    text=True, capture_output=True, timeout=20,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                out = cp.stdout + cp.stderr
+                for m in (marker_root, marker_body, marker_bad_key, marker_sab):
+                    self.assertNotIn(m, out)
+
+            # Legitimate discovery still works unchanged
+            (rad_dir / "config.xml").write_text("<Config><ApiKey>validSynthRadKey1234</ApiKey></Config>", encoding="utf-8")
+            disc_ok, names_ok, _ = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"radarr"})
+            self.assertEqual(names_ok, ["RADARR_API_KEY"])
+            self.assertEqual(disc_ok["RADARR_API_KEY"], "validSynthRadKey1234")
+
 
 if __name__ == "__main__":
     unittest.main()

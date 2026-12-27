@@ -393,6 +393,10 @@ class DoctorTests(unittest.TestCase):
 
         def fake_runner(argv, **_kw):
             calls.append(list(argv))
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: network not found")
             if "ps" in argv:
                 return _fake_cp(0, "\n".join([
                     json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}),
@@ -469,6 +473,10 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(ic.load_config_file(self.state_out, self.schema)["base"]["data_root"], cfg["base"]["data_root"])
 
         def fake_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: network not found")
             if "ps" in argv:
                 return _fake_cp(0, json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}))
             return _fake_cp(0, "27.0.0")
@@ -540,6 +548,10 @@ class DoctorTests(unittest.TestCase):
                 return 200, {}, None
 
         def ok_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: network not found")
             if "ps" in argv and "--format" in argv:
                 return _fake_cp(
                     0,
@@ -614,6 +626,111 @@ class DoctorTests(unittest.TestCase):
 
         res_ok = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=repo_dir, runner=same_project_runner, which=lambda _n: "/usr/bin/docker")
         self.assertFalse(any("collision" in b.lower() for b in res_ok["blockers"]), res_ok["blockers"])
+
+        # Fail-closed on docker ps / network inspect errors, timeouts, and malformed output (zero stderr secret leak!)
+        secret_stderr = "permission denied token=LEAK_DOCKER_ERR_999"
+        for label, bad_runner in (
+            (
+                "ps_exit_1",
+                lambda argv, **_kw: _fake_cp(1, "", secret_stderr) if argv[:3] == ["docker", "ps", "-a"] else (_fake_cp(1, "", "no such network") if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+            (
+                "ps_timeout",
+                lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 10)) if argv[:3] == ["docker", "ps", "-a"] else (_fake_cp(1, "", "no such network") if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+            (
+                "ps_invalid_json",
+                lambda argv, **_kw: _fake_cp(0, "not-json\n") if argv[:3] == ["docker", "ps", "-a"] else (_fake_cp(1, "", "no such network") if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+            (
+                "net_exit_1",
+                lambda argv, **_kw: _fake_cp(0, "") if argv[:3] == ["docker", "ps", "-a"] else (_fake_cp(1, "", secret_stderr) if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+            (
+                "net_timeout",
+                lambda argv, **_kw: _fake_cp(0, "") if argv[:3] == ["docker", "ps", "-a"] else ((_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 10)) if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+            (
+                "net_invalid_stdout",
+                lambda argv, **_kw: _fake_cp(0, "") if argv[:3] == ["docker", "ps", "-a"] else (_fake_cp(0, "27.0.0\n") if argv[:3] == ["docker", "network", "inspect"] else _fake_cp(0, "")),
+            ),
+        ):
+            r_err = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=repo_dir, runner=bad_runner, which=lambda _n: "/usr/bin/docker")
+            self.assertFalse(r_err["ready"], f"{label} must fail closed")
+            self.assertTrue(any("unable to verify" in b.lower() for b in r_err["blockers"]), (label, r_err["blockers"]))
+            self.assertNotIn("LEAK_DOCKER_ERR_999", "\n".join(r_err["blockers"]), label)
+
+        # Clean host where networks simply do not exist yet ("no such network") passes cleanly
+        def clean_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: network media-net not found")
+            return _fake_cp(0, "")
+
+        r_clean = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=repo_dir, runner=clean_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(any("collision" in b.lower() or "unable to verify" in b.lower() for b in r_clean["blockers"]), r_clean["blockers"])
+
+    def test_doctor_and_readiness_detect_active_host_port_conflicts_only(self) -> None:
+        self._install_clean(profiles=["media-management"])
+        # Active collision RADARR_PORT=SONARR_PORT=18989 fails closed with zero HTTP probes to 18989
+        self.env_out.write_text(
+            self.env_out.read_text(encoding="utf-8") + "\nRADARR_PORT=18989\nSONARR_PORT=18989\nPROWLARR_PORT=18989\n",
+            encoding="utf-8",
+        )
+        seen_urls: list[str] = []
+
+        class _CapHttp:
+            def request_raw(self, _method, url, **_kw):
+                seen_urls.append(url)
+                return (200, "text/plain", "Healthy", None) if "/health" in url else (200, "application/json", '{"status":"OK"}', None)
+
+            def request(self, _method, url, **_kw):
+                seen_urls.append(url)
+                return 200, {}, None
+
+        def ok_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: no such network")
+            if "ps" in argv and "--format" in argv:
+                return _fake_cp(0, json.dumps([
+                    {"Service": "jellyfin", "State": "running", "Health": "healthy"},
+                    {"Service": "radarr", "State": "running", "Health": "healthy"},
+                    {"Service": "sonarr", "State": "running", "Health": "healthy"},
+                    {"Service": "bazarr", "State": "running", "Health": "healthy"},
+                ]))
+            return _fake_cp(0, "")
+
+        rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=ok_runner, which=lambda _n: "/usr/bin/docker",
+            http_client=_CapHttp(),
+        )
+        self.assertEqual(rep["install_state"], "unhealthy")
+        self.assertEqual(rep["exit_code"], doctor.EXIT_UNHEALTHY)
+        self.assertTrue(any("18989" in i and "radarr" in i and "sonarr" in i for i in rep["issues"]), rep["issues"])
+        # Inactive profile prowlarr (usenet not enabled) must NOT appear in conflict message
+        self.assertFalse(any("prowlarr" in i for i in rep["issues"]), rep["issues"])
+        self.assertFalse(any(":18989/" in u for u in seen_urls), seen_urls)
+
+        # Resolve conflict by changing SONARR_PORT; inactive PROWLARR_PORT matching RADARR_PORT=18989 must PASS!
+        seen_urls.clear()
+        self.env_out.write_text(
+            self.env_out.read_text(encoding="utf-8").replace("SONARR_PORT=18989", "SONARR_PORT=22989"),
+            encoding="utf-8",
+        )
+        rep_ok = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=ok_runner, which=lambda _n: "/usr/bin/docker",
+            http_client=_CapHttp(),
+        )
+        self.assertEqual(rep_ok["install_state"], "healthy", rep_ok["issues"])
+        self.assertTrue(any(":18989/ping" in u for u in seen_urls), seen_urls)
+        self.assertTrue(any(":22989/ping" in u for u in seen_urls), seen_urls)
 
 
 if __name__ == "__main__":

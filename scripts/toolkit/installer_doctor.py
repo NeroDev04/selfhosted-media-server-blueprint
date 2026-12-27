@@ -400,12 +400,31 @@ def run_doctor(
     # Local-only HTTP checks for running known services (never arbitrary external URLs)
     http_checks: list[dict[str, Any]] = []
     running_svcs = {s["service"] for s in services_report if s["state"] == "running"}
+    # Validate active host ports and detect duplicate assignments strictly from .env (no shell widening)
+    conflicting_ports: set[int] = set()
+    active_port_keys = ic.active_host_port_keys(selected_profiles, schema)
+    doctor_port_map: dict[str, int] = {}
+    for pk in sorted(active_port_keys):
+        env_key, def_p = ic.HOST_PORT_ENV_SPECS[pk]
+        p_val, p_err = _resolve_doctor_port(env_map, env_key, def_p)
+        if p_val is not None and not p_err:
+            doctor_port_map[pk] = p_val
+    port_counts: dict[int, int] = {}
+    for _p in doctor_port_map.values():
+        port_counts[_p] = port_counts.get(_p, 0) + 1
+    for _p, _cnt in port_counts.items():
+        if _cnt > 1:
+            conflicting_ports.add(_p)
+    for _conflict_msg in ic.find_host_port_conflicts(doctor_port_map, active_services=active_port_keys):
+        if _conflict_msg not in issues:
+            issues.append(_conflict_msg)
+
     jf_url = ""
     if is_loopback and "jellyfin" in running_svcs:
         jf_port, jf_port_err = _resolve_doctor_port(env_map, "JELLYFIN_PORT", 8096)
         if jf_port_err:
             issues.append(f"Invalid port configuration for jellyfin: {jf_port_err}")
-        else:
+        elif jf_port not in conflicting_ports:
             jf_url = f"http://{probe_host}:{jf_port}"
 
     hc_result = healthcheck.run_healthcheck(
@@ -447,6 +466,8 @@ def run_doctor(
             port, port_err = _resolve_doctor_port(env_map, port_key, def_port)
             if port_err:
                 issues.append(f"Invalid port configuration for {svc}: {port_err}")
+                continue
+            if port in conflicting_ports:
                 continue
             url = f"http://{probe_host}:{port}{path}"
             if hasattr(client, "request_raw"):

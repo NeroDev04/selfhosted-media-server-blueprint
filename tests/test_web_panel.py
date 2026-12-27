@@ -366,6 +366,10 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
 
         def fake_runner(argv, **_kw):
             self.compose_calls.append(list(argv))
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(args=argv, returncode=1, stdout="", stderr="Error response from daemon: no such network")
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="27.0.0\n", stderr="")
 
         self.state = web_panel.PanelState(
@@ -1021,6 +1025,32 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     self.assertEqual(len(rad_state["posts"]), rad_posts_before)
                     self.assertEqual(len(pro_state["posts"]), pro_posts_before)
                     self.assertEqual(env_file.read_bytes(), orig_env_bytes)
+
+                    # Duplicate host ports in .env fail closed (HTTP 400 DE/EN, zero nonce, zero upstream POSTs)
+                    env_file.write_text(
+                        env_file.read_text(encoding="utf-8") + "\nRADARR_PORT=18989\nSONARR_PORT=18989\n",
+                        encoding="utf-8",
+                    )
+                    rad_posts_c = len(rad_state["posts"])
+                    pro_posts_c = len(pro_state["posts"])
+                    st_dup, _, raw_dup = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "lang": "de"}, sess_a)
+                    self.assertEqual(st_dup, 400, raw_dup)
+                    dup_obj = json.loads(raw_dup)
+                    self.assertIn("Host port conflict", dup_obj["error_i18n"]["en"])
+                    self.assertIn("Host-Port-Konflikt", dup_obj["error_i18n"]["de"])
+                    self.assertNotIn("nonce", dup_obj)
+                    self.assertEqual(len(rad_state["posts"]), rad_posts_c)
+                    self.assertEqual(len(pro_state["posts"]), pro_posts_c)
+
+                    # Restore unique ports and verify unexpected XML root tag marker never leaks into Web response
+                    env_file.write_bytes(orig_env_bytes)
+                    marker_xml = "WEB_ROOT_TAG_MARKER_777"
+                    (cfg_dir / "radarr" / "config.xml").write_text(f"<{marker_xml}><ApiKey>SYNTH_INNER_888</ApiKey></{marker_xml}>", encoding="utf-8")
+                    st_mk, _, raw_mk = self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "discover_keys": True, "lang": "de"}, sess_a)
+                    self.assertEqual(st_mk, 200, raw_mk)
+                    mk_txt = raw_mk.decode("utf-8")
+                    self.assertNotIn(marker_xml, mk_txt)
+                    self.assertNotIn("SYNTH_INNER_888", mk_txt)
                 finally:
                     p_srv.shutdown()
                     p_srv.server_close()

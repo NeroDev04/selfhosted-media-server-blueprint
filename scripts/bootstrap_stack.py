@@ -305,39 +305,67 @@ def _open_nofollow_regular(config_dir: Path, subdir: str, filename: str, *, max_
                     pass
 
 
-def _extract_xml_apikey(raw: bytes) -> tuple[str, str]:
-    """Parse *arr config.xml safely (reject DTD/external entities)."""
+_PARSE_ERROR_MESSAGES: dict[str, str] = {
+    "xml_dtd_forbidden": "XML DTD or ENTITY declarations are forbidden",
+    "xml_invalid_encoding": "invalid XML encoding",
+    "xml_invalid_syntax": "invalid XML syntax",
+    "xml_unexpected_root": "unexpected XML root tag",
+    "xml_missing_apikey": "missing <ApiKey>",
+    "xml_invalid_format": "API key format rejected",
+    "sab_invalid_encoding": "invalid UTF-8 in sabnzbd.ini",
+    "sab_missing_apikey": "missing api_key",
+    "sab_invalid_format": "SABnzbd API key format rejected",
+}
+
+
+def _extract_xml_apikey_code(raw: bytes) -> tuple[str, str]:
+    """Parse *arr config.xml safely (reject DTD/external entities) returning a closed error code."""
     if UNSAFE_XML_DTD_RE.search(raw):
-        return "", "XML DTD or ENTITY declarations are forbidden"
-    try:
-        text = raw.decode("utf-8")
-        root = ET.fromstring(text)
-    except (UnicodeDecodeError, ET.ParseError) as exc:
-        return "", f"invalid XML ({type(exc).__name__})"
-    if root.tag != "Config":
-        return "", f"unexpected XML root tag <{root.tag}>"
-    node = root.find("ApiKey")
-    val = (node.text or "").strip() if node is not None else ""
-    if not val:
-        return "", "missing <ApiKey>"
-    if not VALID_API_KEY_RE.fullmatch(val):
-        return "", "API key format rejected"
-    return val, ""
-
-
-def _extract_sab_apikey(raw: bytes) -> tuple[str, str]:
-    """Parse api_key from sabnzbd.ini safely."""
+        return "", "xml_dtd_forbidden"
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return "", "invalid UTF-8 in sabnzbd.ini"
+        return "", "xml_invalid_encoding"
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return "", "xml_invalid_syntax"
+    if root.tag != "Config":
+        return "", "xml_unexpected_root"
+    node = root.find("ApiKey")
+    val = (node.text or "").strip() if node is not None else ""
+    if not val:
+        return "", "xml_missing_apikey"
+    if not VALID_API_KEY_RE.fullmatch(val):
+        return "", "xml_invalid_format"
+    return val, ""
+
+
+def _extract_sab_apikey_code(raw: bytes) -> tuple[str, str]:
+    """Parse api_key from sabnzbd.ini safely returning a closed error code."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", "sab_invalid_encoding"
     m = re.search(r"^\s*api_key\s*=\s*([^\s]+)\s*$", text, re.MULTILINE)
     if not m:
-        return "", "missing api_key"
+        return "", "sab_missing_apikey"
     val = m.group(1).strip().strip('"').strip("'")
     if not VALID_API_KEY_RE.fullmatch(val):
-        return "", "SABnzbd API key format rejected"
+        return "", "sab_invalid_format"
     return val, ""
+
+
+def _extract_xml_apikey(raw: bytes) -> tuple[str, str]:
+    """Parse *arr config.xml safely returning (value, fixed static error message)."""
+    val, code = _extract_xml_apikey_code(raw)
+    return val, _PARSE_ERROR_MESSAGES[code] if code else ""
+
+
+def _extract_sab_apikey(raw: bytes) -> tuple[str, str]:
+    """Parse api_key from sabnzbd.ini safely returning (value, fixed static error message)."""
+    val, code = _extract_sab_apikey_code(raw)
+    return val, _PARSE_ERROR_MESSAGES[code] if code else ""
 
 
 def discover_local_api_keys(
@@ -373,9 +401,9 @@ def discover_local_api_keys(
             continue
         if raw is None:
             continue
-        val, parse_err = _extract_xml_apikey(raw) if kind == "xml" else _extract_sab_apikey(raw)
-        if parse_err:
-            warnings.append(f"{subdir}/{filename}: {parse_err}")
+        val, err_code = _extract_xml_apikey_code(raw) if kind == "xml" else _extract_sab_apikey_code(raw)
+        if err_code:
+            warnings.append(f"{subdir}/{filename}: {_PARSE_ERROR_MESSAGES.get(err_code, 'invalid config format')}")
             continue
         discovered[env_key] = val
         discovered_names.append(env_key)
@@ -907,6 +935,15 @@ def run_bootstrap(
             if isinstance(port_v, bool) or not isinstance(port_v, int) or not (1 <= port_v <= 65535):
                 raise ValueError(f"Invalid port value for {svc_k}.")
             ports[svc_k] = port_v
+    if use_loopback:
+        conflict_scope = (selected_services & set(DEFAULT_SERVICE_PORTS)) if selected_services is not None else set(DEFAULT_SERVICE_PORTS)
+        port_conflicts = ic.find_host_port_conflicts(
+            ports,
+            active_services=conflict_scope,
+            port_env_keys=PORT_ENV_KEYS,
+        )
+        if port_conflicts:
+            raise ValueError("; ".join(port_conflicts))
     timeout_val = max(1.0, min(float(http_timeout), 15.0))
 
     def _val(key: str) -> str:
@@ -1152,6 +1189,24 @@ def _localize_note(text: str, lang: str) -> str:
         r"Key-Discovery angefordert, aber kein CONFIG_DIR angegeben.",
         out,
     )
+    parse_replacements = (
+        ("XML DTD or ENTITY declarations are forbidden", "XML-DTD- oder ENTITY-Deklarationen sind verboten"),
+        ("invalid XML encoding", "ungültige XML-Zeichenkodierung"),
+        ("invalid XML syntax", "ungültige XML-Syntax"),
+        ("unexpected XML root tag", "unerwartetes XML-Root-Tag"),
+        ("missing <ApiKey>", "<ApiKey> fehlt"),
+        ("API key format rejected", "API-Key-Format abgelehnt"),
+        ("invalid UTF-8 in sabnzbd.ini", "ungültiges UTF-8 in sabnzbd.ini"),
+        ("missing api_key", "api_key fehlt"),
+        ("SABnzbd API key format rejected", "SABnzbd-API-Key-Format abgelehnt"),
+    )
+    for src, dst in parse_replacements:
+        out = out.replace(src, dst)
+    out = re.sub(
+        r"Host port conflict on port (\d+): shared by ([^()]+) \(([^)]+)\)\. Assign a unique host port to each selected service \(internal container ports stay unchanged\)\.",
+        r"Host-Port-Konflikt auf Port \1: doppelt belegt durch \2 (\3). Jeder ausgewählte Dienst benötigt einen eindeutigen Host-Port (interne Container-Ports bleiben unverändert).",
+        out,
+    )
     return out
 
 
@@ -1279,7 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         err = sanitize_text(str(exc))
         if args.human and not args.json:
-            print(err, file=sys.stderr)
+            print(_localize_note(err, lang), file=sys.stderr)
         else:
             print(json.dumps({"ok": False, "dry_run": not apply_mode, "error": err}, indent=2))
         return 2

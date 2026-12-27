@@ -689,6 +689,10 @@ class InstallerOptionalStartTests(unittest.TestCase):
 
         def ok_runner(cmd, **_kw):
             captured.append(list(cmd))
+            if cmd[:3] == ["docker", "ps", "-a"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "Error response from daemon: network not found")
             return subprocess.CompletedProcess(cmd, 0, "ok", "")
 
         st_ok = ic.start_stack(
@@ -718,6 +722,10 @@ class InstallerOptionalStartTests(unittest.TestCase):
         def fail_up_runner(cmd, **_kw):
             if cmd[-2:] == ["up", "-d"]:
                 return subprocess.CompletedProcess(cmd, 1, "", long_pull_prefix + "boom api_key=SECRET_XYZ99")
+            if cmd[:3] == ["docker", "ps", "-a"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "Error response from daemon: no such network")
             return subprocess.CompletedProcess(cmd, 0, "27.0", "")
 
         st_fail = ic.start_stack(

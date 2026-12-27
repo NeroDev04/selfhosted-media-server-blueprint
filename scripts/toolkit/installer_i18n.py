@@ -145,6 +145,34 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"Ausgewählten Stack nach Prüfung manuell starten: \1",
     ),
     (
+        re.compile(r"^Host port conflict on port (\d+): shared by ([^()]+) \(([^)]+)\)\. Assign a unique host port to each selected service \(internal container ports stay unchanged\)\.$"),
+        r"Host-Port-Konflikt auf Port \1: doppelt belegt durch \2 (\3). Jeder ausgewählte Dienst benötigt einen eindeutigen Host-Port (interne Container-Ports bleiben unverändert).",
+    ),
+    (
+        re.compile(r"^Invalid port value for ([A-Z0-9_]+)\.$"),
+        r"Ungültiger Portwert für \1.",
+    ),
+    (
+        re.compile(r"^Port out of range for ([A-Z0-9_]+) \(must be 1\.\.65535\)\.$"),
+        r"Port außerhalb des zulässigen Bereichs für \1 (1..65535).",
+    ),
+    (
+        re.compile(r"^Fixed container name collision: '([^']+)' already exists under project '([^']+)' \(expected '([^']+)'\)\. Stop/remove the conflicting stack or run on an isolated host/daemon\.$"),
+        r"Feste Containernamen-Kollision: '\1' existiert bereits unter Projekt '\2' (erwartet '\3'). Konflikt-Stack stoppen/entfernen oder auf isoliertem Host/Daemon betreiben.",
+    ),
+    (
+        re.compile(r"^Fixed network name collision: '([^']+)' already exists under project '([^']+)' \(expected '([^']+)'\)\. Stop/remove the conflicting stack or run on an isolated host/daemon\.$"),
+        r"Feste Netznamen-Kollision: '\1' existiert bereits unter Projekt '\2' (erwartet '\3'). Konflikt-Stack stoppen/entfernen oder auf isoliertem Host/Daemon betreiben.",
+    ),
+    (
+        re.compile(r"^Unable to verify fixed container name collisions \((.+)\)\.$"),
+        r"Feste Containernamen-Kollisionen nicht prüfbar (\1).",
+    ),
+    (
+        re.compile(r"^Unable to verify fixed network name collision for '([^']+)' \((.+)\)\.$"),
+        r"Feste Netznamen-Kollision für '\1' nicht prüfbar (\2).",
+    ),
+    (
         re.compile(r"^Option '([^']+)' requires profile '([^']+)'\.$"),
         r"Option '\1' benötigt Profil '\2'.",
     ),

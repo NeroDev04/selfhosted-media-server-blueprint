@@ -1267,7 +1267,14 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     try:
                         ports = bootstrap_stack.resolve_service_ports(env_map)
                     except ValueError as exc:
-                        return None, (400, {"error": _redact_text(str(exc), state.repo_root)})
+                        err_en = _redact_text(str(exc), state.repo_root)
+                        return None, (
+                            400,
+                            {
+                                "error": err_en,
+                                "error_i18n": {"en": err_en, "de": i18n.localize_message(err_en, "de", schema=state.schema)},
+                            },
+                        )
                     if state.state_output_path.is_symlink():
                         return None, (
                             409,
@@ -1303,6 +1310,25 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         profiles = state_profiles
                     else:
                         profiles = set(clean_cfg.get("profiles") or [])
+
+                    active_bs_svcs = (bootstrap_stack._selected_services_from_profiles(profiles) or set()) & set(bootstrap_stack.DEFAULT_SERVICE_PORTS)
+                    port_conflicts = ic.find_host_port_conflicts(
+                        ports,
+                        active_services=active_bs_svcs,
+                        port_env_keys=bootstrap_stack.PORT_ENV_KEYS,
+                    )
+                    if port_conflicts:
+                        en_msg = "; ".join(port_conflicts)
+                        de_msg = "; ".join(bootstrap_stack._localize_note(c, "de") for c in port_conflicts)
+                        return None, (
+                            400,
+                            {
+                                "error": en_msg,
+                                "error_i18n": {"en": en_msg, "de": de_msg},
+                                "conflicts": port_conflicts,
+                                "hint": de_msg if lang == "de" else en_msg,
+                            },
+                        )
 
                     cfg_dir: Path | None = None
                     secret_vals = [

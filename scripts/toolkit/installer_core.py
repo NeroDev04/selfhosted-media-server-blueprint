@@ -1292,6 +1292,72 @@ def _normalize_compose_project_name(raw: str) -> str:
     return re.sub(r"[^a-z0-9_-]", "", (raw or "").strip().lower())
 
 
+HOST_PORT_ENV_SPECS: dict[str, tuple[str, int]] = {
+    "jellyfin": ("JELLYFIN_PORT", 8096),
+    "sabnzbd": ("SABNZBD_PORT", 8080),
+    "prowlarr": ("PROWLARR_PORT", 9696),
+    "radarr": ("RADARR_PORT", 7878),
+    "sonarr": ("SONARR_PORT", 8989),
+    "bazarr": ("BAZARR_PORT", 6767),
+    "seerr": ("SEERR_PORT", 5055),
+    "maintainerr": ("MAINTAINERR_PORT", 6246),
+    "beszel": ("BESZEL_PORT", 8090),
+    "dozzle": ("DOZZLE_PORT", 8888),
+    "caddy_http": ("PROXY_HTTP_PORT", 8088),
+    "caddy_https": ("PROXY_HTTPS_PORT", 8448),
+    "code-server": ("CODE_SERVER_PORT", 8443),
+}
+
+
+def active_host_port_keys(profiles: set[str], schema: dict[str, Any] | None = None) -> set[str]:
+    """Return HOST_PORT_ENV_SPECS keys belonging to core Jellyfin + selected profiles."""
+    sch = schema if schema is not None else load_schema()
+    active_svcs: set[str] = {"jellyfin"}
+    for prof_entry in sch.get("profiles", []):
+        if prof_entry.get("id") in profiles:
+            active_svcs.update(str(s) for s in (prof_entry.get("services") or []))
+    keys: set[str] = {"jellyfin"}
+    for k in HOST_PORT_ENV_SPECS:
+        if k in active_svcs:
+            keys.add(k)
+    if "caddy" in active_svcs:
+        keys.update({"caddy_http", "caddy_https"})
+    return keys
+
+
+def find_host_port_conflicts(
+    ports_by_service: dict[str, int],
+    *,
+    active_services: set[str] | None = None,
+    port_env_keys: dict[str, str] | None = None,
+) -> list[str]:
+    """Detect duplicate host ports strictly across active/selected services."""
+    key_map = port_env_keys if port_env_keys is not None else {k: v[0] for k, v in HOST_PORT_ENV_SPECS.items()}
+    by_port: dict[int, list[str]] = {}
+    for svc, port in sorted(ports_by_service.items()):
+        if active_services is not None and svc not in active_services:
+            continue
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            continue
+        by_port.setdefault(port, []).append(svc)
+    conflicts: list[str] = []
+    for port in sorted(by_port):
+        svcs = by_port[port]
+        if len(svcs) > 1:
+            names = ", ".join(svcs)
+            env_keys = ", ".join(key_map.get(s, s.upper() + "_PORT") for s in svcs)
+            conflicts.append(
+                f"Host port conflict on port {port}: shared by {names} ({env_keys}). "
+                "Assign a unique host port to each selected service (internal container ports stay unchanged)."
+            )
+    return conflicts
+
+
+def _is_network_not_found_stderr(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return ("no such network" in low) or ("network" in low and "not found" in low)
+
+
 def _detect_compose_name_collisions(
     *,
     plan: dict[str, Any],
@@ -1299,11 +1365,15 @@ def _detect_compose_name_collisions(
     repo_root: Path,
     runner: Any,
 ) -> list[str]:
-    """Fail-closed read-only check for fixed container/network names owned by another Compose project."""
+    """Fail-closed read-only check for fixed container/network names owned by another Compose project.
+
+    Every verification error (non-zero exit, timeout, OSError, malformed JSON/output)
+    returns a static sanitized blocker without echoing raw stderr or secrets.
+    """
     proj_raw = (env_map.get("COMPOSE_PROJECT_NAME") or os.getenv("COMPOSE_PROJECT_NAME") or repo_root.name).strip()
     current_project = _normalize_compose_project_name(proj_raw)
     if not current_project:
-        return []
+        return ["Unable to verify fixed container/network name collisions (Compose project name is empty)."]
     schema = load_schema()
     selected_profiles = set(plan.get("profiles", []))
     expected_containers: set[str] = {"jellyfin"}
@@ -1312,7 +1382,7 @@ def _detect_compose_name_collisions(
             expected_containers.update(str(s) for s in (prof_entry.get("services") or []))
 
     blockers: list[str] = []
-    # 1. Fixed container_name collisions
+    # 1. Fixed container_name collisions (fail-closed on non-zero exit, timeout, or invalid JSON)
     try:
         cp_ps = runner(
             ["docker", "ps", "-a", "--format", "{{json .}}"],
@@ -1321,17 +1391,27 @@ def _detect_compose_name_collisions(
             timeout=10,
             check=False,
         )
-        if cp_ps.returncode == 0 and (cp_ps.stdout or "").strip():
-            for line in cp_ps.stdout.splitlines():
+    except (OSError, subprocess.SubprocessError):
+        blockers.append("Unable to verify fixed container name collisions (docker ps failed or timed out).")
+    else:
+        if cp_ps.returncode != 0:
+            blockers.append("Unable to verify fixed container name collisions (docker ps exited non-zero; check daemon permissions).")
+        else:
+            for line in (cp_ps.stdout or "").splitlines():
                 line = line.strip()
-                if not line.startswith("{"):
+                if not line:
                     continue
+                if not line.startswith("{"):
+                    blockers.append("Unable to verify fixed container name collisions (unexpected docker ps output).")
+                    break
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
-                    continue
+                    blockers.append("Unable to verify fixed container name collisions (unexpected docker ps output).")
+                    break
                 if not isinstance(obj, dict):
-                    continue
+                    blockers.append("Unable to verify fixed container name collisions (unexpected docker ps output).")
+                    break
                 cname = str(obj.get("Names") or obj.get("Name") or "").lstrip("/").strip()
                 if cname not in expected_containers:
                     continue
@@ -1351,8 +1431,6 @@ def _detect_compose_name_collisions(
                         f"Fixed container name collision: '{cname}' already exists under project '{owner_desc}' "
                         f"(expected '{current_project}'). Stop/remove the conflicting stack or run on an isolated host/daemon."
                     )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
     # 2. Fixed network name collisions (media-net / socket-proxy-net)
     needed_nets = ["media-net"]
@@ -1367,30 +1445,48 @@ def _detect_compose_name_collisions(
                 timeout=10,
                 check=False,
             )
-            if cp_net.returncode == 0:
-                out = (cp_net.stdout or "").strip()
-                if out == "null":
-                    labels_obj: dict[str, Any] = {}
-                elif out.startswith("{") and out.endswith("}"):
-                    try:
-                        parsed_labels = json.loads(out)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(parsed_labels, dict):
-                        continue
-                    labels_obj = parsed_labels
-                else:
-                    # Non-JSON output (e.g. minimal fake runner in unit tests) — do not misclassify as collision
-                    continue
-                net_owner = str(labels_obj.get("com.docker.compose.project") or "").strip()
-                if _normalize_compose_project_name(net_owner) != current_project:
-                    owner_desc = net_owner or "non-compose/unknown"
-                    blockers.append(
-                        f"Fixed network name collision: '{net_name}' already exists under project '{owner_desc}' "
-                        f"(expected '{current_project}'). Stop/remove the conflicting stack or run on an isolated host/daemon."
-                    )
         except (OSError, subprocess.SubprocessError):
-            pass
+            blockers.append(
+                f"Unable to verify fixed network name collision for '{net_name}' (docker network inspect failed or timed out)."
+            )
+            continue
+        if cp_net.returncode != 0:
+            if _is_network_not_found_stderr(cp_net.stderr or ""):
+                # Network does not exist yet on a clean host — safe.
+                continue
+            blockers.append(
+                f"Unable to verify fixed network name collision for '{net_name}' (docker network inspect exited non-zero; check daemon permissions)."
+            )
+            continue
+        out = (cp_net.stdout or "").strip()
+        if out == "null":
+            labels_obj: dict[str, Any] = {}
+        elif out.startswith("{") and out.endswith("}"):
+            try:
+                parsed_labels = json.loads(out)
+            except json.JSONDecodeError:
+                blockers.append(
+                    f"Unable to verify fixed network name collision for '{net_name}' (unexpected docker network inspect output)."
+                )
+                continue
+            if not isinstance(parsed_labels, dict):
+                blockers.append(
+                    f"Unable to verify fixed network name collision for '{net_name}' (unexpected docker network inspect output)."
+                )
+                continue
+            labels_obj = parsed_labels
+        else:
+            blockers.append(
+                f"Unable to verify fixed network name collision for '{net_name}' (unexpected docker network inspect output)."
+            )
+            continue
+        net_owner = str(labels_obj.get("com.docker.compose.project") or "").strip()
+        if _normalize_compose_project_name(net_owner) != current_project:
+            owner_desc = net_owner or "non-compose/unknown"
+            blockers.append(
+                f"Fixed network name collision: '{net_name}' already exists under project '{owner_desc}' "
+                f"(expected '{current_project}'). Stop/remove the conflicting stack or run on an isolated host/daemon."
+            )
 
     return blockers
 
@@ -1469,6 +1565,26 @@ def check_start_readiness(
 
     if ("monitoring" in profiles or "updates" in profiles or "autoheal" in profiles) and not env_map.get("DOCKER_GID", "").strip():
         warnings.append("DOCKER_GID is empty; socket-proxy and autoheal fall back to 65534:65534 and may not access /var/run/docker.sock.")
+
+    # Validate host ports and detect duplicate host-port assignments strictly across active services (.env only)
+    active_port_keys = active_host_port_keys(profiles)
+    resolved_host_ports: dict[str, int] = {}
+    for pk in sorted(active_port_keys):
+        env_key, default_port = HOST_PORT_ENV_SPECS[pk]
+        raw_p = str(env_map.get(env_key) or "").strip()
+        if not raw_p:
+            resolved_host_ports[pk] = default_port
+            continue
+        try:
+            resolved_host_ports[pk] = parse_validated_port(raw_p, env_key)
+        except ValueError as exc:
+            blockers.append(str(exc))
+    blockers.extend(
+        find_host_port_conflicts(
+            resolved_host_ports,
+            active_services=active_port_keys,
+        )
+    )
 
     # Nested mountpoint check (always required because /data is mounted read-only in core Jellyfin)
     data_root_raw = env_map.get("DATA_ROOT", "./runtime/data").strip() or "./runtime/data"

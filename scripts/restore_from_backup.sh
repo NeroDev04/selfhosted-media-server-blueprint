@@ -125,8 +125,11 @@ with tarfile.open(archive_path, "r:gz") as tf:
         raise SystemExit("ERROR: docker-compose.yml missing from archive.")
 
     snaps = [
-        n for n in file_names
-        if n.startswith("sqlite_snapshots/") and n.endswith((".db", ".sqlite", ".sqlite3"))
+        m.name for m in members
+        if m.isfile()
+        and m.size > 0
+        and posixpath.normpath(m.name).startswith("sqlite_snapshots/")
+        and posixpath.normpath(m.name).endswith((".db", ".sqlite", ".sqlite3"))
     ]
     if len(snaps) < min_dbs_raw:
         raise SystemExit(f"ERROR: Expected >= {min_dbs_raw} SQLite snapshot(s), found {len(snaps)}.")
@@ -161,6 +164,8 @@ if os.path.isdir(snap_root):
                 continue
             path = os.path.join(root, name)
             rel = os.path.relpath(path, snap_root)
+            if os.path.getsize(path) == 0:
+                raise RuntimeError(f"{rel}: empty SQLite snapshot file")
             conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
             try:
                 row = conn.execute("PRAGMA quick_check").fetchone()

@@ -309,6 +309,30 @@ th { color: var(--muted); font-weight: 600; }
 
 .roadmap-list, .steps-list { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 0.9rem; }
 
+.apply-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+  margin-top: 10px;
+}
+.apply-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--surface-2);
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+.apply-box h4 { margin: 0; font-size: 0.96rem; }
+.apply-box p { margin: 0; }
+.confirm-box {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
 @media (max-width: 860px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--border); }

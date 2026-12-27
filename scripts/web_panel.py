@@ -15,13 +15,18 @@ Security guarantees (Phase 1 — read-only / plan-only):
   - Strict CSP (no ``unsafe-inline``, no external CDNs), payload size limit
     (64 KiB), JSON content-type enforcement, exact static-file allowlist, and
     sanitized responses/logs (zero secret values or private absolute host paths).
-  - ZERO mutating routes: no apply, start, stop, delete, update, shell, or raw
-    Docker socket access.
+  - Default mode is strictly read-only / plan-only (zero mutating routes).
+  - Optional ``--enable-apply`` (CLI-only, loopback-only, never toggleable via HTTP)
+    unlocks two-step, single-use-nonce, ``plan_sha256``-bound Apply and separate
+    readiness-gated Start strictly for server-fixed project/env/state/config roots
+    (no host-setup script execution, no stop/down/prune/update/bootstrap-apply/shell,
+    no raw Docker socket inside web containers).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +35,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -50,11 +57,21 @@ STATIC_DIR = SCRIPTS_DIR / "web_panel_static"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 MAX_REQUEST_BYTES = 64 * 1024
 SESSION_TTL_SEC = 8 * 3600
+NONCE_TTL_SEC = 180.0
 LOGIN_MAX_FAILURES = 10
 LOGIN_WINDOW_SEC = 60.0
 MIN_TOKEN_LEN = 16
 SESSION_COOKIE_NAME = "bp_panel_session"
 MODE_LABEL = "read_only_plan_only"
+MODE_APPLY_LABEL = "authorized_local_apply"
+AUTHORIZED_PATH_FIELDS: tuple[str, ...] = (
+    "config_dir",
+    "data_root",
+    "media_dir",
+    "transcode_dir",
+    "backup_dir",
+    "mirror_dir",
+)
 
 STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -82,21 +99,68 @@ SECURITY_HEADERS: dict[str, str] = {
 
 ROADMAP_ITEMS: tuple[dict[str, str], ...] = (
     {
-        "id": "phase2_apply_start",
-        "en": "Locally authorized apply & readiness-gated stack start (explicit confirmations, separate from this read-only preview).",
-        "de": "Lokal autorisiertes Anwenden & readiness-geprüfter Stack-Start (explizite Bestätigungen, getrennt von dieser Read-only-Vorschau).",
+        "id": "stage3_apply_start",
+        "en": "Authorized local Apply & Start: opt-in via `--enable-apply` CLI flag (default stays read-only/plan-only; zero raw Docker socket).",
+        "de": "Autorisiertes lokales Apply & Start: nur per `--enable-apply` CLI-Flag (Standard bleibt Read-only/Plan-only; kein roher Docker-Socket).",
     },
     {
         "id": "phase2_api_linking",
-        "en": "Optional local API wiring via the existing scripts/bootstrap_stack.py helper (dry-run preview first, zero secret echoing).",
-        "de": "Optionale lokale API-Verdrahtung über das bestehende scripts/bootstrap_stack.py (zuerst Dry-run-Vorschau, keine Secret-Ausgabe).",
+        "en": "Planned (#4): Web preview & explicit apply gate for scripts/bootstrap_stack.py v2 (not active yet).",
+        "de": "Geplant (#4): Web-Vorschau & explizites Apply-Gate für scripts/bootstrap_stack.py v2 (noch nicht aktiv).",
     },
     {
         "id": "phase3_ops",
-        "en": "Future read-only health/backup digest views without exposing raw Docker socket access.",
-        "de": "Künftige Read-only-Übersichten für Gesundheit/Backups ohne direkten Docker-Socket-Zugriff.",
+        "en": "Planned (#5, #6, #8): Controlled updates, mount-outage scan guard, synthetic screenshots & ARM64 CI matrix.",
+        "de": "Geplant (#5, #6, #8): Kontrollierte Updates, Mount-Ausfall-Schutz, synthetische Screenshots & ARM64-CI-Matrix.",
     },
 )
+
+
+def _config_sha256(cfg: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _validate_paths_within_root(
+    cfg: dict[str, Any],
+    *,
+    repo_root: Path,
+    authorized_root: Path,
+) -> list[str]:
+    """Ensure every configured base storage path stays strictly inside the server-fixed root and free of symlinks."""
+    errors: list[str] = []
+    auth_resolved = authorized_root.resolve(strict=False)
+    if authorized_root.is_symlink():
+        return ["Authorized storage root is a symlink (refused)."]
+    base = cfg.get("base") or {}
+    for field in AUTHORIZED_PATH_FIELDS:
+        raw = str(base.get(field) or "").strip()
+        if not raw:
+            continue
+        if "\x00" in raw or ".." in Path(raw).parts:
+            errors.append(f"Path '{field}' contains invalid traversal segment or null byte.")
+            continue
+        p = Path(raw)
+        candidate = p if p.is_absolute() else (repo_root / p)
+        # Reject any symlink along existing components inside/at candidate
+        if candidate.is_symlink():
+            errors.append(f"Path '{field}' must not be a symlink.")
+            continue
+        try:
+            rel = candidate.resolve(strict=False).relative_to(auth_resolved)
+            _ = rel
+        except ValueError:
+            errors.append(f"Path '{field}' must reside strictly inside the server-authorized storage root.")
+            continue
+        # Walk existing intermediate components from authorized_root down to candidate
+        cur = auth_resolved
+        for part in candidate.relative_to(candidate.anchor if candidate.is_absolute() else Path(".")).parts if not candidate.is_absolute() else candidate.parts[len(auth_resolved.parts):]:
+            if not candidate.is_absolute():
+                break
+            cur = cur / part
+            if cur.is_symlink():
+                errors.append(f"Path '{field}' traverses a symlink component.")
+                break
+    return errors
 
 
 def _redact_text(text: str, repo_root: Path = REPO_ROOT) -> str:
@@ -197,11 +261,12 @@ def _safe_plan(
     plan["env_changes_vs_example"] = {
         k: v for k, v in plan.get("env_changes_vs_example", {}).items() if not ic._is_secret_key(k, schema)
     }
+    plan["plan_sha256"] = ic.compute_plan_sha256(plan)
     return _redact_obj(plan, repo_root)
 
 
 class PanelState:
-    """In-memory session, rate-limit, and cached schema state (zero disk persistence)."""
+    """In-memory session, rate-limit, single-use nonce, and cached schema state."""
 
     def __init__(
         self,
@@ -211,7 +276,13 @@ class PanelState:
         static_dir: Path = STATIC_DIR,
         schema_path: Path = ic.DEFAULT_SCHEMA_PATH,
         env_status_path: Path | None = None,
+        state_output_path: Path | None = None,
+        authorized_data_root: Path | None = None,
+        enable_apply: bool = False,
+        nonce_ttl_sec: float = NONCE_TTL_SEC,
         prereq_fn: Any = ic.check_prerequisites,
+        runner: Any = subprocess.run,
+        which: Any = shutil.which,
     ) -> None:
         if len(auth_token) < MIN_TOKEN_LEN:
             raise ValueError(f"Panel auth token must be at least {MIN_TOKEN_LEN} characters.")
@@ -219,11 +290,88 @@ class PanelState:
         self.repo_root = repo_root
         self.static_dir = static_dir
         self.schema = ic.load_schema(schema_path)
+        self.env_example_path = repo_root / ".env.example"
         self.env_status_path = env_status_path if env_status_path is not None else (repo_root / ".env")
+        self.state_output_path = state_output_path if state_output_path is not None else (repo_root / "runtime" / "installer-state.json")
+        self.authorized_data_root = authorized_data_root if authorized_data_root is not None else (repo_root / "runtime")
+        self.enable_apply = bool(enable_apply)
+        self.mode_label = MODE_APPLY_LABEL if self.enable_apply else MODE_LABEL
+        self._nonce_ttl_sec = float(nonce_ttl_sec)
         self._prereq_fn = prereq_fn
+        self._runner = runner
+        self._which = which
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}  # sid -> (csrf_token, expires_at)
+        self._nonces: dict[str, dict[str, Any]] = {}  # nonce -> bound record
+        self._last_applied: dict[str, Any] | None = None
         self._login_failures: list[float] = []
+
+    def issue_nonce(
+        self,
+        *,
+        session_key: str,
+        action: str,
+        plan_sha256: str,
+        config_sha256: str,
+    ) -> str:
+        nonce = secrets.token_urlsafe(32)
+        with self._lock:
+            self._prune_nonces_locked()
+            self._nonces[nonce] = {
+                "session_key": session_key,
+                "action": action,
+                "plan_sha256": plan_sha256,
+                "config_sha256": config_sha256,
+                "expires_at": time.monotonic() + self._nonce_ttl_sec,
+            }
+        return nonce
+
+    def consume_nonce(
+        self,
+        *,
+        nonce: str,
+        session_key: str,
+        action: str,
+        plan_sha256: str,
+        config_sha256: str,
+    ) -> tuple[bool, str]:
+        if not isinstance(nonce, str) or not nonce:
+            return False, "nonce_missing"
+        with self._lock:
+            self._prune_nonces_locked()
+            entry = self._nonces.pop(nonce, None)
+        if entry is None:
+            return False, "nonce_invalid_or_replayed"
+        if time.monotonic() >= float(entry["expires_at"]):
+            return False, "nonce_expired"
+        if entry["session_key"] != session_key:
+            return False, "nonce_session_mismatch"
+        if entry["action"] != action:
+            return False, "nonce_action_mismatch"
+        if entry["config_sha256"] != config_sha256:
+            return False, "config_drift"
+        if entry["plan_sha256"] != plan_sha256:
+            return False, "plan_drift"
+        return True, ""
+
+    def _prune_nonces_locked(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, v in self._nonces.items() if now >= float(v["expires_at"])]
+        for k in expired:
+            self._nonces.pop(k, None)
+
+    def record_applied(self, *, session_key: str, plan_sha256: str, config_sha256: str, env_sha256: str) -> None:
+        with self._lock:
+            self._last_applied = {
+                "session_key": session_key,
+                "plan_sha256": plan_sha256,
+                "config_sha256": config_sha256,
+                "env_sha256": env_sha256,
+            }
+
+    def get_applied(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_applied) if self._last_applied is not None else None
 
     def verify_token(self, candidate: str) -> bool:
         if not isinstance(candidate, str) or not candidate:
@@ -270,7 +418,19 @@ class PanelState:
 
     def sanitized_status(self) -> tuple[dict[str, Any], dict[str, Any]]:
         raw = self._prereq_fn()
-        return _sanitize_status_report(raw, env_path=self.env_status_path, schema=self.schema, repo_root=self.repo_root), raw["host"]
+        out = _sanitize_status_report(raw, env_path=self.env_status_path, schema=self.schema, repo_root=self.repo_root)
+        out["mode"] = self.mode_label
+        out["apply_enabled"] = self.enable_apply
+        rec_info = ic.read_recovery_state(self.state_output_path)
+        rec_data = rec_info["data"] if rec_info["exists"] and not rec_info["corrupt"] and not rec_info["symlink"] else None
+        out["recovery"] = {
+            "exists": bool(rec_info["exists"]),
+            "corrupt": bool(rec_info["corrupt"]),
+            "symlink": bool(rec_info["symlink"]),
+            "install_in_progress": bool(rec_data.get("install_in_progress")) if rec_data else False,
+            "phase": str(rec_data.get("phase") or "") if rec_data else "",
+        }
+        return out, raw["host"]
 
 
 def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestHandler]:
@@ -373,6 +533,15 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     return False
             return True
 
+        def _session_key(self) -> str:
+            kind = self._auth_kind()
+            if kind == "cookie":
+                return f"cookie:{self._cookie_sid()}"
+            if kind == "bearer":
+                auth = (self.headers.get("Authorization") or "").strip()
+                return "bearer:" + hashlib.sha256(auth[7:].strip().encode("utf-8")).hexdigest()
+            return ""
+
         def _read_json_body(self) -> dict[str, Any] | None:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -423,7 +592,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 return
 
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "mode": MODE_LABEL})
+                self._send_json(200, {"ok": True, "mode": state.mode_label, "apply_enabled": state.enable_apply})
                 return
 
             if path == "/api/auth/session":
@@ -431,7 +600,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 csrf = state.get_session_csrf(sid)
                 self._send_json(
                     200,
-                    {"authenticated": csrf is not None, "csrf_token": csrf or "", "mode": MODE_LABEL},
+                    {"authenticated": csrf is not None, "csrf_token": csrf or "", "mode": state.mode_label, "apply_enabled": state.enable_apply},
                 )
                 return
 
@@ -464,7 +633,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 self._send_json(
                     200,
                     {
-                        "mode": MODE_LABEL,
+                        "mode": state.mode_label,
+                        "apply_enabled": state.enable_apply,
                         "lang": lang,
                         "schema": state.schema,
                         "i18n": {
@@ -503,7 +673,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 cookie_hdr = f"{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SEC}"
                 self._send_json(
                     200,
-                    {"authenticated": True, "csrf_token": csrf, "mode": MODE_LABEL},
+                    {"authenticated": True, "csrf_token": csrf, "mode": state.mode_label, "apply_enabled": state.enable_apply},
                     extra={"Set-Cookie": cookie_hdr},
                 )
                 return
@@ -593,6 +763,259 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 )
                 return
 
+            if path in ("/api/apply/prepare", "/api/apply", "/api/start/prepare", "/api/start"):
+                if not state.enable_apply:
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if not self._require_auth(require_csrf=True):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_cfg = body.get("config")
+                if not isinstance(raw_cfg, dict):
+                    self._send_json(400, {"error": "config_object_required"})
+                    return
+                try:
+                    clean_cfg = ic.normalize_config(raw_cfg, state.schema)
+                except ValueError as exc:
+                    self._send_json(400, {"error": _redact_text(str(exc), state.repo_root)})
+                    return
+
+                path_errs = _validate_paths_within_root(
+                    clean_cfg,
+                    repo_root=state.repo_root,
+                    authorized_root=state.authorized_data_root,
+                )
+                if path_errs:
+                    self._send_json(400, {"error": "invalid_storage_path", "details": [_redact_text(e, state.repo_root) for e in path_errs]})
+                    return
+
+                rec_info = ic.read_recovery_state(state.state_output_path)
+                if rec_info["symlink"] or rec_info["corrupt"]:
+                    self._send_json(
+                        409,
+                        {
+                            "error": "recovery_inconsistent",
+                            "detail": _redact_text(rec_info["error"], state.repo_root),
+                            "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                        },
+                    )
+                    return
+                rec_data = rec_info["data"] if rec_info["exists"] else None
+                if rec_data and rec_data.get("install_in_progress"):
+                    phase = str(rec_data.get("phase") or "unknown")
+                    self._send_json(
+                        409,
+                        {
+                            "error": "recovery_incomplete",
+                            "phase": phase,
+                            "hint": "Run `python3 scripts/install.py --doctor` and resume explicitly via CLI `--resume --apply`.",
+                        },
+                    )
+                    return
+
+                _status, host_info = state.sanitized_status()
+                plan_raw = ic.build_plan(
+                    clean_cfg,
+                    state.schema,
+                    env_example=state.env_example_path,
+                    env_output=state.env_status_path,
+                    state_output=state.state_output_path,
+                    host_info=host_info,
+                    dry_run=True,
+                )
+                plan_sha = ic.compute_plan_sha256(plan_raw)
+                cfg_sha = _config_sha256(clean_cfg)
+                safe_plan = _safe_plan(clean_cfg, state.schema, repo_root=state.repo_root, host_info=host_info)
+                sess_key = self._session_key()
+
+                if path == "/api/apply/prepare":
+                    if not plan_raw["validation"]["valid"]:
+                        self._send_json(400, {"error": "validation_failed", "validation": safe_plan["validation"]})
+                        return
+                    nonce = state.issue_nonce(session_key=sess_key, action="apply", plan_sha256=plan_sha, config_sha256=cfg_sha)
+                    self._send_json(
+                        200,
+                        {
+                            "action": "apply",
+                            "nonce": nonce,
+                            "expires_in_sec": int(state._nonce_ttl_sec),
+                            "plan_sha256": plan_sha,
+                            "requires_overwrite": bool(plan_raw["existing_env_detected"]),
+                            "requires_confirm_risky": bool(plan_raw["validation"]["requires_confirmations"]),
+                            "preserved_secret_count": int(plan_raw["existing_env_preserved_secrets_count"]),
+                            "plan": safe_plan,
+                        },
+                    )
+                    return
+
+                if path == "/api/apply":
+                    if body.get("confirm_apply") is not True:
+                        self._send_json(400, {"error": "confirm_apply_required"})
+                        return
+                    if not plan_raw["validation"]["valid"]:
+                        self._send_json(400, {"error": "validation_failed", "validation": safe_plan["validation"]})
+                        return
+                    req_plan_sha = str(body.get("plan_sha256") or "")
+                    if req_plan_sha != plan_sha:
+                        self._send_json(409, {"error": "plan_drift"})
+                        return
+                    ok_n, n_err = state.consume_nonce(
+                        nonce=str(body.get("nonce") or ""),
+                        session_key=sess_key,
+                        action="apply",
+                        plan_sha256=plan_sha,
+                        config_sha256=cfg_sha,
+                    )
+                    if not ok_n:
+                        self._send_json(409, {"error": n_err})
+                        return
+                    allow_overwrite = bool(body.get("allow_overwrite") is True)
+                    confirm_risky = str(body.get("confirm_risky_text") or "") == "CONFIRM"
+                    if plan_raw["existing_env_detected"] and not allow_overwrite:
+                        self._send_json(409, {"error": "overwrite_confirmation_required"})
+                        return
+                    if plan_raw["validation"]["requires_confirmations"] and not confirm_risky:
+                        self._send_json(409, {"error": "risk_confirmation_required"})
+                        return
+                    try:
+                        res = ic.apply_plan(
+                            clean_cfg,
+                            state.schema,
+                            env_example=state.env_example_path,
+                            env_output=state.env_status_path,
+                            state_output=state.state_output_path,
+                            repo_root=state.repo_root,
+                            host_info=host_info,
+                            dry_run=False,
+                            allow_overwrite=allow_overwrite,
+                            confirm_risky=confirm_risky,
+                            run_host_setup=False,
+                            resume=False,
+                        )
+                    except ValueError as exc:
+                        self._send_json(409, {"applied": False, "error": _redact_text(str(exc), state.repo_root)})
+                        return
+                    if not res["applied"]:
+                        err_txt = _redact_text(str(res.get("error") or "apply_failed"), state.repo_root)
+                        self._send_json(
+                            409,
+                            {
+                                "applied": False,
+                                "error": err_txt,
+                                "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                            },
+                        )
+                        return
+                    state.record_applied(
+                        session_key=sess_key,
+                        plan_sha256=plan_sha,
+                        config_sha256=cfg_sha,
+                        env_sha256=ic._sha256_file(state.env_status_path),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "applied": True,
+                            "plan_sha256": plan_sha,
+                            "actions_taken": [_redact_text(a, state.repo_root) for a in res.get("actions_taken", [])],
+                            "compose_command": safe_plan["compose_command"],
+                            "next_step": "Optionally check readiness and start the exact applied stack separately.",
+                        },
+                    )
+                    return
+
+                # /api/start/prepare & /api/start require exact previously applied plan in this session
+                applied = state.get_applied()
+                if not applied or applied["session_key"] != sess_key:
+                    self._send_json(409, {"error": "apply_required_first"})
+                    return
+                if applied["plan_sha256"] != plan_sha or applied["config_sha256"] != cfg_sha:
+                    self._send_json(409, {"error": "applied_plan_mismatch"})
+                    return
+                if ic._sha256_file(state.env_status_path) != applied["env_sha256"]:
+                    self._send_json(409, {"error": "env_modified_after_apply"})
+                    return
+
+                if path == "/api/start/prepare":
+                    readiness = ic.check_start_readiness(
+                        plan_raw,
+                        env_output=state.env_status_path,
+                        repo_root=state.repo_root,
+                        runner=state._runner,
+                        which=state._which,
+                    )
+                    nonce = (
+                        state.issue_nonce(session_key=sess_key, action="start", plan_sha256=plan_sha, config_sha256=cfg_sha)
+                        if readiness["ready"]
+                        else ""
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "action": "start",
+                            "ready": bool(readiness["ready"]),
+                            "plan_sha256": plan_sha,
+                            "nonce": nonce,
+                            "expires_in_sec": int(state._nonce_ttl_sec) if nonce else 0,
+                            "blockers": [_redact_text(b, state.repo_root) for b in readiness.get("blockers", [])],
+                            "warnings": [_redact_text(w, state.repo_root) for w in readiness.get("warnings", [])],
+                            "compose_command_display": safe_plan["compose_command"],
+                        },
+                    )
+                    return
+
+                # /api/start
+                if body.get("confirm_start") is not True:
+                    self._send_json(400, {"error": "confirm_start_required"})
+                    return
+                if str(body.get("plan_sha256") or "") != plan_sha:
+                    self._send_json(409, {"error": "plan_drift"})
+                    return
+                ok_n, n_err = state.consume_nonce(
+                    nonce=str(body.get("nonce") or ""),
+                    session_key=sess_key,
+                    action="start",
+                    plan_sha256=plan_sha,
+                    config_sha256=cfg_sha,
+                )
+                if not ok_n:
+                    self._send_json(409, {"error": n_err})
+                    return
+                start_res = ic.start_stack(
+                    plan_raw,
+                    env_output=state.env_status_path,
+                    repo_root=state.repo_root,
+                    dry_run=False,
+                    start_requested=True,
+                    runner=state._runner,
+                    which=state._which,
+                )
+                if not start_res["started"]:
+                    rdy = start_res.get("readiness") or {}
+                    self._send_json(
+                        409,
+                        {
+                            "started": False,
+                            "reason": start_res.get("reason", "start_failed"),
+                            "error": _redact_text(str(start_res.get("error") or ""), state.repo_root),
+                            "blockers": [_redact_text(b, state.repo_root) for b in rdy.get("blockers", [])],
+                            "warnings": [_redact_text(w, state.repo_root) for w in rdy.get("warnings", [])],
+                            "hint": "Run `python3 scripts/install.py --doctor` locally to inspect state.",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "started": True,
+                        "plan_sha256": plan_sha,
+                        "compose_command_display": safe_plan["compose_command"],
+                    },
+                )
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def do_PUT(self) -> None:  # noqa: N802
@@ -624,10 +1047,12 @@ def create_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Loopback-only read-only / plan-only Blueprint Web Control Panel.")
+    parser = argparse.ArgumentParser(description="Loopback-only Blueprint Web Control Panel (read-only / plan-only by default).")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind address only (127.0.0.1 or ::1).")
     parser.add_argument("--port", type=int, default=8787, help="Loopback port (default: 8787).")
     parser.add_argument("--token-env", default="PANEL_AUTH_TOKEN", help="Env var holding a local auth token (>=16 chars). Generates ephemeral token when unset.")
+    parser.add_argument("--enable-apply", action="store_true", help="Explicit opt-in: unlock locally authorized two-step Apply and Start (default OFF / read-only).")
+    parser.add_argument("--authorized-data-root", type=Path, default=None, help="Optional server-fixed root directory that configured storage paths must stay within (default: <repo>/runtime).")
     args = parser.parse_args(argv)
 
     if args.host not in LOOPBACK_HOSTS:
@@ -648,10 +1073,15 @@ def main(argv: list[str] | None = None) -> int:
         auth_token = secrets.token_urlsafe(32)
         generated = True
 
-    state = PanelState(auth_token=auth_token)
+    state = PanelState(
+        auth_token=auth_token,
+        enable_apply=bool(args.enable_apply),
+        authorized_data_root=args.authorized_data_root,
+    )
     server = create_server(args.host, args.port, state)
     url_host = f"[{args.host}]" if ":" in args.host else args.host
-    print(f"Blueprint Web Control Panel (READ-ONLY / PLAN-ONLY) listening on http://{url_host}:{args.port}", file=sys.stderr)
+    mode_txt = "AUTHORIZED LOCAL APPLY ENABLED" if args.enable_apply else "READ-ONLY / PLAN-ONLY"
+    print(f"Blueprint Web Control Panel ({mode_txt}) listening on http://{url_host}:{args.port}", file=sys.stderr)
     if generated:
         print(f"One-time local session token (never logged or saved): {auth_token}", file=sys.stderr)
     else:

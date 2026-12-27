@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import http.client
 import json
+import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -334,6 +339,267 @@ class WebPanelTests(unittest.TestCase):
             self.env_file.read_text(encoding="utf-8"),
             f"JELLYFIN_API_KEY={self.synth_secret}\nBIND_ADDRESS=127.0.0.1\n",
         )
+
+
+class WebPanelAuthorizedApplyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / ".env.example").write_bytes((REPO_ROOT / ".env.example").read_bytes())
+        (self.root / "docker-compose.yml").write_bytes((REPO_ROOT / "docker-compose.yml").read_bytes())
+        (self.root / "compose").mkdir()
+        self.auth_root = self.root / "runtime"
+        self.auth_root.mkdir()
+        self.env_out = self.root / ".env"
+        self.state_out = self.auth_root / "installer-state.json"
+        self.secret = "SYNTH_LOCAL_WEB_APPLY_SECRET_777"
+        self.token = "synthetic-apply-token-99999"
+        self.compose_calls: list[list[str]] = []
+
+        def fake_runner(argv, **_kw):
+            self.compose_calls.append(list(argv))
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="27.0.0\n", stderr="")
+
+        self.state = web_panel.PanelState(
+            auth_token=self.token,
+            repo_root=self.root,
+            env_status_path=self.env_out,
+            state_output_path=self.state_out,
+            authorized_data_root=self.auth_root,
+            enable_apply=True,
+            nonce_ttl_sec=60.0,
+            prereq_fn=_fake_prereqs,
+            runner=fake_runner,
+            which=lambda _n: "/usr/bin/docker",
+        )
+        self.server = web_panel.create_server("127.0.0.1", 0, self.state)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _req(self, method: str, path: str, body: str | None = None, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        hdrs = {"Host": f"127.0.0.1:{self.port}"}
+        if headers:
+            hdrs.update(headers)
+        if body is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=body.encode("utf-8") if body is not None else None, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, out_hdrs, data
+
+    def _login(self) -> dict[str, str]:
+        st, hdrs, data = self._req(
+            "POST",
+            "/api/auth/login",
+            body=json.dumps({"token": self.token}),
+            headers={"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(st, 200)
+        cookie = hdrs["set-cookie"].split(";", 1)[0]
+        csrf = json.loads(data)["csrf_token"]
+        self.assertNotIn("access-control-allow-origin", hdrs)
+        return {
+            "Cookie": cookie,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Sec-Fetch-Site": "same-origin",
+            "X-CSRF-Token": csrf,
+        }
+
+    def _cfg(self) -> dict:
+        cfg = ic.default_config(self.state.schema)
+        cfg["base"]["config_dir"] = str(self.auth_root / "config")
+        cfg["base"]["data_root"] = str(self.auth_root / "data")
+        cfg["base"]["media_dir"] = str(self.auth_root / "media")
+        cfg["base"]["transcode_dir"] = str(self.auth_root / "transcode")
+        cfg["base"]["backup_dir"] = str(self.auth_root / "backups")
+        cfg["base"]["mount_guard_require_separate_device"] = False
+        return cfg
+
+    def test_default_panel_blocks_apply_and_start_routes(self) -> None:
+        ro_state = web_panel.PanelState(
+            auth_token=self.token,
+            repo_root=self.root,
+            env_status_path=self.env_out,
+            state_output_path=self.state_out,
+            authorized_data_root=self.auth_root,
+            enable_apply=False,
+            prereq_fn=_fake_prereqs,
+        )
+        ro_srv = web_panel.create_server("127.0.0.1", 0, ro_state)
+        ro_port = int(ro_srv.server_address[1])
+        t = threading.Thread(target=ro_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for ep in ("/api/apply/prepare", "/api/apply", "/api/start/prepare", "/api/start"):
+                conn = http.client.HTTPConnection("127.0.0.1", ro_port, timeout=5)
+                conn.request(
+                    "POST", ep, body=b"{}",
+                    headers={"Host": f"127.0.0.1:{ro_port}", "Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+                )
+                r = conn.getresponse()
+                r.read()
+                self.assertEqual(r.status, 404, ep)
+                conn.close()
+            self.assertFalse(self.env_out.exists())
+        finally:
+            ro_srv.shutdown()
+            ro_srv.server_close()
+
+    def test_apply_start_security_gates_nonces_drift_paths_and_happy_path(self) -> None:
+        sess_a = self._login()
+        sess_b = self._login()
+        cfg = self._cfg()
+
+        # 1. Auth/CSRF/Origin enforced on mutations
+        st_noauth, _, _ = self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}))
+        self.assertEqual(st_noauth, 401)
+        st_nocsrf, _, _ = self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), {k: v for k, v in sess_a.items() if k != "X-CSRF-Token"})
+        self.assertEqual(st_nocsrf, 403)
+        st_bad_orig, _, _ = self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), {**sess_a, "Origin": "https://evil.example"})
+        self.assertEqual(st_bad_orig, 403)
+
+        # 2. Path outside authorized root, traversal, and symlink rejected (400)
+        cfg_out = json.loads(json.dumps(cfg))
+        cfg_out["base"]["media_dir"] = "/etc/evil"
+        self.assertEqual(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg_out}), sess_a)[0], 400)
+        cfg_trav = json.loads(json.dumps(cfg))
+        cfg_trav["base"]["media_dir"] = str(self.auth_root / ".." / "escape")
+        self.assertEqual(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg_trav}), sess_a)[0], 400)
+        sym_dir = self.auth_root / "sym_media"
+        os.symlink("/tmp", sym_dir)
+        cfg_sym = json.loads(json.dumps(cfg))
+        cfg_sym["base"]["media_dir"] = str(sym_dir)
+        self.assertEqual(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg_sym}), sess_a)[0], 400)
+
+        # 3. Incomplete recovery journal blocks prepare (409)
+        rec_path = ic.recovery_path_for(self.state_out)
+        rec_path.write_text(json.dumps({"install_in_progress": True, "phase": "env_written"}), encoding="utf-8")
+        st_rec, _, data_rec = self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)
+        self.assertEqual(st_rec, 409)
+        self.assertEqual(json.loads(data_rec)["error"], "recovery_incomplete")
+        rec_path.unlink()
+
+        # 4. Start refused before apply (409)
+        self.assertEqual(self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)[0], 409)
+
+        # 5. Prepare nonce bound to session, action, plan_sha256, config_sha256 (wrong session, drift, replay rejected)
+        st_p, hdr_p, data_p = self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)
+        self.assertEqual(st_p, 200)
+        self.assertNotIn("access-control-allow-origin", hdr_p)
+        prep = json.loads(data_p)
+        nonce, plan_sha = prep["nonce"], prep["plan_sha256"]
+
+        # Wrong session consumes & rejects (single-use)
+        st_ws, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": nonce, "plan_sha256": plan_sha, "confirm_apply": True}), sess_b)
+        self.assertEqual(st_ws, 409)
+        # Replay of consumed nonce rejected
+        st_rep, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": nonce, "plan_sha256": plan_sha, "confirm_apply": True}), sess_a)
+        self.assertEqual(st_rep, 409)
+
+        # Expired nonce rejected
+        self.state._nonce_ttl_sec = 0.05
+        prep_exp = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)[2])
+        time.sleep(0.08)
+        st_exp, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": prep_exp["nonce"], "plan_sha256": prep_exp["plan_sha256"], "confirm_apply": True}), sess_a)
+        self.assertEqual(st_exp, 409)
+        self.state._nonce_ttl_sec = 60.0
+
+        # Config drift rejected
+        prep_dr = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)[2])
+        cfg_dr = json.loads(json.dumps(cfg))
+        cfg_dr["profiles"] = ["requests"]
+        st_dr, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg_dr, "nonce": prep_dr["nonce"], "plan_sha256": prep_dr["plan_sha256"], "confirm_apply": True}), sess_a)
+        self.assertEqual(st_dr, 409)
+
+        # Risky option requires CONFIRM
+        cfg_risk = json.loads(json.dumps(cfg))
+        cfg_risk["profiles"] = ["autoheal"]
+        prep_rk = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg_risk}), sess_a)[2])
+        self.assertTrue(prep_rk["requires_confirm_risky"])
+        st_rk, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg_risk, "nonce": prep_rk["nonce"], "plan_sha256": prep_rk["plan_sha256"], "confirm_apply": True, "confirm_risky_text": "NO"}), sess_a)
+        self.assertEqual(st_rk, 409)
+
+        # Existing .env requires allow_overwrite and preserves secret verbatim without echoing
+        self.env_out.write_text(f"JELLYFIN_API_KEY={self.secret}\n", encoding="utf-8")
+        os.chmod(self.env_out, 0o600)
+        prep_ov = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)[2])
+        self.assertTrue(prep_ov["requires_overwrite"])
+        self.assertEqual(prep_ov["preserved_secret_count"], 1)
+        st_no_ov, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": prep_ov["nonce"], "plan_sha256": prep_ov["plan_sha256"], "confirm_apply": True, "allow_overwrite": False}), sess_a)
+        self.assertEqual(st_no_ov, 409)
+
+        # Concurrent flock held -> 409 cleanly
+        lpath = ic.lock_path_for(self.state_out)
+        with lpath.open("w", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            prep_lk = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)[2])
+            st_lk, _, _ = self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": prep_lk["nonce"], "plan_sha256": prep_lk["plan_sha256"], "confirm_apply": True, "allow_overwrite": True}), sess_a)
+            self.assertEqual(st_lk, 409)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+        # 6. Happy-path Apply (0600, backup created, secret preserved & never echoed, zero host setup)
+        prep_ok = json.loads(self._req("POST", "/api/apply/prepare", json.dumps({"config": cfg}), sess_a)[2])
+        st_app, _, data_app = self._req(
+            "POST", "/api/apply",
+            json.dumps({"config": cfg, "nonce": prep_ok["nonce"], "plan_sha256": prep_ok["plan_sha256"], "confirm_apply": True, "allow_overwrite": True}),
+            sess_a,
+        )
+        self.assertEqual(st_app, 200, data_app.decode("utf-8"))
+        self.assertNotIn(self.secret, data_app.decode("utf-8"))
+        self.assertEqual(stat.S_IMODE(self.env_out.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state_out.stat().st_mode), 0o600)
+        self.assertIn(self.secret, self.env_out.read_text(encoding="utf-8"))
+        # Host setup NOT run over Web Panel (dirs were not created automatically)
+        self.assertFalse((self.auth_root / "data").exists())
+
+        # 7. Start blocked when mount canaries missing (ready=false, empty nonce)
+        st_sp1, _, data_sp1 = self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)
+        self.assertEqual(st_sp1, 200)
+        sp1 = json.loads(data_sp1)
+        self.assertFalse(sp1["ready"])
+        self.assertEqual(sp1["nonce"], "")
+
+        # 8. Create canaries -> Start prepare succeeds -> Start executes ONLY exact core compose up -d (no unselected profiles/prune/stop)
+        (self.auth_root / "data").mkdir()
+        (self.auth_root / "media").mkdir()
+        (self.auth_root / "data" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        (self.auth_root / "media" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        st_sp2, _, data_sp2 = self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)
+        self.assertEqual(st_sp2, 200)
+        sp2 = json.loads(data_sp2)
+        self.assertTrue(sp2["ready"], sp2)
+
+        # Cannot reuse start nonce on /api/apply
+        self.assertEqual(self._req("POST", "/api/apply", json.dumps({"config": cfg, "nonce": sp2["nonce"], "plan_sha256": sp2["plan_sha256"], "confirm_apply": True, "allow_overwrite": True}), sess_a)[0], 409)
+
+        # Re-prepare and start cleanly
+        sp3 = json.loads(self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)[2])
+        self.compose_calls.clear()
+        st_st, _, data_st = self._req("POST", "/api/start", json.dumps({"config": cfg, "nonce": sp3["nonce"], "plan_sha256": sp3["plan_sha256"], "confirm_start": True}), sess_a)
+        self.assertEqual(st_st, 200, data_st.decode("utf-8"))
+        self.assertTrue(json.loads(data_st)["started"])
+        self.assertNotIn(self.secret, data_st.decode("utf-8"))
+        up_calls = [c for c in self.compose_calls if "up" in c]
+        self.assertEqual(len(up_calls), 1)
+        self.assertNotIn("--profile", up_calls[0])
+        for forbidden in ("stop", "down", "prune", "--remove-orphans"):
+            self.assertFalse(any(forbidden in c for c in self.compose_calls))
+
+        # Frontend static sanity: all getElementById IDs exist and zero innerHTML
+        idx_html = (REPO_ROOT / "scripts/web_panel_static/index.html").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "scripts/web_panel_static/app.js").read_text(encoding="utf-8")
+        missing = sorted(set(re.findall(r'getElementById\("([^"]+)"\)', app_js)) - set(re.findall(r'id="([^"]+)"', idx_html)))
+        self.assertEqual(missing, [])
+        self.assertNotIn("innerHTML", app_js)
 
 
 if __name__ == "__main__":

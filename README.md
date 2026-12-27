@@ -17,7 +17,7 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 - **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **162/162** isolated unit/integration tests, Compose validation, ShellCheck, container builds, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **164/164** isolated unit/integration tests, Compose validation, ShellCheck, container builds, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 
@@ -36,11 +36,14 @@ python3 scripts/install.py --doctor
 
 Apply only after reviewing the plan (`--apply` creates `0600` `.env` & state files while preserving existing local secrets). Container startup is a separate default-NO opt-in (`--start-stack`).
 
-### Option B — Local Web Control Panel (Phase 1: Plan-Only)
+### Option B — Local Web Control Panel (Plan-Only Default; Opt-In `--enable-apply`)
 
 ```bash
-# Loopback-only UI at http://127.0.0.1:8787 (one-time token printed to terminal stderr)
+# Default: strictly read-only / plan-only at http://127.0.0.1:8787 (one-time token printed to stderr)
 python3 scripts/web_panel.py
+
+# Optional: explicitly authorize local apply & separate readiness-gated stack start (loopback only)
+python3 scripts/web_panel.py --enable-apply
 ```
 
 Check real host/Docker prerequisites, pick profiles/overlays/options in EN or DE, preview the live validated Compose command, and export a secret-free `installer-config.json` to reuse locally with:
@@ -66,7 +69,7 @@ See [QUICKSTART.md](QUICKSTART.md) for mount-canary setup and [FIRST_RUN.md](FIR
 | Area | Requirement / Guarantee |
 | :--- | :--- |
 | **Host** | Linux `x86_64` verified in CI (`arm64` / macOS / Windows not CI-verified); Python `3.10+`, GNU Bash, Docker Engine + Compose v2 |
-| **Web Panel (Phase 1)** | **Read-only / plan-only** — zero apply, start, stop, delete, update, shell, or raw Docker-socket endpoints; loopback `127.0.0.1` / `::1` only; token + `HttpOnly; SameSite=Strict` + CSRF + strict `Host`/`Origin`/CSP (no CDNs) |
+| **Web Panel** | **Read-only / plan-only by default** (`404` on mutating routes). Optional CLI-only `--enable-apply` enables nonce- & `plan_sha256`-gated local apply (`0600`) and separate stack start — still zero stop/down/prune/update/bootstrap-apply/shell/Docker-socket routes; loopback `127.0.0.1` / `::1` only; zero CORS; token + `HttpOnly; SameSite=Strict` + CSRF + strict `Host`/`Origin`/CSP (no CDNs) |
 | **Secrets** | Entered manually in local `.env` (never prompted, stored, or logged by installer or Web Panel); `.env` excluded from backups by default |
 | **Storage Safety** | Media mounted `:ro,rslave` in Jellyfin/Maintainerr/`media-sync`; fails closed if `.mount_ok` canary is missing (or on root device when enabled) |
 | **Destructive Actions** | Storage retention, pruning, deletion sync, and auto-updates default **OFF / dry-run**; see the three distinct storage modes in [FEATURES.md](FEATURES.md#three-distinct-storage-modes-all-default-off--dry-run) |
@@ -78,7 +81,7 @@ See [QUICKSTART.md](QUICKSTART.md) for mount-canary setup and [FIRST_RUN.md](FIR
 flowchart LR
   subgraph Setup["Shared Setup Layer (No Secrets)"]
     CLI["scripts/install.py\n(DE / EN CLI)"]
-    WEB["scripts/web_panel.py\n(127.0.0.1 Plan-Only)"]
+    WEB["scripts/web_panel.py\n(127.0.0.1 Plan / --enable-apply)"]
     CORE["installer_schema.json\ninstaller_core.py + i18n"]
     CLI --> CORE
     WEB --> CORE
@@ -162,13 +165,17 @@ python3 scripts/media_sync.py --mock-demo
 
 </details>
 
-## Roadmap (Planned — Not Active Yet)
+## Roadmap
 
 1. **Diagnostics & safe recovery (#1 + #7 — Implemented):** Read-only `--doctor` mode (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) paired with atomic `0600` `install_in_progress` recovery journal, exclusive apply lock, and explicit `--resume`.
-2. **Plug-and-play wiring & authorized panel (`#2` Implemented; `#3`–`#4` Planned):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; Seerr/Bazarr guided manual) is live; explicit `--enable-apply` Web Panel apply/start and browser bootstrap preview/apply remain planned.
+2. **Plug-and-play wiring & authorized panel (`#2` + `#3` Implemented; `#4` Planned):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; Seerr/Bazarr guided manual) and explicit opt-in `--enable-apply` Web Panel apply/start are live; browser bootstrap preview/apply remains planned.
 3. **Reliability & multi-arch (#5, #6, #8 + QA):** Controlled `update_stack.py` (health check & rollback), mount-outage scan guard, synthetic screenshots/browser E2E, ARM64 CI matrix, Jellyfin 12 timing-test fix, and clean-host installer E2E.
 
-Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(None of these items are active yet.)*
+Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(Items #4–#6, #8, and the QA tasks remain planned.)*
+
+## About
+
+This blueprint grew out of a personal media-server setup evolved over several months and was generalized, expanded, documented, and tested with AI assistance so beginners can use it safely as well. It deliberately excludes private host details, real media or credentials, and exaggerated security promises — start in an isolated test environment with dry-run defaults enabled.
 
 ## Documentation
 

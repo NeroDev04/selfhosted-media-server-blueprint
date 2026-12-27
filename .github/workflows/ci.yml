@@ -80,3 +80,90 @@ jobs:
           docker run "${HARDEN[@]}" media-sync-ci:ffmpeg ffprobe -version | head -n 1
           docker run "${HARDEN[@]}" media-sync-ci:ffmpeg python -u /app/media_sync.py --config-check > /tmp/cfg_ff.json
           python3 -c 'import json; d=json.load(open("/tmp/cfg_ff.json")); assert d["ok"] and d["dry_run"] and not d["retention_delete_enabled"], d'
+
+  web-panel-apply-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Isolated web_panel.py --enable-apply + minimal Compose start E2E
+        run: |
+          set -euo pipefail
+          ISO=/tmp/bp-web-apply-e2e
+          rm -rf "$ISO"
+          mkdir -p "$ISO/runtime/config" "$ISO/runtime/data" "$ISO/runtime/media" "$ISO/runtime/transcode" "$ISO/runtime/backups"
+          cp docker-compose.yml .env.example "$ISO/"
+          cp -r compose scripts "$ISO/"
+          touch "$ISO/runtime/data/.mount_ok" "$ISO/runtime/media/.mount_ok"
+          TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          echo "::add-mask::${TOKEN}"
+          export PANEL_AUTH_TOKEN="$TOKEN"
+          export COMPOSE_PROJECT_NAME="bp-web-apply-ci"
+          python3 "$ISO/scripts/web_panel.py" --enable-apply --host 127.0.0.1 --port 18790 2>"$ISO/panel.log" &
+          PANEL_PID=$!
+          trap 'kill "$PANEL_PID" 2>/dev/null || true; if [ -f "$ISO/.env" ]; then COMPOSE_PROJECT_NAME=bp-web-apply-ci docker compose -f "$ISO/docker-compose.yml" --env-file "$ISO/.env" down -v --remove-orphans || true; fi; rm -rf "$ISO"' EXIT
+          sleep 2
+          python3 - "$ISO" "$TOKEN" <<'PY'
+          import http.client, json, os, stat, subprocess, sys
+          from pathlib import Path
+
+          iso = Path(sys.argv[1])
+          token = sys.argv[2]
+          port = 18790
+          def req(method, path, body=None, hdrs=None):
+              c = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+              h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+              if hdrs: h.update(hdrs)
+              c.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=h)
+              r = c.getresponse()
+              raw = r.read().decode()
+              c.close()
+              return r.status, raw
+
+          st, raw = req("POST", "/api/auth/login", {"token": token})
+          assert st == 200 and token not in raw, (st, raw)
+          st_b, boot_raw = req("GET", "/api/bootstrap", hdrs={"Authorization": f"Bearer {token}"})
+          assert st_b == 200
+          boot = json.loads(boot_raw)
+          assert boot["apply_enabled"] is True
+          cfg = boot["defaults"]
+          cfg["base"]["config_dir"] = str(iso / "runtime/config")
+          cfg["base"]["data_root"] = str(iso / "runtime/data")
+          cfg["base"]["media_dir"] = str(iso / "runtime/media")
+          cfg["base"]["transcode_dir"] = str(iso / "runtime/transcode")
+          cfg["base"]["backup_dir"] = str(iso / "runtime/backups")
+          cfg["base"]["mount_guard_require_separate_device"] = False
+          auth = {"Authorization": f"Bearer {token}"}
+
+          # Step 1: Apply via two-step nonce
+          st_p, raw_p = req("POST", "/api/apply/prepare", {"config": cfg}, auth)
+          assert st_p == 200, raw_p
+          prep = json.loads(raw_p)
+          st_a, raw_a = req("POST", "/api/apply", {"config": cfg, "nonce": prep["nonce"], "plan_sha256": prep["plan_sha256"], "confirm_apply": True}, auth)
+          assert st_a == 200 and token not in raw_a, (st_a, raw_a)
+          for f in (iso / ".env", iso / "runtime/installer-state.json", iso / "runtime/installer-state.json.recovery.json"):
+              assert stat.S_IMODE(f.stat().st_mode) == 0o600, f
+
+          # Step 2: Readiness + Start ONLY minimal core (jellyfin)
+          st_sp, raw_sp = req("POST", "/api/start/prepare", {"config": cfg}, auth)
+          assert st_sp == 200, raw_sp
+          sp = json.loads(raw_sp)
+          assert sp["ready"] is True, sp
+          st_st, raw_st = req("POST", "/api/start", {"config": cfg, "nonce": sp["nonce"], "plan_sha256": sp["plan_sha256"], "confirm_start": True}, auth)
+          assert st_st == 200 and json.loads(raw_st)["started"] is True, (st_st, raw_st)
+
+          # Confirm ONLY core jellyfin container exists in this Compose project
+          ps = subprocess.check_output(["docker", "compose", "-f", str(iso / "docker-compose.yml"), "--env-file", str(iso / ".env"), "ps", "--all", "--format", "json"], env={**os.environ, "COMPOSE_PROJECT_NAME": "bp-web-apply-ci"}, text=True).strip()
+          rows = json.loads(ps) if ps.startswith("[") else [json.loads(l) for l in ps.splitlines() if l.strip()]
+          svcs = {r["Service"] for r in rows}
+          assert svcs == {"jellyfin"}, f"Unexpected services started: {svcs}"
+          assert token not in (iso / "panel.log").read_text(encoding="utf-8")
+          print("WEB_PANEL_APPLY_START_E2E_OK (0600 files, only jellyfin started, 0 token leaks)")
+          PY

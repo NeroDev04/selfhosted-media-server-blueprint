@@ -5,13 +5,13 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Etappe 1 (`#1` + `#7`)** und **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Etappe 1 (`#1` + `#7`)**, **Etappe 2 (`#2` — Kern + Prowlarr→`*arr`, 0 Indexer; Seerr & Bazarr bewusst manuelle Schritte)** und **Etappe 3 (`#3` — Opt-in `--enable-apply` in `scripts/web_panel.py`; Standard bleibt read-only/plan-only)** sind **umgesetzt**. Alle übrigen Punkte haben weiterhin den Status **Geplant** (noch nicht umgesetzt oder aktiv). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
 - **Keine vordefinierten Quellen oder Indexer:** Keine gebündelten Usenet-Provider, Torrent-Tracker, Indexer-Listen oder urheberrechtlich geschützten Downloads.
 - **Keine Secrets in Code, UI-Antworten, Logs oder State:** API-Keys, Passwörter und Tokens bleiben lokal in `0600`-`.env` bzw. Upstream-Konfigurationsdateien und werden nie im Browser oder in Git ausgegeben.
-- **Kein roher Docker-Socket im Web-Control-Panel:** Phase 1 bleibt strikt read-only / plan-only; spätere lokale Änderungen erfordern ein explizites Start-Flag (`--enable-apply`), CSRF-Schutz und hash-gebundene Bestätigung.
+- **Kein roher Docker-Socket im Web-Control-Panel:** Der Standardmodus bleibt strikt read-only / plan-only; lokales Apply und separater Stack-Start erfordern das explizite CLI-Flag (`--enable-apply`), Loopback-Bindung, CSRF-/Host-/Origin-Prüfungen, Einmal-Nonce und `plan_sha256`-gebundene Bestätigung (weiterhin kein roher Docker-Socket und keine Stop-/Down-/Prune-/Update-/Bootstrap-Apply-Routen).
 - **Keine ungeprüften Updates oder `:latest`-Tags:** Alle Dienste bleiben per Versions-Tag oder Digest gepinnt; Auto-Updates bleiben standardmäßig aus.
 - **Fail-closed-Defaults & Eigenentwicklung:** Nur Loopback (`127.0.0.1`), Mount-Canary-Guards, Dry-run-Vorschauen, keine Fremdcode-Übernahme und möglichst reine Python-Standardbibliothek.
 
@@ -21,7 +21,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | :--- | :--- | :--- | :--- |
 | **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | **Umgesetzt** | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
 | **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(Seerr/Bazarr manuell)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
-| **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | Geplant | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
+| **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | **Umgesetzt** *(Opt-in `--enable-apply`)* | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | Geplant | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
 | **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | Geplant | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
 | **6. Mount-Ausfall-Schutz** | **#6** Opt-in-Blockade für Bibliotheks-Scans in `media-sync` | Geplant | Schutz der Bibliotheks-Metadaten bei fehlenden oder wackeligen Speicher-Mounts |
@@ -67,7 +67,8 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Einzelne `401`- oder Timeout-Fehler bleiben pro Dienst isoliert und brechen gesunde Dienste nicht ab.
 
 ### #3 — Explizit lokal autorisiertes Apply & Start im Web-Panel *(Etappe 3)*
-- **Status:** Geplant
+- **Status:** **Umgesetzt** (nur per CLI-Flag `--enable-apply` und `--authorized-data-root`, standardmäßig `404` / read-only; zweistufiges kurzlebiges Einmal-Nonce gebunden an Session, Aktion, `plan_sha256` und Konfigurations-Hash; serverseitig fixierte Roots mit Traversal-/Symlink-Prüfung; `run_host_setup=False`; separater readiness-geprüfter Start; isolierter CI-Job `web-panel-apply-e2e`)
+- **Ehrliche Abgrenzung:** Keine `stop`/`down`/`prune`/`remove-orphans`/`update`/`bootstrap-apply`/Host-Setup-/rohen Docker-Socket-Routen. Die neuen Apply-/Start-UI-Elemente sind über HTTP-/Statik-Tests und den isolierten Compose-E2E-Job in CI verifiziert, aber noch nicht in einem Desktop-Browser durchgeklickt (Headless-CI besitzt kein Browser-Binary).
 - **Nutzen:** Ermöglicht die lokale Einrichtung direkt im Browser, während `scripts/web_panel.py` ohne explizites Opt-in-Flag (`--enable-apply`) weiterhin strikt read-only / plan-only bleibt.
 - **Aufwand:** Mittel
 - **Abhängigkeiten:** #1 und #7 empfohlen; separates Bestätigungs-Nonce / `plan_sha256`-Bindung.

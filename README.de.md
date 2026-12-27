@@ -17,7 +17,7 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 - **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **162/162** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **164/164** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 
@@ -36,11 +36,14 @@ python3 scripts/install.py --lang de --doctor
 
 Erst nach Prüfung wird geschrieben (`--apply` legt `.env` & Statusdatei mit `0600` an und bewahrt bestehende lokale Secrets). Der Container-Start bleibt ein separates Opt-in (Standard NEIN: `--start-stack`).
 
-### Weg B — Lokales Web-Control-Panel (Phase 1: nur Planung)
+### Weg B — Lokales Web-Control-Panel (Planung Standard; Opt-in `--enable-apply`)
 
 ```bash
-# Loopback-UI unter http://127.0.0.1:8787 (Einmal-Token erscheint nur im Terminal auf stderr)
+# Standard: strikt read-only / nur Planung unter http://127.0.0.1:8787 (Einmal-Token auf stderr)
 python3 scripts/web_panel.py
+
+# Optional: lokales Apply & separaten readiness-geprüften Start explizit freigeben (nur Loopback)
+python3 scripts/web_panel.py --enable-apply
 ```
 
 Echte Host-/Docker-Voraussetzungen prüfen, Profile/Overlays/Optionen auf DE oder EN wählen, den live validierten Compose-Befehl ansehen und eine secret-freie `installer-config.json` exportieren — lokal weiterverwendbar mit:
@@ -66,7 +69,7 @@ Mount-Canary-Einrichtung steht in [QUICKSTART.md](QUICKSTART.md); Dienstverdraht
 | Bereich | Voraussetzung / Garantie |
 | :--- | :--- |
 | **Host** | Linux `x86_64` in CI verifiziert (`arm64` / macOS / Windows nicht CI-verifiziert); Python `3.10+`, GNU Bash, Docker Engine + Compose v2 |
-| **Web-Panel (Phase 1)** | **Read-only / nur Planung** — keine Apply-, Start-, Stop-, Delete-, Update-, Shell- oder Docker-Socket-Endpunkte; strikt Loopback `127.0.0.1` / `::1`; Token + `HttpOnly; SameSite=Strict` + CSRF + strikte `Host`/`Origin`/CSP (ohne CDNs) |
+| **Web-Panel** | **Standardmäßig read-only / nur Planung** (`404` auf ändernden Routen). Optionales CLI-Flag `--enable-apply` schaltet nonce- & `plan_sha256`-gebundenes lokales Apply (`0600`) und separaten Stack-Start frei — weiterhin keine Stop-, Down-, Prune-, Update-, Bootstrap-Apply-, Shell- oder Docker-Socket-Endpunkte; strikt Loopback `127.0.0.1` / `::1`; kein CORS; Token + `HttpOnly; SameSite=Strict` + CSRF + strikte `Host`/`Origin`/CSP (ohne CDNs) |
 | **Geheimnisse** | Werden manuell in die lokale `.env` eingetragen (nie abgefragt, gespeichert oder geloggt); `.env` standardmäßig von Backups ausgeschlossen |
 | **Speicherschutz** | Medien `:ro,rslave` in Jellyfin/Maintainerr/`media-sync`; startet fail-closed nicht ohne `.mount_ok`-Canary (bzw. auf dem Root-Dateisystem) |
 | **Destruktive Aktionen** | Retention, Pruning, Deletion-Sync und Auto-Updates standardmäßig **AUS / Dry-run**; Details zu den drei Speichermodi in [FEATURES.de.md](FEATURES.de.md#drei-unterschiedliche-speichermodi-alle-standardmäßig-aus--dry-run) |
@@ -78,7 +81,7 @@ Mount-Canary-Einrichtung steht in [QUICKSTART.md](QUICKSTART.md); Dienstverdraht
 flowchart LR
   subgraph Setup["Gemeinsame Setup-Schicht (ohne Secrets)"]
     CLI["scripts/install.py\n(DE / EN CLI)"]
-    WEB["scripts/web_panel.py\n(127.0.0.1 nur Planung)"]
+    WEB["scripts/web_panel.py\n(127.0.0.1 Planung / --enable-apply)"]
     CORE["installer_schema.json\ninstaller_core.py + i18n"]
     CLI --> CORE
     WEB --> CORE
@@ -162,13 +165,17 @@ python3 scripts/media_sync.py --mock-demo
 
 </details>
 
-## Roadmap (geplant — noch nicht aktiv)
+## Roadmap
 
 1. **Diagnose & sicheres Recovery (#1 + #7 — Umgesetzt):** Read-only-`--doctor`-Modus (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) kombiniert mit atomarem `0600`-`install_in_progress`-Recovery-Journal, exklusivem Apply-Lock und explizitem `--resume`.
-2. **Plug-and-play-Verdrahtung & autorisiertes Panel (`#2` Umgesetzt; `#3`–`#4` Geplant):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr bewusst manuell geführt) ist umgesetzt; explizites `--enable-apply` im Web-Panel und Browser-Bootstrap-Vorschau/Apply bleiben geplant.
+2. **Plug-and-play-Verdrahtung & autorisiertes Panel (`#2` + `#3` Umgesetzt; `#4` Geplant):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; Seerr/Bazarr bewusst manuell geführt) sowie explizites Opt-in `--enable-apply` im Web-Panel sind umgesetzt; Browser-Bootstrap-Vorschau/Apply bleibt geplant.
 3. **Zuverlässigkeit & Multi-Arch (#5, #6, #8 + QS):** Kontrolliertes `update_stack.py` (Health-Check & Rollback), Mount-Ausfall-Schutz, synthetische Screenshots/Browser-E2E, ARM64-CI-Matrix, Jellyfin-12-Timing-Test und echter Installer-E2E.
 
-Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Keiner dieser Punkte ist bisher aktiv.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Die Punkte #4–#6, #8 und die QS-Aufgaben sind weiterhin geplant.)*
+
+## Über dieses Projekt
+
+Dieser Blueprint entstand aus einem über Monate gewachsenen persönlichen Medienserver-Setup und wurde mit KI-Unterstützung generalisiert, weiterentwickelt, dokumentiert und getestet, damit auch Einsteiger ihn nutzen können. Er enthält bewusst keine privaten Details, keine echten Medien oder Zugangsdaten und macht keine übertriebenen Sicherheitsversprechen — starte in einer isolierten Testumgebung mit aktivem Dry-run.
 
 ## Dokumentation
 

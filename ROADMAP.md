@@ -5,13 +5,13 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** **Milestone 1 (`#1` + `#7`)** and **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)** are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
+> **Status:** **Milestone 1 (`#1` + `#7`)**, **Milestone 2 (`#2` — core + Prowlarr→`*arr`, 0 indexers; Seerr & Bazarr intentionally guided manual steps)**, and **Milestone 3 (`#3` — opt-in `--enable-apply` in `scripts/web_panel.py`; default stays read-only/plan-only)** are **implemented**. Every other item below remains **Planned** (not implemented or active yet). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 
 - **Zero preconfigured sources or indexers:** No bundled Usenet providers, torrent trackers, indexer lists, or copyrighted downloads.
 - **Zero secrets in code, UI responses, logs, or state:** API keys, passwords, and tokens remain local in `0600` `.env` or upstream config files and are never echoed to the browser or git.
-- **No raw Docker socket in the Web Control Panel:** Phase 1 stays strictly read-only / plan-only; any future local mutation requires an explicit opt-in flag (`--enable-apply`), CSRF protection, and hash-bound confirmation.
+- **No raw Docker socket in the Web Control Panel:** The default mode stays strictly read-only / plan-only; local apply and separate stack start require the explicit CLI flag (`--enable-apply`), loopback binding, CSRF/Host/Origin checks, single-use nonce, and `plan_sha256`-bound confirmation (still zero raw Docker socket and zero stop/down/prune/update/bootstrap-apply routes).
 - **No unverified updates or `:latest` tags:** All services stay version- or digest-pinned; auto-updates remain off by default.
 - **Fail-closed defaults & clean-room code:** Loopback-only (`127.0.0.1`) bindings, mount canary guards, dry-run previews, zero foreign code copying, and pure Python stdlib wherever possible.
 
@@ -21,7 +21,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 | :--- | :--- | :--- | :--- |
 | **1. Diagnostics & Safe Recovery** | **#1** Read-only `doctor` mode + **#7** `install_in_progress` marker & `--resume` | **Implemented** | Immediate beginner-friendly diagnosis and safe recovery after interrupted setups |
 | **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | **Implemented** *(Seerr/Bazarr manual)* | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`) with **0 indexers** |
-| **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | Planned | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
+| **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | **Implemented** *(opt-in `--enable-apply`)* | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
 | **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | Planned | Complete first-run flow inside the loopback UI without exposing any secret values |
 | **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | Planned | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
 | **6. Mount-Outage Scan Guard** | **#6** Opt-in library-scan inhibition in `media-sync` | Planned | Protect library metadata when storage mounts disappear or flap |
@@ -67,7 +67,8 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Per-service `401`/timeout failures are isolated and do not crash wiring of healthy services.
 
 ### #3 — Explicitly Locally Authorized Apply & Start in Web Panel *(Milestone 3)*
-- **Status:** Planned
+- **Status:** **Implemented** (CLI-only `--enable-apply` and `--authorized-data-root`, default `404` / read-only; two-step short-lived single-use nonce bound to session, action, `plan_sha256`, and config hash; server-fixed roots with traversal/symlink checks; `run_host_setup=False`; separate readiness-gated Start; isolated `web-panel-apply-e2e` CI job)
+- **Honest scope:** Zero `stop`/`down`/`prune`/`remove-orphans`/`update`/`bootstrap-apply`/host-setup/raw Docker-socket routes. The new Apply/Start UI controls are verified via HTTP/static checks and the isolated Compose E2E job in CI, not yet clicked through in a desktop browser (headless CI has no browser binary).
 - **Value:** Enables one-place local setup directly inside the browser while keeping `scripts/web_panel.py` strictly read-only / plan-only unless started explicitly with an opt-in flag (`--enable-apply`).
 - **Effort:** Medium
 - **Dependencies:** #1 and #7 recommended; separate confirmation nonce / `plan_sha256` binding.

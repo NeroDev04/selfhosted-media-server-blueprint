@@ -503,7 +503,7 @@ class InstallerCleanHostTests(unittest.TestCase):
         self.assertEqual(rc1, 0)
         self.assertFalse(self.env_out.exists())
 
-        answers_accept = answers_refuse[:-1] + ["y"]
+        answers_accept = answers_refuse[:-1] + ["y", ""]
         with mock.patch("builtins.input", side_effect=answers_accept):
             with mock.patch.object(sys.stdin, "isatty", return_value=True):
                 rc2 = install_cli.main(
@@ -513,6 +513,274 @@ class InstallerCleanHostTests(unittest.TestCase):
         self.assertTrue(self.env_out.is_file())
         self.assertTrue(self.state_out.is_file())
         self.assertEqual(os.stat(self.env_out).st_mode & 0o777, 0o600)
+
+
+class InstallerOptionalStartTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.schema = ic.load_schema()
+        self.env_out = self.root / ".env"
+        self.state_out = self.root / "runtime" / "installer-state.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _base_cfg(self, *, profiles: list[str] | None = None, overlays: list[str] | None = None) -> dict:
+        cfg = ic.default_config(self.schema)
+        cfg["base"].update({
+            "timezone": "UTC",
+            "config_dir": str(self.root / "config"),
+            "data_root": str(self.root / "data"),
+            "media_dir": str(self.root / "media"),
+            "transcode_dir": str(self.root / "transcode"),
+            "backup_dir": str(self.root / "backups"),
+            "mirror_dir": "",
+            "bind_address": "127.0.0.1",
+            "mount_guard_require_separate_device": False,
+            "tier": "compact",
+        })
+        cfg["profiles"] = list(profiles or [])
+        cfg["overlays"] = list(overlays or [])
+        return cfg
+
+    def _write_canaries(self) -> None:
+        for sub in ("data", "media"):
+            p = self.root / sub / ".mount_ok"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("", encoding="utf-8")
+
+    def test_start_refused_in_dry_run_and_skipped_on_plain_apply(self) -> None:
+        cfg = self._base_cfg(profiles=["media-management"])
+        cp_dry = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS / "install.py"),
+                "--config-json", json.dumps(cfg),
+                "--env-output", str(self.env_out),
+                "--state-file", str(self.state_out),
+                "--dry-run", "--start-stack", "--json",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(cp_dry.returncode, 2)
+        self.assertFalse(json.loads(cp_dry.stdout)["started"])
+        self.assertFalse(self.env_out.exists())
+
+        cp_apply = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS / "install.py"),
+                "--config-json", json.dumps(cfg),
+                "--env-output", str(self.env_out),
+                "--state-file", str(self.state_out),
+                "--apply", "--yes", "--json",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(cp_apply.returncode, 0, cp_apply.stderr + cp_apply.stdout)
+        data = json.loads(cp_apply.stdout)
+        self.assertTrue(data["applied"])
+        self.assertFalse(data["start_result"]["started"])
+        self.assertTrue(data["start_result"]["skipped"])
+        self.assertEqual(data["start_result"]["reason"], "not_requested")
+
+    def test_start_readiness_blocks_missing_prereqs_without_leaking_secrets(self) -> None:
+        cfg = self._base_cfg(profiles=["tools", "remote-cloudflare", "monitoring", "proxy"])
+        res = ic.apply_plan(
+            cfg,
+            self.schema,
+            env_output=self.env_out,
+            state_output=self.state_out,
+            dry_run=False,
+            confirm_risky=True,
+            run_host_setup=False,
+        )
+        self.assertTrue(res["applied"])
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd, **_kw):
+            calls.append(list(cmd))
+            if "info" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "daemon down")
+            if "version" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "no compose")
+            return subprocess.CompletedProcess(cmd, 1, "", "bad config")
+
+        rd = ic.check_start_readiness(
+            res["plan"],
+            env_output=self.env_out,
+            repo_root=REPO_ROOT,
+            runner=fake_runner,
+            which=lambda _name: "/usr/bin/docker",
+        )
+        self.assertFalse(rd["ready"])
+        joined = "\n".join(rd["blockers"])
+        for expected in (
+            "CODE_SERVER_PASSWORD",
+            "CLOUDFLARE_TUNNEL_TOKEN",
+            "BESZEL_AGENT_KEY",
+            "BESZEL_AGENT_TOKEN",
+            "Caddyfile",
+            "DATA_ROOT",
+            "MEDIA_DIR",
+            "Docker daemon",
+            "Docker Compose plugin",
+            "failed validation",
+        ):
+            self.assertIn(expected, joined)
+        self.assertFalse(any("up" in c for c in calls))
+
+        # No docker binary on PATH
+        rd_nodocker = ic.check_start_readiness(
+            res["plan"],
+            env_output=self.env_out,
+            repo_root=REPO_ROOT,
+            runner=fake_runner,
+            which=lambda _name: None,
+        )
+        self.assertFalse(rd_nodocker["ready"])
+        self.assertTrue(any("not found on PATH" in b for b in rd_nodocker["blockers"]))
+
+    def test_start_stack_exact_profiles_overlays_and_error_sanitization(self) -> None:
+        cfg = self._base_cfg(
+            profiles=["media-management", "usenet"],
+            overlays=["integrity-hooks"],
+        )
+        res = ic.apply_plan(
+            cfg,
+            self.schema,
+            env_output=self.env_out,
+            state_output=self.state_out,
+            dry_run=False,
+            run_host_setup=False,
+        )
+        self.assertTrue(res["applied"])
+        self._write_canaries()
+        # Separate-device guard blocks when enabled and dirs share a device
+        env_sep = self.env_out.read_text(encoding="utf-8").replace(
+            "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false",
+            "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true",
+        )
+        self.env_out.write_text(env_sep, encoding="utf-8")
+        rd_sep = ic.check_start_readiness(
+            res["plan"],
+            env_output=self.env_out,
+            repo_root=REPO_ROOT,
+            runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "27.0", ""),
+            which=lambda _name: "/usr/bin/docker",
+        )
+        self.assertFalse(rd_sep["ready"])
+        self.assertTrue(any("distinct devices" in b for b in rd_sep["blockers"]))
+
+        # Switch back to single-disk synthetic mode and verify exact up -d command
+        self.env_out.write_text(
+            env_sep.replace(
+                "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true",
+                "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=false",
+            ),
+            encoding="utf-8",
+        )
+        captured: list[list[str]] = []
+
+        def ok_runner(cmd, **_kw):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        st_ok = ic.start_stack(
+            res["plan"],
+            env_output=self.env_out,
+            repo_root=REPO_ROOT,
+            dry_run=False,
+            start_requested=True,
+            runner=ok_runner,
+            which=lambda _name: "/usr/bin/docker",
+        )
+        self.assertTrue(st_ok["started"])
+        up_cmd = captured[-1]
+        self.assertEqual(up_cmd[:4], ["docker", "compose", "--env-file", str(self.env_out)])
+        self.assertIn(str(REPO_ROOT / "docker-compose.yml"), up_cmd)
+        self.assertIn(str(REPO_ROOT / "compose" / "integrity-hooks.yml"), up_cmd)
+        self.assertIn("--profile", up_cmd)
+        self.assertIn("media-management", up_cmd)
+        self.assertIn("usenet", up_cmd)
+        self.assertNotIn("monitoring", up_cmd)
+        self.assertNotIn("--remove-orphans", up_cmd)
+        self.assertNotIn("down", up_cmd)
+        self.assertEqual(up_cmd[-2:], ["up", "-d"])
+
+        # Simulate docker compose up failure with secret text and verify sanitization
+        def fail_up_runner(cmd, **_kw):
+            if cmd[-2:] == ["up", "-d"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "boom api_key=SECRET_XYZ99")
+            return subprocess.CompletedProcess(cmd, 0, "27.0", "")
+
+        st_fail = ic.start_stack(
+            res["plan"],
+            env_output=self.env_out,
+            repo_root=REPO_ROOT,
+            dry_run=False,
+            start_requested=True,
+            runner=fail_up_runner,
+            which=lambda _name: "/usr/bin/docker",
+        )
+        self.assertFalse(st_fail["started"])
+        self.assertEqual(st_fail["reason"], "compose_up_failed")
+        self.assertNotIn("SECRET_XYZ99", st_fail["error"])
+        self.assertTrue(st_fail["manual_next_steps"])
+
+    def test_interactive_start_defaults_no_and_opt_in_starts_only_after_apply(self) -> None:
+        base_answers = [
+            "UTC",
+            str(self.root / "config"),
+            str(self.root / "data"),
+            str(self.root / "media"),
+            str(self.root / "transcode"),
+            str(self.root / "backups"),
+            "",
+            "127.0.0.1",
+            "n",
+            "compact",
+            "n",
+            "n",
+            "n",
+            "n",
+            "y",
+            "y",
+        ]
+        # Default empty answer to start prompt -> does NOT start
+        with mock.patch("builtins.input", side_effect=base_answers + [""]):
+            with mock.patch.object(sys.stdin, "isatty", return_value=True):
+                with mock.patch.object(ic, "start_stack") as m_start:
+                    rc = install_cli.main(
+                        ["--env-output", str(self.env_out), "--state-file", str(self.state_out)]
+                    )
+        self.assertEqual(rc, 0)
+        m_start.assert_not_called()
+
+        # Explicit "y" to separate start prompt calls start_stack with start_requested=True
+        fresh_state = self.root / "runtime" / "installer-state-2.json"
+        with mock.patch("builtins.input", side_effect=base_answers + ["y"]):
+            with mock.patch.object(sys.stdin, "isatty", return_value=True):
+                with mock.patch.object(
+                    ic,
+                    "start_stack",
+                    return_value={
+                        "started": True,
+                        "skipped": False,
+                        "compose_command_display": "docker compose up -d",
+                        "readiness": {"blockers": [], "warnings": []},
+                    },
+                ) as m_start:
+                    rc2 = install_cli.main(
+                        ["--env-output", str(self.env_out), "--state-file", str(fresh_state), "--allow-overwrite"]
+                    )
+        self.assertEqual(rc2, 0)
+        m_start.assert_called_once()
+        self.assertTrue(m_start.call_args.kwargs["start_requested"])
+        self.assertFalse(m_start.call_args.kwargs["dry_run"])
 
 
 if __name__ == "__main__":

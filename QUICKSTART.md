@@ -31,8 +31,11 @@ python3 scripts/install.py --list-options
 python3 scripts/install.py --check-prereqs --json
 python3 scripts/install.py --profiles media-management,usenet,automation --overlays integrity-hooks --plan --json
 
-# Resume from previous non-secret state or apply explicitly (creates 0600 files; never asks for secrets)
+# Resume from previous non-secret state or apply explicitly (creates 0600 files; never asks for secrets or starts containers)
 python3 scripts/install.py --resume --profiles media-management,usenet --prepare-dirs --apply --yes
+
+# Separate opt-in to start ONLY the selected stack after apply and readiness checks pass (default is NO):
+python3 scripts/install.py --resume --profiles media-management,usenet --apply --yes --allow-overwrite --start-stack
 ```
 
 Safety notes:

@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 import setup_wizard
+from toolkit.http_client import sanitize_text
 from toolkit.sync_config import SyncSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -789,3 +790,257 @@ def apply_plan(
 
     result["applied"] = True
     return result
+
+
+_REQUIRED_SECRETS_BY_PROFILE: dict[str, tuple[str, ...]] = {
+    "tools": ("CODE_SERVER_PASSWORD",),
+    "remote-cloudflare": ("CLOUDFLARE_TUNNEL_TOKEN",),
+    "monitoring": ("BESZEL_AGENT_KEY", "BESZEL_AGENT_TOKEN"),
+}
+_AUTOMATION_KEY_NAMES: tuple[str, ...] = (
+    "JELLYFIN_API_KEY",
+    "RADARR_API_KEY",
+    "SONARR_API_KEY",
+    "SABNZBD_API_KEY",
+    "SEERR_API_KEY",
+)
+
+
+def _compose_prefix_args(
+    plan: dict[str, Any],
+    *,
+    env_output: Path,
+    repo_root: Path,
+) -> tuple[list[str], list[str]]:
+    base_compose = repo_root / "docker-compose.yml"
+    cmd = ["docker", "compose", "--env-file", str(env_output), "-f", str(base_compose)]
+    missing_files: list[str] = []
+    if not base_compose.is_file():
+        missing_files.append(str(base_compose))
+    for ov_rel in plan.get("overlay_files", []):
+        ov_path = repo_root / ov_rel
+        if not ov_path.is_file():
+            missing_files.append(str(ov_path))
+        cmd.extend(["-f", str(ov_path)])
+    for prof in plan.get("profiles", []):
+        cmd.extend(["--profile", str(prof)])
+    return cmd, missing_files
+
+
+def check_start_readiness(
+    plan: dict[str, Any],
+    *,
+    env_output: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Any = subprocess.run,
+    which: Any = shutil.which,
+) -> dict[str, Any]:
+    """Verify prerequisites before starting the selected stack (never returns secret values)."""
+    blockers: list[str] = []
+    warnings: list[str] = []
+    profiles = set(plan.get("profiles", []))
+    prefix_cmd, missing_compose = _compose_prefix_args(plan, env_output=env_output, repo_root=repo_root)
+    up_cmd = [*prefix_cmd, "up", "-d"]
+    display_cmd = " ".join(up_cmd)
+
+    if env_output.is_symlink() or not env_output.is_file():
+        blockers.append(f"Environment file missing or symlink: {env_output}")
+        env_map: dict[str, str] = {}
+    else:
+        env_map = _parse_env_file_map(env_output)
+
+    for mf in missing_compose:
+        blockers.append(f"Missing Compose file: {mf}")
+
+    # Required local secret presence (values are NEVER returned, logged, or printed)
+    for prof, req_keys in _REQUIRED_SECRETS_BY_PROFILE.items():
+        if prof in profiles:
+            for key in req_keys:
+                if not env_map.get(key, "").strip():
+                    blockers.append(f"Profile '{prof}' requires non-empty local setting '{key}' in {env_output}.")
+
+    if "proxy" in profiles:
+        cfg_dir = env_map.get("CONFIG_DIR", "./runtime/config").strip() or "./runtime/config"
+        caddyfile = Path(cfg_dir) / "caddy" / "Caddyfile"
+        if not caddyfile.is_absolute():
+            caddyfile = repo_root / caddyfile
+        if not caddyfile.is_file():
+            blockers.append(f"Profile 'proxy' requires Caddyfile at {caddyfile} (copy from templates/caddy/Caddyfile.example).")
+
+    if "quality-profiles" in profiles:
+        cfg_dir = env_map.get("CONFIG_DIR", "./runtime/config").strip() or "./runtime/config"
+        rec_cfg = Path(cfg_dir) / "recyclarr" / "recyclarr.yml"
+        if not rec_cfg.is_absolute():
+            rec_cfg = repo_root / rec_cfg
+        if not rec_cfg.is_file():
+            warnings.append(f"Profile 'quality-profiles' has no {rec_cfg} yet (one-shot container will exit until configured).")
+
+    if "automation" in profiles and not any(env_map.get(k, "").strip() for k in _AUTOMATION_KEY_NAMES):
+        warnings.append("Profile 'automation' has no service API keys set yet; media-sync stays safe/idle until configured locally.")
+
+    if ("monitoring" in profiles or "updates" in profiles) and not env_map.get("DOCKER_GID", "").strip():
+        warnings.append("DOCKER_GID is empty; socket-proxy falls back to 65534:65534 and may not read /var/run/docker.sock.")
+
+    # Mount canary and optional separate-device guard (mirrors require_mount_entrypoint.sh)
+    mg_enabled = env_map.get("MOUNT_GUARD_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    if mg_enabled:
+        canary_name = env_map.get("MOUNT_GUARD_CANARY_NAME", ".mount_ok").strip() or ".mount_ok"
+        data_root_raw = env_map.get("DATA_ROOT", "./runtime/data").strip() or "./runtime/data"
+        media_dir_raw = env_map.get("MEDIA_DIR", "./runtime/media").strip() or "./runtime/media"
+        data_root = Path(data_root_raw) if Path(data_root_raw).is_absolute() else (repo_root / data_root_raw)
+        media_dir = Path(media_dir_raw) if Path(media_dir_raw).is_absolute() else (repo_root / media_dir_raw)
+        if not (data_root / canary_name).is_file():
+            blockers.append(f"Missing mount canary in DATA_ROOT: {data_root / canary_name}")
+        if not (media_dir / canary_name).is_file():
+            blockers.append(f"Missing mount canary in MEDIA_DIR: {media_dir / canary_name}")
+        req_sep = env_map.get("MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE", "true").strip().lower() not in ("0", "false", "no", "off")
+        if req_sep:
+            sep, sep_reason = setup_wizard.detect_storage_separation(str(data_root), str(media_dir))
+            if sep is not True:
+                blockers.append(
+                    f"MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true requires distinct devices ({sep_reason})."
+                )
+
+    docker_ok = bool(which("docker"))
+    if not docker_ok:
+        blockers.append("Docker CLI ('docker') not found on PATH.")
+    else:
+        try:
+            cp_info = runner(
+                ["docker", "info", "--format", "{{.ServerVersion}}"],
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if cp_info.returncode != 0:
+                blockers.append("Docker daemon is not reachable (check service status and user permissions).")
+        except (OSError, subprocess.SubprocessError) as exc:
+            blockers.append(f"Docker daemon check failed: {sanitize_text(type(exc).__name__)}")
+
+        try:
+            cp_ver = runner(
+                ["docker", "compose", "version"],
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if cp_ver.returncode != 0:
+                blockers.append("Docker Compose plugin ('docker compose') is not available.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            blockers.append(f"Docker Compose check failed: {sanitize_text(type(exc).__name__)}")
+
+        if not missing_compose and not (env_output.is_symlink() or not env_output.is_file()):
+            try:
+                cp_cfg = runner(
+                    [*prefix_cmd, "config", "--quiet"],
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                if cp_cfg.returncode != 0:
+                    detail = sanitize_text((cp_cfg.stderr or cp_cfg.stdout or "").strip())[:240]
+                    blockers.append(f"Generated Compose configuration failed validation: {detail or f'exit {cp_cfg.returncode}'}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                blockers.append(f"Compose validation failed: {sanitize_text(type(exc).__name__)}")
+
+    return {
+        "ready": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "compose_command": up_cmd,
+        "compose_command_display": display_cmd,
+        "manual_next_steps": list(plan.get("manual_next_steps", [])),
+    }
+
+
+def start_stack(
+    plan: dict[str, Any],
+    *,
+    env_output: Path,
+    repo_root: Path = REPO_ROOT,
+    dry_run: bool = True,
+    start_requested: bool = False,
+    runner: Any = subprocess.run,
+    which: Any = shutil.which,
+) -> dict[str, Any]:
+    """Start ONLY the selected Compose profiles/overlays after explicit opt-in and readiness checks."""
+    if dry_run:
+        return {
+            "started": False,
+            "skipped": True,
+            "reason": "dry_run",
+            "readiness": None,
+            "error": "",
+            "manual_next_steps": list(plan.get("manual_next_steps", [])),
+        }
+    if not start_requested:
+        return {
+            "started": False,
+            "skipped": True,
+            "reason": "not_requested",
+            "readiness": None,
+            "error": "",
+            "manual_next_steps": list(plan.get("manual_next_steps", [])),
+        }
+
+    readiness = check_start_readiness(
+        plan,
+        env_output=env_output,
+        repo_root=repo_root,
+        runner=runner,
+        which=which,
+    )
+    if not readiness["ready"]:
+        return {
+            "started": False,
+            "skipped": False,
+            "reason": "prerequisites_not_met",
+            "readiness": readiness,
+            "error": "Start prerequisites not met; no containers were started.",
+            "manual_next_steps": readiness["manual_next_steps"],
+        }
+
+    try:
+        cp = runner(
+            readiness["compose_command"],
+            text=True,
+            capture_output=True,
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "started": False,
+            "skipped": False,
+            "reason": "start_exception",
+            "readiness": readiness,
+            "exit_code": None,
+            "error": f"Failed to start stack: {sanitize_text(str(exc))[:240]}",
+            "manual_next_steps": readiness["manual_next_steps"],
+        }
+
+    if cp.returncode != 0:
+        detail = sanitize_text((cp.stderr or cp.stdout or "").strip())[:300]
+        return {
+            "started": False,
+            "skipped": False,
+            "reason": "compose_up_failed",
+            "readiness": readiness,
+            "exit_code": cp.returncode,
+            "error": f"docker compose up failed (exit {cp.returncode}): {detail}",
+            "manual_next_steps": readiness["manual_next_steps"],
+        }
+
+    return {
+        "started": True,
+        "skipped": False,
+        "reason": "started",
+        "readiness": readiness,
+        "exit_code": 0,
+        "compose_command_display": readiness["compose_command_display"],
+        "error": "",
+        "manual_next_steps": readiness["manual_next_steps"],
+    }

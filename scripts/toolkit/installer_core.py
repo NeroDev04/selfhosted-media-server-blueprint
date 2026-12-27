@@ -1242,14 +1242,21 @@ def check_start_readiness(
     if ("monitoring" in profiles or "updates" in profiles) and not env_map.get("DOCKER_GID", "").strip():
         warnings.append("DOCKER_GID is empty; socket-proxy falls back to 65534:65534 and may not read /var/run/docker.sock.")
 
+    # Nested mountpoint check (always required because /data is mounted read-only in core Jellyfin)
+    data_root_raw = env_map.get("DATA_ROOT", "./runtime/data").strip() or "./runtime/data"
+    media_dir_raw = env_map.get("MEDIA_DIR", "./runtime/media").strip() or "./runtime/media"
+    data_root = Path(data_root_raw) if Path(data_root_raw).is_absolute() else (repo_root / data_root_raw)
+    media_dir = Path(media_dir_raw) if Path(media_dir_raw).is_absolute() else (repo_root / media_dir_raw)
+    nested_mp = data_root / "media"
+    if not nested_mp.is_dir() or nested_mp.is_symlink():
+        blockers.append(
+            f"Missing nested mountpoint directory: {nested_mp} (required because /data is mounted read-only; create it or run `./scripts/setup_host.sh --apply`)."
+        )
+
     # Mount canary and optional separate-device guard (mirrors require_mount_entrypoint.sh)
     mg_enabled = env_map.get("MOUNT_GUARD_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
     if mg_enabled:
         canary_name = env_map.get("MOUNT_GUARD_CANARY_NAME", ".mount_ok").strip() or ".mount_ok"
-        data_root_raw = env_map.get("DATA_ROOT", "./runtime/data").strip() or "./runtime/data"
-        media_dir_raw = env_map.get("MEDIA_DIR", "./runtime/media").strip() or "./runtime/media"
-        data_root = Path(data_root_raw) if Path(data_root_raw).is_absolute() else (repo_root / data_root_raw)
-        media_dir = Path(media_dir_raw) if Path(media_dir_raw).is_absolute() else (repo_root / media_dir_raw)
         if not (data_root / canary_name).is_file():
             blockers.append(f"Missing mount canary in DATA_ROOT: {data_root / canary_name}")
         if not (media_dir / canary_name).is_file():

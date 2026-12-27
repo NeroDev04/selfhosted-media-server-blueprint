@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           ISO=/tmp/bp-web-apply-e2e
           rm -rf "$ISO"
-          mkdir -p "$ISO/runtime/config" "$ISO/runtime/data" "$ISO/runtime/media" "$ISO/runtime/transcode" "$ISO/runtime/backups"
+          mkdir -p "$ISO/runtime/config" "$ISO/runtime/data/media" "$ISO/runtime/media" "$ISO/runtime/transcode" "$ISO/runtime/backups"
           cp docker-compose.yml .env.example "$ISO/"
           cp -r compose scripts "$ISO/"
           touch "$ISO/runtime/data/.mount_ok" "$ISO/runtime/media/.mount_ok"

@@ -545,6 +545,7 @@ class InstallerOptionalStartTests(unittest.TestCase):
         return cfg
 
     def _write_canaries(self) -> None:
+        (self.root / "data" / "media").mkdir(parents=True, exist_ok=True)
         for sub in ("data", "media"):
             p = self.root / sub / ".mount_ok"
             p.parent.mkdir(parents=True, exist_ok=True)

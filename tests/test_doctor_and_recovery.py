@@ -318,6 +318,7 @@ class DoctorTests(unittest.TestCase):
         self.data_dir = self.base / "data"
         self.media_dir = self.base / "media"
         self.data_dir.mkdir()
+        (self.data_dir / "media").mkdir()
         self.media_dir.mkdir()
         (self.data_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
         (self.media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")

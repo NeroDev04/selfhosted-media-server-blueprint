@@ -568,11 +568,19 @@ class WebPanelAuthorizedApplyTests(unittest.TestCase):
         self.assertFalse(sp1["ready"])
         self.assertEqual(sp1["nonce"], "")
 
-        # 8. Create canaries -> Start prepare succeeds -> Start executes ONLY exact core compose up -d (no unselected profiles/prune/stop)
+        # 8. Canaries alone without nested data/media mountpoint must still block start
         (self.auth_root / "data").mkdir()
         (self.auth_root / "media").mkdir()
         (self.auth_root / "data" / ".mount_ok").write_text("ok\n", encoding="utf-8")
         (self.auth_root / "media" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        st_sp_nm, _, data_sp_nm = self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)
+        self.assertEqual(st_sp_nm, 200)
+        sp_nm = json.loads(data_sp_nm)
+        self.assertFalse(sp_nm["ready"])
+        self.assertTrue(any("mountpoint" in b.lower() for b in sp_nm["blockers"]), sp_nm)
+
+        # Create nested mountpoint data/media -> Start prepare succeeds -> Start executes ONLY exact core compose up -d
+        (self.auth_root / "data" / "media").mkdir()
         st_sp2, _, data_sp2 = self._req("POST", "/api/start/prepare", json.dumps({"config": cfg}), sess_a)
         self.assertEqual(st_sp2, 200)
         sp2 = json.loads(data_sp2)

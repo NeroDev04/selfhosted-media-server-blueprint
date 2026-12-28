@@ -371,7 +371,7 @@ class TestAutoRetentionTimeProgressionAndSafety(unittest.TestCase):
             r60 = run_auto_retention_task(
                 radarr=rad, sonarr=_FakeSonarr([]), jellyfin=jf, maintainerr=_FakeMaint(), seerr=seerr,
                 sab=_FakeSab(), guard=_FakeGuard(), settings=s,
-                seerr_requests=[{"id": 9, "type": "movie", "media": {"id": 90, "tmdbId": 11}}],
+                seerr_requests=[{"id": 9, "type": "movie", "status": 2, "media": {"id": 90, "tmdbId": 11, "status": 5}}],
                 total_bytes=100, used_bytes=82, active_terms=set(),
                 guardian_state=gstate, journal=journal, persist_state_fn=lambda: (saved.append("persisted") or True),
                 apply_actions=True, now_dt=d0 + datetime.timedelta(days=60), now_ts=2000.0,
@@ -482,7 +482,7 @@ class TestAutoRetentionTimeProgressionAndSafety(unittest.TestCase):
                 jellyfin=_FakeJellyfin(series_items=[{"Id": "jf-10", "ProviderIds": {"Tvdb": "777"}}]),
                 maintainerr=_FakeMaint(), seerr=seerr, sab=_FakeSab(), guard=_FakeGuard(),
                 settings=s,
-                seerr_requests=[{"id": 55, "type": "tv", "media": {"id": 88, "tvdbId": 777}, "seasons": [{"seasonNumber": 1}]}],
+                seerr_requests=[{"id": 55, "type": "tv", "status": 2, "media": {"id": 88, "tvdbId": 777, "status": 5}, "seasons": [{"seasonNumber": 1}]}],
                 total_bytes=100, used_bytes=85, active_terms=set(),
                 guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
             )

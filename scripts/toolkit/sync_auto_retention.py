@@ -50,7 +50,18 @@ from .http_client import sanitize_text
 from .media_check import FAR_FUTURE, parse_iso_date
 from .media_titles import extract_canonical_title, extract_title_number_tokens, matches_title, normalize_title
 from .sync_config import SyncSettings
-from .sync_media_ops import has_protected_tag, identity_keys, path_keys
+from .sync_media_ops import (
+    SEERR_REQUEST_DECLINED,
+    extract_seerr_request_seasons,
+    has_protected_tag,
+    identity_keys,
+    match_seerr_request_identity,
+    parse_positive_id_str,
+    parse_seerr_season_int,
+    parse_seerr_status_int,
+    path_keys,
+    seerr_request_is_active_protection,
+)
 from .sync_retention import compute_storage_stage
 
 UTC = datetime.timezone.utc
@@ -62,28 +73,11 @@ WARNING_COOLDOWN_SEC = 3600.0
 
 
 def _parse_season_int(val: Any) -> Optional[int]:
-    """Parse a non-negative season number, rejecting None, bool, negative, and invalid values."""
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, int):
-        return val if val >= 0 else None
-    if isinstance(val, str):
-        text = val.strip()
-        if text.isdigit():
-            return int(text)
-    return None
+    return parse_seerr_season_int(val)
 
 
 def _positive_id_str(val: Any) -> str:
-    """Return canonical positive integer ID string, or empty string for invalid/bool/zero."""
-    if val is None or isinstance(val, bool):
-        return ""
-    if isinstance(val, int):
-        return str(val) if val > 0 else ""
-    text = str(val).strip()
-    if text.isdigit() and int(text) > 0:
-        return str(int(text))
-    return ""
+    return parse_positive_id_str(val)
 
 
 def season_identity_keys(series: dict[str, Any], season_num: int) -> list[str]:
@@ -617,6 +611,7 @@ def _collect_candidates(
         "too_young": 0, "missing_import_date": 0, "recent_watch": 0, "favorites": 0,
         "active_stream": 0, "active_download": 0, "binge": 0, "last_season_guarded": 0,
         "unsafe_path": 0, "maintainerr_excluded": 0, "maintainerr_id_unresolved": 0,
+        "seerr_active_request": 0, "seerr_id_conflict": 0,
     }
     sessions = jellyfin.sessions()
     if not isinstance(sessions, list):
@@ -665,23 +660,19 @@ def _collect_candidates(
     s2_min_age_sec = settings.storage_stage2_min_age_hours * 3600.0
     allow_fav_del = stage >= 3 and settings.stage3_delete_favorites
 
-    active_tv_seasons: dict[tuple[str, str], set[int]] = {}
+    # Validate Seerr request records upfront (fail-closed on malformed structure or TV seasons).
+    non_declined_seerr: list[dict[str, Any]] = []
     for req in (seerr_requests or []):
-        if not isinstance(req, dict) or req.get("status") == 3 or req.get("type") != "tv":
+        if not isinstance(req, dict):
+            return None, stats, "seerr_request_malformed"
+        if parse_seerr_status_int(req.get("status")) == SEERR_REQUEST_DECLINED:
             continue
-        media = req.get("media") if isinstance(req.get("media"), dict) else {}
-        snums: set[int] = set()
-        for sn in req.get("seasons") or []:
-            if not isinstance(sn, dict):
-                return None, stats, "seerr_request_season_malformed"
-            snum_val = _parse_season_int(sn.get("seasonNumber"))
-            if snum_val is None:
-                return None, stats, "seerr_request_season_malformed"
-            snums.add(snum_val)
-        if media.get("tvdbId"):
-            active_tv_seasons.setdefault(("tvdb", str(media["tvdbId"]).strip().lower()), set()).update(snums)
-        if media.get("tmdbId"):
-            active_tv_seasons.setdefault(("tmdb", str(media["tmdbId"]).strip().lower()), set()).update(snums)
+        req_type = str(req.get("type") or "").strip().lower()
+        if req_type not in ("movie", "tv") or not isinstance(req.get("media"), dict):
+            return None, stats, "seerr_request_malformed"
+        if req_type == "tv" and extract_seerr_request_seasons(req) is None:
+            return None, stats, "seerr_request_season_malformed"
+        non_declined_seerr.append(req)
 
     cands: list[dict[str, Any]] = []
 
@@ -712,6 +703,17 @@ def _collect_candidates(
                 continue
             if active_terms and _matches_any_term(title, active_terms):
                 stats["active_download"] += 1
+                continue
+            movie_seerr_block = ""
+            for req in non_declined_seerr:
+                m_match = match_seerr_request_identity(req, expected_type="movie", target_tmdb=m.get("tmdbId"))
+                if m_match in ("conflict", "invalid"):
+                    movie_seerr_block = "seerr_id_conflict"
+                    break
+                if m_match == "match" and seerr_request_is_active_protection(req):
+                    movie_seerr_block = "seerr_active_request"
+            if movie_seerr_block:
+                stats[movie_seerr_block] += 1
                 continue
             labels = [rtags.get(int(t), "").strip().lower() for t in (m.get("tags") or []) if str(t).isdigit()]
             is_tag = has_protected_tag(labels, settings.protected_tags)
@@ -855,7 +857,27 @@ def _collect_candidates(
             if season_malformed:
                 stats["missing_import_date"] += 1
                 continue
-            seerr_seasons = active_tv_seasons.get(("tvdb", str(s.get("tvdbId") or "").lower()), set()) | active_tv_seasons.get(("tmdb", str(s.get("tmdbId") or "").lower()), set())
+            matched_tv_reqs: list[dict[str, Any]] = []
+            seerr_seasons: set[int] = set()
+            tv_id_conflict = False
+            for req in non_declined_seerr:
+                s_match = match_seerr_request_identity(
+                    req,
+                    expected_type="tv",
+                    target_tmdb=s.get("tmdbId"),
+                    target_tvdb=s.get("tvdbId"),
+                )
+                if s_match in ("conflict", "invalid"):
+                    tv_id_conflict = True
+                    break
+                if s_match == "match":
+                    matched_tv_reqs.append(req)
+                    req_s = extract_seerr_request_seasons(req)
+                    if req_s:
+                        seerr_seasons.update(req_s)
+            if tv_id_conflict:
+                stats["seerr_id_conflict"] += 1
+                continue
             all_snums = sorted(set(by_season) | monitored_seasons)
 
             for snum, sfiles in sorted(by_season.items()):
@@ -863,6 +885,9 @@ def _collect_candidates(
                     bool(ef.get("path")) and _path_allowed(str(ef["path"]), allowed_roots) for ef in sfiles
                 ):
                     stats["unsafe_path"] += 1
+                    continue
+                if any(seerr_request_is_active_protection(req, target_season=snum) for req in matched_tv_reqs):
+                    stats["seerr_active_request"] += 1
                     continue
                 sw = _sw(snum)
                 season_fav = ser_fav or sw["is_favorite"]
@@ -1026,7 +1051,7 @@ def run_auto_retention_task(
     if total_bytes is None or used_bytes is None or total_bytes <= 0 or used_bytes < 0:
         res.update({"ok": False, "blocked": True, "dry_run": True, "reason": "disk_usage_unavailable"})
         return res
-    if getattr(seerr, "configured", False) and not isinstance(seerr_requests, list):
+    if getattr(seerr, "configured", False) and (not isinstance(seerr_requests, list) or not all(isinstance(x, dict) for x in seerr_requests)):
         res.update({"ok": False, "blocked": True, "dry_run": True, "reason": "seerr_requests_unavailable"})
         return res
 
@@ -1157,7 +1182,7 @@ def run_auto_retention_task(
         jit_seerr_requests = seerr_requests
         if getattr(seerr, "configured", False) and refresh_seerr_requests_fn is not None:
             refreshed_seerr = refresh_seerr_requests_fn()
-            if not isinstance(refreshed_seerr, list):
+            if not isinstance(refreshed_seerr, list) or not all(isinstance(x, dict) for x in refreshed_seerr):
                 res.update({"ok": False, "blocked": True, "reason": "jit_recheck_failed:seerr_requests_unavailable"})
                 break
             jit_seerr_requests = refreshed_seerr
@@ -1246,39 +1271,24 @@ def run_auto_retention_task(
                     res["errors"].append(f"maintainerr_remove_failed:{cid}:{ms_id}")
         if getattr(seerr, "configured", False) and isinstance(jit_seerr_requests, list):
             expected_type = "movie" if live_match["kind"] == "movie" else "tv"
-            live_tmdb = _positive_id_str(live_match["tmdb_id"])
-            live_tvdb = _positive_id_str(live_match["tvdb_id"])
             deleted_req_ids: set[str] = set()
             deleted_media_ids: set[str] = set()
             for req in jit_seerr_requests:
-                if not isinstance(req, dict) or req.get("status") == 3:
+                if not isinstance(req, dict) or parse_seerr_status_int(req.get("status")) == SEERR_REQUEST_DECLINED:
                     continue
-                req_type = str(req.get("type") or "").strip().lower()
-                if req_type != expected_type:
+                if match_seerr_request_identity(
+                    req,
+                    expected_type=expected_type,
+                    target_tmdb=live_match["tmdb_id"],
+                    target_tvdb=live_match["tvdb_id"] if expected_type == "tv" else None,
+                ) != "match":
                     continue
                 rm = req.get("media") if isinstance(req.get("media"), dict) else {}
-                m_tmdb = bool(live_tmdb and _positive_id_str(rm.get("tmdbId")) == live_tmdb)
-                m_tvdb = bool(expected_type == "tv" and live_tvdb and _positive_id_str(rm.get("tvdbId")) == live_tvdb)
-                if not (m_tmdb or m_tvdb):
-                    continue
                 if live_match["kind"] == "season":
-                    raw_seasons = req.get("seasons") or []
-                    if not isinstance(raw_seasons, list):
-                        continue
-                    rs: set[int] = set()
-                    seasons_ok = True
-                    for sn in raw_seasons:
-                        if not isinstance(sn, dict):
-                            seasons_ok = False
-                            break
-                        sn_num = _parse_season_int(sn.get("seasonNumber"))
-                        if sn_num is None:
-                            seasons_ok = False
-                            break
-                        rs.add(sn_num)
+                    rs = extract_seerr_request_seasons(req)
                     target_snum = _parse_season_int(live_match["season_number"])
                     req_id_str = _positive_id_str(req.get("id"))
-                    if seasons_ok and target_snum is not None and rs == {target_snum} and req_id_str and req_id_str not in deleted_req_ids:
+                    if rs is not None and target_snum is not None and rs == {target_snum} and req_id_str and req_id_str not in deleted_req_ids:
                         deleted_req_ids.add(req_id_str)
                         seerr.delete_request(req["id"])
                 elif live_match["kind"] in ("movie", "series_last_season"):

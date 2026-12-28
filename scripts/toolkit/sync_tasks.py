@@ -49,12 +49,15 @@ from .sync_media_ops import (
     MissingItemTracker,
     RetryCircuitBreaker,
     classify_queue_record,
+    extract_seerr_request_seasons,
     identity_keys,
     is_blocked_queue_record,
     is_delayed_queue_record,
     is_orphaned_queue_record,
     is_sab_processing_status,
     match_orphan_candidate,
+    match_seerr_request_identity,
+    parse_positive_id_str,
     queue_tracker_key,
     sab_status_map,
 )
@@ -1681,58 +1684,39 @@ def run_deletion_sync_task(
             result["proposals"].append(prop)
             pending_targets.append((app_name, client, endpoint, item, title, del_ep))
 
-    # Optional Seerr request reconciliation (strictly scoped by media type + positive IDs + valid seasons)
+    # Optional Seerr request reconciliation (strict type, non-contradicting stable IDs, valid seasons)
     matched_requests: list[tuple[int | str, str]] = []
     seen_req_ids: set[str] = set()
     if sync_seerr_requests and seerr is not None and getattr(seerr, "configured", False):
-        if not isinstance(seerr_requests, list):
+        if not isinstance(seerr_requests, list) or not all(isinstance(r, dict) for r in seerr_requests):
             result.update({"ok": False, "blocked": True, "reason": "seerr requests unavailable (fail-closed)", "dry_run": True})
         else:
-            def _pos_id(val: Any) -> str:
-                if val is None or isinstance(val, bool):
-                    return ""
-                if isinstance(val, int):
-                    return str(val) if val > 0 else ""
-                txt = str(val).strip()
-                return str(int(txt)) if txt.isdigit() and int(txt) > 0 else ""
-
-            movie_tmdb = {_pos_id(it.get("tmdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "radarr"} - {""}
-            tv_tmdb = {_pos_id(it.get("tmdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "sonarr"} - {""}
-            tv_tvdb = {_pos_id(it.get("tvdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "sonarr"} - {""}
+            conflict_found = False
             for req in seerr_requests:
-                if not isinstance(req, dict):
-                    continue
-                rid_norm = _pos_id(req.get("id"))
+                rid_norm = parse_positive_id_str(req.get("id"))
                 if not rid_norm or rid_norm in seen_req_ids:
                     continue
-                req_type = str(req.get("type") or "").strip().lower()
-                media = req.get("media") if isinstance(req.get("media"), dict) else {}
-                req_tmdb = _pos_id(media.get("tmdbId"))
-                req_tvdb = _pos_id(media.get("tvdbId"))
                 matched = False
-                if req_type == "movie":
-                    matched = bool(req_tmdb and req_tmdb in movie_tmdb)
-                elif req_type == "tv":
-                    raw_seasons = req.get("seasons")
-                    seasons_valid = True
-                    if raw_seasons is not None:
-                        if not isinstance(raw_seasons, list):
-                            seasons_valid = False
-                        else:
-                            for sn in raw_seasons:
-                                snum = sn.get("seasonNumber") if isinstance(sn, dict) else None
-                                if snum is None or isinstance(snum, bool):
-                                    seasons_valid = False
-                                    break
-                                if isinstance(snum, int):
-                                    if snum < 0:
-                                        seasons_valid = False
-                                        break
-                                elif not (isinstance(snum, str) and snum.strip().isdigit()):
-                                    seasons_valid = False
-                                    break
-                    if seasons_valid:
-                        matched = bool((req_tmdb and req_tmdb in tv_tmdb) or (req_tvdb and req_tvdb in tv_tvdb))
+                for app, _c, _e, it, _t, _d in pending_targets:
+                    exp_type = "movie" if app == "radarr" else "tv"
+                    m_status = match_seerr_request_identity(
+                        req,
+                        expected_type=exp_type,
+                        target_tmdb=it.get("tmdbId"),
+                        target_tvdb=it.get("tvdbId") if exp_type == "tv" else None,
+                    )
+                    if m_status in ("conflict", "invalid"):
+                        conflict_found = True
+                        break
+                    if m_status == "match":
+                        if exp_type == "tv" and extract_seerr_request_seasons(req) is None:
+                            continue
+                        matched = True
+                if conflict_found:
+                    matched_requests.clear()
+                    result["request_proposals"].clear()
+                    result.update({"ok": False, "blocked": True, "reason": "seerr_id_conflict", "dry_run": True})
+                    break
                 if matched:
                     rid = req["id"]
                     seen_req_ids.add(rid_norm)

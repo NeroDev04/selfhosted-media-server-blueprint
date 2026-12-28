@@ -808,22 +808,25 @@ class DiscordLiveTransport:
                 except json.JSONDecodeError:
                     return status, None, "invalid_json"
         except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            if 300 <= status < 400:
-                self._apply_error_backoff()
-                return status, None, "redirect_rejected"
-            if status == 429:
-                retry_after = extract_http_retry_after(
-                    exc,
-                    default=5.0,
-                    min_sec=1.0,
-                    max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                )
-                self._cooldown_until = max(self._cooldown_until, self._time() + retry_after)
-                return 429, None, "http_429"
-            if status >= 500:
-                self._apply_error_backoff()
-            return status, None, f"http_{status}"
+            try:
+                status = int(exc.code)
+                if 300 <= status < 400:
+                    self._apply_error_backoff()
+                    return status, None, "redirect_rejected"
+                if status == 429:
+                    retry_after = extract_http_retry_after(
+                        exc,
+                        default=5.0,
+                        min_sec=1.0,
+                        max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                    )
+                    self._cooldown_until = max(self._cooldown_until, self._time() + retry_after)
+                    return 429, None, "http_429"
+                if status >= 500:
+                    self._apply_error_backoff()
+                return status, None, f"http_{status}"
+            finally:
+                exc.close()
         except Exception as exc:
             self._apply_error_backoff()
             return None, None, self._safe_err(type(exc).__name__)

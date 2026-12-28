@@ -147,21 +147,24 @@ class WebhookNotifier:
                     if resp.status not in (400, 413):
                         return False, f"http_{resp.status}"
             except urllib.error.HTTPError as exc:
-                if 300 <= exc.code < 400:
-                    return False, "redirect_rejected"
-                if exc.code == 429:
-                    retry_after = extract_http_retry_after(
-                        exc,
-                        default=5.0,
-                        min_sec=1.0,
-                        max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                    )
-                    with self._lock:
-                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
-                    return False, "http_429"
-                if exc.code not in (400, 413):
-                    return False, f"http_{exc.code}"
-                # Fall back once to text-only JSON embed if Discord rejects attachment.
+                try:
+                    if 300 <= exc.code < 400:
+                        return False, "redirect_rejected"
+                    if exc.code == 429:
+                        retry_after = extract_http_retry_after(
+                            exc,
+                            default=5.0,
+                            min_sec=1.0,
+                            max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                        )
+                        with self._lock:
+                            self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
+                        return False, "http_429"
+                    if exc.code not in (400, 413):
+                        return False, f"http_{exc.code}"
+                    # Fall back once to text-only JSON embed if Discord rejects attachment.
+                finally:
+                    exc.close()
             except Exception as exc:
                 return False, sanitize_text(type(exc).__name__)
         req = urllib.request.Request(
@@ -178,18 +181,21 @@ class WebhookNotifier:
                     return False, "redirect_rejected"
                 return False, f"http_{resp.status}"
         except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
-                return False, "redirect_rejected"
-            if exc.code == 429:
-                retry_after = extract_http_retry_after(
-                    exc,
-                    default=5.0,
-                    min_sec=1.0,
-                    max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                )
-                with self._lock:
-                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
-                return False, "http_429"
-            return False, f"http_{exc.code}"
+            try:
+                if 300 <= exc.code < 400:
+                    return False, "redirect_rejected"
+                if exc.code == 429:
+                    retry_after = extract_http_retry_after(
+                        exc,
+                        default=5.0,
+                        min_sec=1.0,
+                        max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                    )
+                    with self._lock:
+                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
+                    return False, "http_429"
+                return False, f"http_{exc.code}"
+            finally:
+                exc.close()
         except Exception as exc:
             return False, sanitize_text(type(exc).__name__)

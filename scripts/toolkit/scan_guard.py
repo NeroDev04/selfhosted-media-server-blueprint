@@ -43,6 +43,41 @@ STATUS_OUTAGE = "outage"
 STATUS_STABILIZING = "stabilizing"
 STATUS_MANUAL_CONFIRM = "manual_confirm_required"
 
+_SCAN_GUARD_STRINGS: dict[str, dict[str, str]] = {
+    "en": {
+        "outage_title": "Storage Outage — Scan Guard Active",
+        "outage_paused": "All Blueprint scans, refreshes, imports, and deletions are paused (fail-closed).",
+        "reason_prefix": "Reason",
+        "outage_recovery": "Recovery requires {cycles} consecutive healthy checks with verified mount identity.",
+        "mismatch_title": "Mount Identity Changed — Manual Confirmation Required",
+        "mismatch_desc": "Mount canary is readable, but device/inode/canary identity changed (possible fallback FS).",
+        "diffs_prefix": "Diffs",
+        "mismatch_confirm": "After verifying the real mount, confirm with MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH={identity_hash}",
+        "recovered_title": "Storage Recovered — Scan Guard Cleared",
+        "recovered_verified": "Verified {cycles}/{cycles} consecutive healthy checks with matching mount identity.",
+        "recovered_resumed": "Blueprint-triggered tasks resumed normally.",
+        "recovered_triggers": " Restored Jellyfin RefreshLibrary task triggers.",
+    },
+    "de": {
+        "outage_title": "Speicherausfall — Scan-Schutz aktiv",
+        "outage_paused": "Alle Blueprint-Scans, Refreshes, Importe und Löschungen sind pausiert (Fail-closed).",
+        "reason_prefix": "Ursache",
+        "outage_recovery": "Die Wiederherstellung erfordert {cycles} aufeinanderfolgende erfolgreiche Prüfungen mit verifizierter Mount-Identität.",
+        "mismatch_title": "Mount-Identität geändert — Manuelle Bestätigung erforderlich",
+        "mismatch_desc": "Die Mount-Canary-Datei ist lesbar, aber Geräte-/Inode-/Canary-Identität hat sich geändert (mögliches Fallback-Dateisystem).",
+        "diffs_prefix": "Abweichungen",
+        "mismatch_confirm": "Nach Prüfung des echten Mounts bestätigen mit MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH={identity_hash}",
+        "recovered_title": "Speicher wiederhergestellt — Scan-Schutz aufgehoben",
+        "recovered_verified": "{cycles}/{cycles} aufeinanderfolgende erfolgreiche Prüfungen mit übereinstimmender Mount-Identität bestätigt.",
+        "recovered_resumed": "Durch Blueprint ausgelöste Aufgaben laufen regulär weiter.",
+        "recovered_triggers": " Jellyfin-Trigger für RefreshLibrary wurden wiederhergestellt.",
+    },
+}
+
+
+def _sg_texts(lang: str) -> dict[str, str]:
+    return _SCAN_GUARD_STRINGS["de" if lang == "de" else "en"]
+
 
 def default_scan_guard_state() -> dict[str, Any]:
     return {
@@ -181,6 +216,7 @@ def evaluate_scan_guard(
     apply_actions: bool = False,
     persist_fn: Optional[Callable[[], Any]] = None,
     now: float = 0.0,
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Run one fail-closed Storage-outage Scan Guard evaluation cycle.
 
@@ -188,6 +224,7 @@ def evaluate_scan_guard(
     active playback streams. Mutates state dict in-place (caller persists via
     ``JsonStore(mode=0o600)``).
     """
+    texts = _sg_texts(lang)
     norm = _normalize_state(state, required_stable_cycles)
     state.clear()
     state.update(norm)
@@ -221,11 +258,11 @@ def evaluate_scan_guard(
                     outage_key,
                     build_event_card(
                         "storage_outage",
-                        "Storage Outage — Scan Guard Active",
+                        texts["outage_title"],
                         [
-                            "All Blueprint scans, refreshes, imports, and deletions are paused (fail-closed).",
-                            *[f"Reason: {e}" for e in state["last_errors"][:3]],
-                            f"Recovery requires {req_cycles} consecutive healthy checks with verified mount identity.",
+                            texts["outage_paused"],
+                            *[f"{texts['reason_prefix']}: {e}" for e in state["last_errors"][:3]],
+                            texts["outage_recovery"].format(cycles=req_cycles),
                         ],
                         severity="error",
                     ),
@@ -309,11 +346,11 @@ def evaluate_scan_guard(
                         mm_key,
                         build_event_card(
                             "storage_identity_mismatch",
-                            "Mount Identity Changed — Manual Confirmation Required",
+                            texts["mismatch_title"],
                             [
-                                "Mount canary is readable, but device/inode/canary identity changed (possible fallback FS).",
-                                f"Diffs: {', '.join(id_diffs[:4])}",
-                                f"After verifying the real mount, confirm with MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH={new_hash}",
+                                texts["mismatch_desc"],
+                                f"{texts['diffs_prefix']}: {', '.join(id_diffs[:4])}",
+                                texts["mismatch_confirm"].format(identity_hash=new_hash),
                             ],
                             severity="error",
                         ),
@@ -460,11 +497,10 @@ def evaluate_scan_guard(
             rec_key,
             build_event_card(
                 "storage_recovered",
-                "Storage Recovered — Scan Guard Cleared",
+                texts["recovered_title"],
                 [
-                    f"Verified {req_cycles}/{req_cycles} consecutive healthy checks with matching mount identity.",
-                    "Blueprint-triggered tasks resumed normally."
-                    + (" Restored Jellyfin RefreshLibrary task triggers." if task_action == "restored" else ""),
+                    texts["recovered_verified"].format(cycles=req_cycles),
+                    texts["recovered_resumed"] + (texts["recovered_triggers"] if task_action == "restored" else ""),
                 ],
                 severity="ok",
             ),

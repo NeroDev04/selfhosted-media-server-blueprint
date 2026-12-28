@@ -588,6 +588,7 @@ class MediaSyncRuntime:
                 apply_actions=self.apply_mode,
                 persist_fn=lambda: self._save_state(force=True),
                 now=now,
+                lang=(self.notifier.lang if self.notifier.lang in ("en", "de") else "en"),
             )
             m_ok = bool(sg_res["mount_ok"])
             sg_blocked = bool(sg_res["blocked"])

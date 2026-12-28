@@ -65,10 +65,13 @@ from toolkit.sync_clients import (  # noqa: E402
 )
 from toolkit.sync_config import SyncSettings  # noqa: E402
 from toolkit.sync_media_ops import (  # noqa: E402
+    ImportClaimTracker,
     RetryCircuitBreaker,
     check_library_consistency,
     classify_queue_record,
     evaluate_failed_requests,
+    queue_tracker_key,
+    sab_status_map,
 )
 from toolkit.sync_queue import (  # noqa: E402
     TIER_UNLIMITED,
@@ -235,6 +238,11 @@ class MediaSyncRuntime:
         self._unfound_alerted: set[str] = set()
         self._sab_tuning_backup: dict[str, Any] = {}
         self._first_seen_queue: dict[str, float] = {}
+        self._import_claims = ImportClaimTracker(ttl_sec=180.0)
+        self._force_import_in_flight: dict[str, dict[str, Any]] = {}
+        self._force_import_first_seen: dict[str, float] = {}
+        self._orphan_recent_imports: dict[str, float] = {}
+        self._backlog_fresh_state: dict[str, float] = {}
         self._prev_cpu = read_proc_stat()
         self._throttle_tier = TIER_UNLIMITED
         self._storage_stage = 0
@@ -510,6 +518,11 @@ class MediaSyncRuntime:
                     self.sab.set_speedlimit(decision.limit)
 
         # 3. ARR queue health classification (read-only) & cached queue data
+        sab_status_now = (
+            sab_status_map(sab_queue.get("slots"))
+            if (self.sab.configured and isinstance(sab_queue, dict))
+            else None
+        )
         arr_queues: dict[str, Optional[list[dict[str, Any]]]] = {}
         for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
             if not client.configured:
@@ -526,15 +539,19 @@ class MediaSyncRuntime:
                     continue
                 if records:
                     summary["active_work"] = True
+                active_tkeys: set[str] = set()
                 for rec in records:
                     if not isinstance(rec, dict):
                         continue
+                    active_tkeys.add(queue_tracker_key(rec, service=app_name))
                     cls = classify_queue_record(
                         rec,
                         first_seen=self._first_seen_queue,
                         now=now,
                         fatal_grace_sec=self.s.fatal_grace_sec,
                         stuck_deadman_sec=self.s.stuck_deadman_sec,
+                        service=app_name,
+                        sab_status=sab_status_now,
                     )
                     if cls in ("fatal_reject", "stuck_deadman"):
                         title = str(rec.get("title") or "Queue item")
@@ -551,6 +568,11 @@ class MediaSyncRuntime:
                         )
                         if ev:
                             summary["events"].append(ev)
+                if not self.s.enable_queue_healing:
+                    prefix = f"{app_name}:"
+                    for tk in list(self._first_seen_queue):
+                        if tk.startswith(prefix) and tk not in active_tkeys:
+                            self._first_seen_queue.pop(tk, None)
             except Exception as exc:
                 arr_queues[app_name] = None
                 summary["errors"].append(f"{app_name}: {type(exc).__name__}")
@@ -909,11 +931,23 @@ class MediaSyncRuntime:
                         settings=self.s,
                         now=now,
                         apply_actions=self.apply_mode,
+                        sab_queue=sab_queue if self.sab.configured else None,
+                        require_sab_queue=self.sab.configured,
+                        mount_ok=m_ok,
+                        downloads_dir=self.s.downloads_dir,
                     )
                 except Exception as exc:
                     summary["errors"].append(f"queue_healing_{app_name}: {type(exc).__name__}")
 
         if self.s.enable_backlog_search:
+            sab_hist_names: list[str] = []
+            if self.sab.configured and isinstance(sab_queue, dict):
+                sab_hist_names.extend(
+                    str(s.get("filename") or "") for s in (sab_queue.get("slots") or []) if isinstance(s, dict)
+                )
+                hist_slots = self.sab.history(limit=30) if hasattr(self.sab, "history") else None
+                if isinstance(hist_slots, list):
+                    sab_hist_names.extend(str(h.get("name") or "") for h in hist_slots if isinstance(h, dict))
             for app_name, client, ep in (
                 ("radarr", self.radarr, "/api/v3/movie"),
                 ("sonarr", self.sonarr, "/api/v3/series"),
@@ -928,6 +962,22 @@ class MediaSyncRuntime:
                             for p in (client.quality_profiles() or [])
                             if isinstance(p, dict) and p.get("id") is not None and p.get("name")
                         }
+                    q_ep_ids = (
+                        {
+                            int(r["episodeId"]) for r in (arr_queues.get("sonarr") or [])
+                            if isinstance(r, dict) and r.get("episodeId") is not None
+                        }
+                        if app_name == "sonarr"
+                        else None
+                    )
+                    q_mv_ids = (
+                        {
+                            int(r["movieId"]) for r in (arr_queues.get("radarr") or [])
+                            if isinstance(r, dict) and r.get("movieId") is not None
+                        }
+                        if app_name == "radarr"
+                        else None
+                    )
                     bl_res = run_backlog_search_task(
                         app_name=app_name,
                         client=client,
@@ -935,7 +985,14 @@ class MediaSyncRuntime:
                         breaker=self.breaker,
                         now=now,
                         apply_actions=self.apply_mode,
+                        max_per_cycle=4 if app_name == "sonarr" else 5,
                         quality_profiles=bl_profiles or None,
+                        episode_level=(app_name == "sonarr"),
+                        queued_episode_ids=q_ep_ids,
+                        queued_movie_ids=q_mv_ids,
+                        sab_filenames=sab_hist_names if app_name == "sonarr" else None,
+                        mount_ok=m_ok,
+                        fresh_state=self._backlog_fresh_state,
                     )
                     summary["tasks"][f"backlog_search_{app_name}"] = bl_res
                     eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -956,6 +1013,11 @@ class MediaSyncRuntime:
                                 else "No matching release found. Pause avoids indexer lockout."
                             ),
                         ]
+                        ep_tags = alert.get("episode_tags") or []
+                        if len(ep_tags) > 1:
+                            lines.append(
+                                f"{'Folgen' if eff_lang == 'de' else 'Episodes'}: {', '.join(str(t) for t in ep_tags[:6])}"
+                            )
                         if alert.get("profile_name"):
                             lines.append(f"{'Profil' if eff_lang == 'de' else 'Profile'}: {alert['profile_name']}")
                         ev = self._emit_card(
@@ -1067,13 +1129,16 @@ class MediaSyncRuntime:
 
         if self.s.enable_request_healing and self.seerr.configured:
             try:
+                failed_reqs = self.seerr.failed_requests(take=20) if hasattr(self.seerr, "failed_requests") else None
+                rh_reqs = failed_reqs if failed_reqs is not None else seerr_reqs
                 rh_res = run_request_healing_task(
                     seerr=self.seerr,
-                    requests=seerr_reqs,
+                    requests=rh_reqs,
                     breaker=self.breaker,
                     now=now,
                     apply_actions=self.apply_mode,
                     show_requester=self.s.live_cards_show_requester,
+                    requests_complete=(failed_reqs is not None and len(failed_reqs) < 20),
                 )
                 summary["tasks"]["request_healing"] = rh_res
                 eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -1114,14 +1179,19 @@ class MediaSyncRuntime:
         if self.s.enable_usenet_cleanup:
             try:
                 active_titles: Optional[set[str]] = set()
+                active_paths: set[str] = set()
                 queues_ok = True
                 if self.sab.configured:
                     if sab_queue is None:
                         queues_ok = False
                     else:
                         for slot in sab_queue.get("slots") or []:
-                            if isinstance(slot, dict) and slot.get("filename"):
+                            if not isinstance(slot, dict):
+                                continue
+                            if slot.get("filename"):
                                 active_titles.add(str(slot["filename"]))
+                            if slot.get("storage"):
+                                active_paths.add(str(slot["storage"]))
                 for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
                     if not client.configured:
                         continue
@@ -1130,8 +1200,14 @@ class MediaSyncRuntime:
                         queues_ok = False
                     else:
                         for rec in recs:
-                            if isinstance(rec, dict) and rec.get("title"):
+                            if not isinstance(rec, dict):
+                                continue
+                            if rec.get("title"):
                                 active_titles.add(str(rec["title"]))
+                            if rec.get("outputPath"):
+                                active_paths.add(str(rec["outputPath"]))
+                uc_movies = self.radarr.library("/api/v3/movie") if (queues_ok and self.radarr.configured) else None
+                uc_series = self.sonarr.library("/api/v3/series") if (queues_ok and self.sonarr.configured) else None
                 summary["tasks"]["usenet_cleanup"] = run_usenet_cleanup_task(
                     downloads_dir=self.s.downloads_dir,
                     active_titles=active_titles if queues_ok else None,
@@ -1141,6 +1217,12 @@ class MediaSyncRuntime:
                     apply_actions=self.apply_mode,
                     incomplete_dir=self.s.incomplete_dir,
                     incomplete_max_age_hours=self.s.incomplete_max_age_hours,
+                    active_paths=active_paths if queues_ok else None,
+                    guard=self.guard,
+                    tiered_ages=True,
+                    library_movies=uc_movies,
+                    library_series=uc_series,
+                    episodes_loader=self.sonarr.episodes if self.sonarr.configured else None,
                 )
             except Exception as exc:
                 summary["errors"].append(f"usenet_cleanup: {type(exc).__name__}")
@@ -1287,6 +1369,11 @@ class MediaSyncRuntime:
                             for it in ([*(r_items or []), *(s_items or [])])
                             if isinstance(it, dict) and it.get("title")
                         }
+                ep_by_nzo = {
+                    str(r["downloadId"]): int((r.get("episode") or {}).get("episodeNumber"))
+                    for r in (arr_queues.get("sonarr") or [])
+                    if isinstance(r, dict) and r.get("downloadId") and (r.get("episode") or {}).get("episodeNumber")
+                }
                 summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
                     sab=self.sab,
                     sab_queue=sab_queue,
@@ -1295,6 +1382,9 @@ class MediaSyncRuntime:
                     enable_purge=self.s.sab_purge_deleted,
                     libraries_ok=libs_ok,
                     apply_actions=self.apply_mode,
+                    reorder_mode="switch" if hasattr(self.sab, "switch_slot") else "priority",
+                    resume_paused=not self._paused_by_daemon,
+                    episode_by_nzo=ep_by_nzo or None,
                 )
             except Exception as exc:
                 summary["errors"].append(f"sab_queue_control: {type(exc).__name__}")
@@ -1312,6 +1402,14 @@ class MediaSyncRuntime:
                         mount_ok=m_ok,
                         apply_actions=self.apply_mode,
                         min_size_mb=self.s.force_import_min_size_mb,
+                        min_episode_size_mb=min(15.0, float(self.s.force_import_min_size_mb)),
+                        claims=self._import_claims,
+                        in_flight=self._force_import_in_flight,
+                        blocked_first_seen=self._force_import_first_seen,
+                        settle_sec=self.s.force_import_settle_sec,
+                        now=now,
+                        validate_media_files=True,
+                        require_ffprobe=self.s.require_ffprobe,
                     )
                 except Exception as exc:
                     summary["errors"].append(f"force_import_{app_name}: {type(exc).__name__}")
@@ -1346,14 +1444,20 @@ class MediaSyncRuntime:
 
         if self.s.enable_orphan_import:
             orphan_active: Optional[set[str]] = set()
+            orphan_active_paths: set[str] = set()
+            orphan_active_dl_ids: set[str] = set()
             q_ok = True
             if self.sab.configured:
                 if sab_queue is None:
                     q_ok = False
                 else:
                     for slot in sab_queue.get("slots") or []:
-                        if isinstance(slot, dict) and slot.get("filename"):
+                        if not isinstance(slot, dict):
+                            continue
+                        if slot.get("filename"):
                             orphan_active.add(str(slot["filename"]))
+                        if slot.get("storage"):
+                            orphan_active_paths.add(str(slot["storage"]))
             for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
                 if not client.configured:
                     continue
@@ -1362,8 +1466,14 @@ class MediaSyncRuntime:
                     q_ok = False
                 else:
                     for rec in recs:
-                        if isinstance(rec, dict) and rec.get("title"):
+                        if not isinstance(rec, dict):
+                            continue
+                        if rec.get("title"):
                             orphan_active.add(str(rec["title"]))
+                        if rec.get("outputPath"):
+                            orphan_active_paths.add(str(rec["outputPath"]))
+                        if rec.get("downloadId"):
+                            orphan_active_dl_ids.add(str(rec["downloadId"]))
             for app_name, client, ep in (
                 ("radarr", self.radarr, "/api/v3/movie"),
                 ("sonarr", self.sonarr, "/api/v3/series"),
@@ -1381,7 +1491,14 @@ class MediaSyncRuntime:
                         now=now,
                         settle_sec=self.s.orphan_settle_sec,
                         min_size_mb=self.s.force_import_min_size_mb,
+                        min_episode_size_mb=min(15.0, float(self.s.force_import_min_size_mb)),
                         apply_actions=self.apply_mode,
+                        active_paths=orphan_active_paths if q_ok else None,
+                        active_download_ids=orphan_active_dl_ids if q_ok else None,
+                        claims=self._import_claims,
+                        recent_imports=self._orphan_recent_imports,
+                        validate_media_files=True,
+                        require_ffprobe=self.s.require_ffprobe,
                     )
                     summary["tasks"][f"orphan_import_{app_name}"] = oi_res
                     eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"

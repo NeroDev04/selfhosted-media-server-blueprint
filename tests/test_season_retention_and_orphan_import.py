@@ -87,6 +87,7 @@ class TestSeasonRetentionAndOrphanImport(unittest.TestCase):
             orphan_file = orphan_dir / "Example.Doc.2024.mkv"
             orphan_file.write_bytes(b"ok")
             old_ts = 1000.0
+            os.utime(orphan_file, (old_ts, old_ts))
             os.utime(active_dir, (old_ts, old_ts))
             os.utime(orphan_dir, (old_ts, old_ts))
 

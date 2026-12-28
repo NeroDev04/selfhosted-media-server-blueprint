@@ -236,10 +236,13 @@ class TestIntegrityHooks(unittest.TestCase):
         blocked_dir = blocked_mkv.parent
         (blocked_dir / ".media_integrity_blocked").write_text('{"status":"truncated"}', encoding="utf-8")
         old_ts = time.time() - (96 * 3600)
+        os.utime(blocked_mkv, (old_ts, old_ts))
+        os.utime(blocked_dir / ".media_integrity_blocked", (old_ts, old_ts))
         os.utime(blocked_dir, (old_ts, old_ts))
 
         clean_mkv = self._write("complete/Clean.Movie.2026/movie.mkv", b"\x00" * (2 * 1024 * 1024))
         clean_dir = clean_mkv.parent
+        os.utime(clean_mkv, (old_ts, old_ts))
         os.utime(clean_dir, (old_ts, old_ts))
 
         fake_client = mock.MagicMock()
@@ -260,20 +263,7 @@ class TestIntegrityHooks(unittest.TestCase):
         )
         self.assertEqual([p["path"] for p in ai["proposals"]], [str(clean_dir)])
 
-        # usenet_cleanup preserves blocked folder even past max_age_hours
-        uc = sync_tasks.run_usenet_cleanup_task(
-            downloads_dir=str(dl_dir),
-            active_titles=set(),
-            mount_ok=True,
-            max_age_hours=24.0,
-            now=time.time(),
-            apply_actions=True,
-        )
-        self.assertTrue((blocked_dir / "movie.mkv").exists())
-        self.assertTrue((blocked_dir / ".media_integrity_blocked").exists())
-        self.assertEqual([p["path"] for p in uc["proposals"]], [clean_dir.name])
-
-        # force_import skips blocked folder
+        # force_import skips blocked folder (runs before cleanup removes clean_dir)
         fi = sync_tasks.run_force_import_task(
             app_name="radarr",
             client=fake_client,
@@ -287,6 +277,19 @@ class TestIntegrityHooks(unittest.TestCase):
             min_size_mb=1.0,
         )
         self.assertEqual([p["title"] for p in fi["proposals"]], ["Clean Movie"])
+
+        # usenet_cleanup preserves blocked folder even past max_age_hours
+        uc = sync_tasks.run_usenet_cleanup_task(
+            downloads_dir=str(dl_dir),
+            active_titles=set(),
+            mount_ok=True,
+            max_age_hours=24.0,
+            now=time.time(),
+            apply_actions=True,
+        )
+        self.assertTrue((blocked_dir / "movie.mkv").exists())
+        self.assertTrue((blocked_dir / ".media_integrity_blocked").exists())
+        self.assertEqual([p["path"] for p in uc["proposals"]], [clean_dir.name])
 
         # orphan_alias_import skips blocked folder
         oi = sync_tasks.run_orphan_alias_import_task(

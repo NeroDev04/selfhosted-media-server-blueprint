@@ -29,6 +29,7 @@ from .media_check import FAR_FUTURE, is_junk_path, parse_iso_date, validate_vide
 from .media_titles import (
     extract_canonical_title,
     extract_title_number_tokens,
+    is_multi_episode_text,
     matches_title,
     normalize_title,
     season_episode_from_text,
@@ -50,6 +51,7 @@ from .sync_media_ops import (
     RetryCircuitBreaker,
     classify_queue_record,
     extract_seerr_request_seasons,
+    has_fatal_import_rejection,
     identity_keys,
     is_blocked_queue_record,
     is_delayed_queue_record,
@@ -75,19 +77,153 @@ MANUAL_IMPORT_TIMEOUT_SEC = 60.0
 RECENT_IMPORT_COOLDOWN_SEC = 180.0
 
 
-def _is_integrity_blocked(path: str) -> bool:
-    """Return True when a folder or its immediate parent carries the integrity block marker."""
+LANG_ENGLISH: list[dict[str, Any]] = [{"id": 1, "name": "English"}]
+LANG_GERMAN_ENGLISH: list[dict[str, Any]] = [{"id": 4, "name": "German"}, {"id": 1, "name": "English"}]
+RE_GERMAN_OR_DL = re.compile(
+    r"(?:^|[._\-\s\[])(?:german|deutsch|(?<!web[._\-\s])dl)(?:$|[._\-\s\]])",
+    re.IGNORECASE,
+)
+
+
+def _is_integrity_blocked(path: str, *, stop_at: Optional[Path] = None) -> bool:
+    """Return True when path or an ancestor (up to ``stop_at``) carries the integrity block marker."""
     if not path:
         return False
     try:
-        if os.path.isdir(path) and os.path.exists(os.path.join(path, INTEGRITY_BLOCKED_MARKER)):
-            return True
-        parent = os.path.dirname(path)
-        if parent and os.path.exists(os.path.join(parent, INTEGRITY_BLOCKED_MARKER)):
-            return True
+        cur = Path(path)
+        if not cur.is_dir():
+            cur = cur.parent
+        stop_resolved = stop_at.resolve() if stop_at is not None else None
+        for _ in range(12):
+            cur_resolved = cur.resolve() if stop_resolved is not None else None
+            if stop_resolved is not None and cur_resolved == stop_resolved:
+                break
+            if os.path.exists(os.path.join(str(cur), INTEGRITY_BLOCKED_MARKER)):
+                return True
+            parent = cur.parent
+            if parent == cur:
+                break
+            if stop_resolved is not None and parent.resolve() == stop_resolved:
+                break
+            cur = parent
     except OSError:
-        return False
+        return True
     return False
+
+
+def _rejection_text(rejections: Any) -> str:
+    if not rejections:
+        return ""
+    if isinstance(rejections, str):
+        return rejections
+    parts: list[str] = []
+    if isinstance(rejections, (list, tuple)):
+        for entry in rejections:
+            if isinstance(entry, str):
+                parts.append(entry)
+            elif isinstance(entry, dict):
+                for fld in ("reason", "message", "title"):
+                    if entry.get(fld):
+                        parts.append(str(entry[fld]))
+    return " | ".join(parts)
+
+
+def _default_quality_for_hint(hint: str) -> dict[str, Any]:
+    low = (hint or "").lower()
+    if "1080p" in low:
+        return {
+            "quality": {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080},
+            "revision": {"version": 1, "real": 0, "isRepack": False},
+        }
+    if any(tok in low for tok in ("2160p", "4k", "uhd")):
+        return {
+            "quality": {"id": 18, "name": "WEBDL-2160p", "source": "web", "resolution": 2160},
+            "revision": {"version": 1, "real": 0, "isRepack": False},
+        }
+    return {}
+
+
+def _infer_fallback_languages(hint: str) -> list[dict[str, Any]]:
+    if hint and RE_GERMAN_OR_DL.search(hint):
+        return list(LANG_GERMAN_ENGLISH)
+    return list(LANG_ENGLISH)
+
+
+def _build_import_file_metadata(
+    cand: dict[str, Any],
+    *,
+    hint: str,
+    folder_name: str,
+    download_id: Any = None,
+) -> dict[str, Any]:
+    picked_path = str(cand["path"])
+    quality = cand.get("quality")
+    languages = cand.get("languages")
+    payload: dict[str, Any] = {
+        "path": picked_path,
+        "folderName": str(cand.get("folderName") or folder_name),
+        "quality": quality if (isinstance(quality, dict) and quality) else _default_quality_for_hint(hint),
+        "languages": languages if (isinstance(languages, list) and languages) else _infer_fallback_languages(hint),
+        "indexerFlags": cand.get("indexerFlags", 0),
+        "importMode": "auto",
+    }
+    if cand.get("releaseGroup"):
+        payload["releaseGroup"] = str(cand["releaseGroup"])
+    dl_id = download_id or cand.get("downloadId")
+    if dl_id:
+        payload["downloadId"] = dl_id
+    return payload
+
+
+def _safe_int_id(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _orphan_scan_entries(base_resolved: Path, app_name: str, base_dev: int) -> list[Path]:
+    """Return direct release folders under the app's category subdir and flat root without duplicates."""
+    target_cat = "movies" if app_name == "radarr" else "tv"
+    other_cats = set(CLEANUP_CATEGORIES)
+    entries: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_if_valid(candidate: Path) -> None:
+        if candidate.name.startswith(".") or candidate.name.startswith(TEMP_CLEANUP_PREFIXES):
+            return
+        if candidate.is_symlink() or not candidate.is_dir():
+            return
+        if not _path_within_dir(candidate, base_resolved):
+            return
+        try:
+            st = candidate.stat(follow_symlinks=False)
+            if st.st_dev != base_dev:
+                return
+            key = str(candidate.resolve())
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            entries.append(candidate)
+
+    cat_dir = base_resolved / target_cat
+    if cat_dir.is_dir() and not cat_dir.is_symlink() and _path_within_dir(cat_dir, base_resolved):
+        try:
+            if cat_dir.stat(follow_symlinks=False).st_dev == base_dev:
+                for sub in sorted(cat_dir.iterdir()):
+                    _add_if_valid(sub)
+        except OSError:
+            pass
+
+    for entry in sorted(base_resolved.iterdir()):
+        if entry.name.lower() in other_cats:
+            continue
+        _add_if_valid(entry)
+    return entries
 
 
 def _safe_str(val: Any) -> str:
@@ -101,6 +237,8 @@ def run_auto_import_task(
     queue_records: Optional[list[dict[str, Any]]],
     mount_ok: bool,
     apply_actions: bool,
+    sab_queue: Optional[dict[str, Any]] = None,
+    require_sab_queue: bool = False,
 ) -> dict[str, Any]:
     """Propose or trigger import scans for completed queue items waiting to import."""
     result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
@@ -111,6 +249,10 @@ def run_auto_import_task(
     if queue_records is None:
         result["blocked"] = True
         result["reason"] = f"{app_name} queue unavailable"
+        return result
+    if require_sab_queue and sab_queue is None:
+        result["blocked"] = True
+        result["reason"] = "sabnzbd queue unavailable"
         return result
 
     cmd_name = "DownloadedMoviesScan" if app_name == "radarr" else "DownloadedEpisodesScan"
@@ -2703,13 +2845,13 @@ def run_force_import_task(
         out_path: Optional[Path] = None
         if out_raw:
             out_path = Path(out_raw)
-            if not out_path.is_symlink() and _path_within_dir(out_path, base_resolved) and not _is_integrity_blocked(out_raw):
+            if not out_path.is_symlink() and _path_within_dir(out_path, base_resolved) and not _is_integrity_blocked(out_raw, stop_at=base_resolved):
                 try:
                     if path_exists_safe(out_raw) and not is_dir_empty_safe(out_raw) and os.stat(out_path.resolve()).st_dev == base_dev:
                         path_ok = True
                 except OSError:
                     path_ok = False
-            elif _is_integrity_blocked(out_raw):
+            elif _is_integrity_blocked(out_raw, stop_at=base_resolved):
                 continue
 
         # Already-imported stale blocked entry (path removed/empty, file now exists in *arr)
@@ -2731,6 +2873,21 @@ def run_force_import_task(
             continue
 
         assert out_path is not None
+        rec_movie_id = _safe_int_id(rec.get("movieId") or (rec.get("movie") or {}).get("id")) if app_name == "radarr" else None
+        rec_series_id = _safe_int_id(rec.get("seriesId") or (rec.get("series") or {}).get("id")) if app_name == "sonarr" else None
+        parsed_title_se = season_episode_from_text(title) if app_name == "sonarr" else None
+        rec_ep_obj = rec.get("episode") if isinstance(rec.get("episode"), dict) else {}
+        target_season: Optional[int] = None
+        target_episode: Optional[int] = None
+        if app_name == "sonarr":
+            if parsed_title_se is not None and not is_multi_episode_text(title):
+                target_season, target_episode = parsed_title_se
+            else:
+                rs = rec_ep_obj.get("seasonNumber")
+                re_num = rec_ep_obj.get("episodeNumber")
+                if isinstance(rs, int) and not isinstance(rs, bool) and isinstance(re_num, int) and not isinstance(re_num, bool):
+                    target_season, target_episode = rs, re_num
+
         cands = client.manual_import_candidates(out_raw)
         if cands is None:
             result["errors"].append(f"manual_import_query_failed:{app_name}")
@@ -2743,12 +2900,14 @@ def run_force_import_task(
             if not isinstance(cand, dict) or not cand.get("path"):
                 continue
             cand_path = Path(str(cand["path"]))
+            cand_path_str = str(cand_path)
             if cand_path.is_symlink() or not _path_within_dir(cand_path, base_resolved):
                 continue
-            if _is_integrity_blocked(str(cand_path)):
+            if _is_integrity_blocked(cand_path_str, stop_at=base_resolved):
                 continue
-            if is_junk_path(str(cand_path)):
+            if is_junk_path(cand_path_str):
                 continue
+            parsed_cand_se = season_episode_from_text(cand_path_str) if app_name == "sonarr" else None
             if cand_path.exists():
                 try:
                     st = os.stat(cand_path.resolve())
@@ -2763,10 +2922,18 @@ def run_force_import_task(
                         if app_name == "radarr"
                         else (rec.get("series") or {}).get("runtime")
                     )
+                    is_sp = bool(
+                        app_name == "sonarr"
+                        and (
+                            (parsed_cand_se is not None and parsed_cand_se[0] == 0)
+                            or target_season == 0
+                        )
+                    )
                     v_ok, _v_reason = validate_video_file(
-                        str(cand_path),
+                        cand_path_str,
                         media_type=mtype,
                         expected_runtime_min=int(exp_rt) if exp_rt else None,
+                        is_special=is_sp,
                         min_movie_bytes=int(max(1.0, float(min_size_mb)) * 1024 * 1024),
                         min_episode_bytes=min_bytes,
                         require_ffprobe=require_ffprobe,
@@ -2775,50 +2942,164 @@ def run_force_import_task(
                         continue
             if int(cand.get("size") or 0) < min_bytes:
                 continue
-            if cand.get("rejections"):
+            if has_fatal_import_rejection(_rejection_text(cand.get("rejections"))):
                 continue
-            if app_name == "radarr" and not cand.get("movie"):
-                continue
-            if app_name == "sonarr" and not cand.get("series"):
-                continue
+            if app_name == "radarr":
+                cand_mid = _safe_int_id((cand.get("movie") or {}).get("id")) if isinstance(cand.get("movie"), dict) else None
+                if cand_mid is None and rec_movie_id is None:
+                    continue
+                if cand_mid is not None and rec_movie_id is not None and cand_mid != rec_movie_id:
+                    continue
+            else:
+                cand_sid = _safe_int_id((cand.get("series") or {}).get("id")) if isinstance(cand.get("series"), dict) else None
+                if cand_sid is None and rec_series_id is None:
+                    continue
+                if cand_sid is not None and rec_series_id is not None and cand_sid != rec_series_id:
+                    continue
             valid_files.append(cand)
-        if len(valid_files) != 1:
+
+        if not valid_files:
             continue
-        picked = valid_files[0]
-        picked_path = str(picked["path"])
-        if claims is not None and not claims.claim(picked_path, now=cur_now):
-            continue
-        payload_file: dict[str, Any] = {
-            "path": picked_path,
-            "folderName": str(picked.get("folderName") or out_path.name),
-            "quality": picked.get("quality") or {},
-            "languages": picked.get("languages") or [],
-            "importMode": "auto",
-        }
-        dl_id = rec.get("downloadId") or picked.get("downloadId")
-        if dl_id:
-            payload_file["downloadId"] = dl_id
+
+        payload_files: list[dict[str, Any]] = []
+        claimed_paths: list[str] = []
         target_movie_id = 0
         target_ep_id = 0
+        dl_id = rec.get("downloadId")
+
         if app_name == "radarr":
-            target_movie_id = int((picked.get("movie") or {}).get("id") or 0)
+            if len(valid_files) != 1:
+                continue
+            picked = valid_files[0]
+            picked_path = str(picked["path"])
+            cand_mid = _safe_int_id((picked.get("movie") or {}).get("id")) if isinstance(picked.get("movie"), dict) else None
+            target_movie_id = cand_mid or rec_movie_id or 0
             if not target_movie_id:
-                if claims is not None:
-                    claims.release(picked_path)
                 continue
-            payload_file["movieId"] = target_movie_id
+            if claims is not None and not claims.claim(picked_path, now=cur_now):
+                continue
+            claimed_paths.append(picked_path)
+            pf = _build_import_file_metadata(
+                picked,
+                hint=picked_path or title,
+                folder_name=out_path.name,
+                download_id=dl_id,
+            )
+            pf["movieId"] = target_movie_id
+            payload_files.append(pf)
         else:
-            sid = int((picked.get("series") or {}).get("id") or 0)
-            ep_ids = [int(e["id"]) for e in (picked.get("episodes") or []) if isinstance(e, dict) and e.get("id")]
-            if not sid or not ep_ids:
-                if claims is not None:
-                    claims.release(picked_path)
+            eff_sid = rec_series_id or _safe_int_id((valid_files[0].get("series") or {}).get("id"))
+            if not eff_sid:
                 continue
-            target_ep_id = ep_ids[0]
-            payload_file["seriesId"] = sid
-            payload_file["episodeIds"] = ep_ids
-        cmd = {"name": "ManualImport", "files": [payload_file]}
-        result["proposals"].append({"service": app_name, "title": title, "path": sanitize_text(picked_path)})
+            real_eps: Optional[list[dict[str, Any]]] = None
+            valid_ep_ids: Optional[set[int]] = None
+            if hasattr(client, "episodes"):
+                real_eps = client.episodes(eff_sid)
+                if real_eps is None:
+                    result["errors"].append(f"force_episodes_unavailable:{app_name}:{eff_sid}")
+                    result["ok"] = False
+                    continue
+                if isinstance(real_eps, list):
+                    valid_ep_ids = {
+                        eid for e in real_eps
+                        if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
+                    }
+            target_ep_lookup: Optional[int] = None
+            if target_season is not None and target_episode is not None and isinstance(real_eps, list):
+                target_ep_lookup = next(
+                    (
+                        eid for e in real_eps
+                        if isinstance(e, dict)
+                        and e.get("seasonNumber") == target_season
+                        and e.get("episodeNumber") == target_episode
+                        and (eid := _safe_int_id(e.get("id"))) is not None
+                    ),
+                    None,
+                )
+
+            def _resolve_tv_ep_ids(c: dict[str, Any]) -> list[int]:
+                raw_c_eps = [
+                    eid for e in (c.get("episodes") or [])
+                    if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
+                ]
+                if raw_c_eps:
+                    # Explicit candidate episode IDs must match real Sonarr IDs; never override bogus IDs by filename.
+                    if valid_ep_ids is not None:
+                        return [eid for eid in raw_c_eps if eid in valid_ep_ids]
+                    return raw_c_eps
+                cp_str = str(c["path"])
+                if is_multi_episode_text(cp_str):
+                    return []
+                se = season_episode_from_text(cp_str)
+                if se is not None and isinstance(real_eps, list):
+                    found_id = next(
+                        (
+                            eid for e in real_eps
+                            if isinstance(e, dict)
+                            and e.get("seasonNumber") == se[0]
+                            and e.get("episodeNumber") == se[1]
+                            and (eid := _safe_int_id(e.get("id"))) is not None
+                        ),
+                        None,
+                    )
+                    if found_id is not None:
+                        return [found_id]
+                return []
+
+            if target_season is not None and target_episode is not None:
+                matched_cands: list[tuple[dict[str, Any], list[int]]] = []
+                for c in valid_files:
+                    cp_str = str(c["path"])
+                    c_ep_ids = _resolve_tv_ep_ids(c)
+                    se_match = (not is_multi_episode_text(cp_str)) and (season_episode_from_text(cp_str) == (target_season, target_episode))
+                    id_match = target_ep_lookup is not None and target_ep_lookup in c_ep_ids
+                    if (se_match or id_match) and c_ep_ids:
+                        if id_match and len(c_ep_ids) > 1 and target_ep_lookup is not None and not is_multi_episode_text(cp_str):
+                            c_ep_ids = [target_ep_lookup]
+                        matched_cands.append((c, c_ep_ids))
+                if len(matched_cands) != 1:
+                    continue
+                chosen_pairs = matched_cands
+            else:
+                # Multi-file TV / season pack: every file must map unambiguously with zero episode overlap.
+                chosen_pairs = []
+                seen_ep_ids: set[int] = set()
+                ambiguous = False
+                for c in valid_files:
+                    c_ep_ids = _resolve_tv_ep_ids(c)
+                    if not c_ep_ids or any(eid in seen_ep_ids for eid in c_ep_ids):
+                        ambiguous = True
+                        break
+                    seen_ep_ids.update(c_ep_ids)
+                    chosen_pairs.append((c, c_ep_ids))
+                if ambiguous or not chosen_pairs:
+                    continue
+
+            all_claimed = True
+            for c, c_ep_ids in chosen_pairs:
+                cp_str = str(c["path"])
+                if claims is not None and not claims.claim(cp_str, now=cur_now):
+                    all_claimed = False
+                    break
+                claimed_paths.append(cp_str)
+                pf = _build_import_file_metadata(
+                    c,
+                    hint=cp_str or title,
+                    folder_name=out_path.name,
+                    download_id=dl_id,
+                )
+                pf["seriesId"] = eff_sid
+                pf["episodeIds"] = c_ep_ids
+                payload_files.append(pf)
+            if not all_claimed or not payload_files:
+                if claims is not None:
+                    for cp_str in claimed_paths:
+                        claims.release(cp_str)
+                continue
+            target_ep_id = payload_files[0]["episodeIds"][0]
+
+        cmd = {"name": "ManualImport", "files": payload_files}
+        result["proposals"].append({"service": app_name, "title": title, "path": sanitize_text(claimed_paths[0])})
         if apply_actions:
             if client.post_command(cmd):
                 result["applied"].append({"service": app_name, "title": title})
@@ -2829,15 +3110,17 @@ def run_force_import_task(
                         "episode_id": target_ep_id or None,
                         "title": title,
                         "first_seen": cur_now,
-                        "paths": [picked_path],
+                        "paths": list(claimed_paths),
                     }
             else:
                 if claims is not None:
-                    claims.release(picked_path)
+                    for cp_str in claimed_paths:
+                        claims.release(cp_str)
                 result["errors"].append(f"manual_import_cmd_failed:{app_name}")
                 result["ok"] = False
         elif claims is not None:
-            claims.release(picked_path)
+            for cp_str in claimed_paths:
+                claims.release(cp_str)
 
     if blocked_first_seen is not None:
         for k in list(blocked_first_seen):
@@ -2921,12 +3204,8 @@ def run_orphan_alias_import_task(
     min_bytes = int(max(1.0, eff_mb) * 1024 * 1024)
     dl_ids = active_download_ids or set()
 
-    for entry in sorted(base_resolved.iterdir()):
-        if entry.name.startswith(".") or entry.name.startswith(TEMP_CLEANUP_PREFIXES) or entry.is_symlink() or not entry.is_dir():
-            continue
-        if not _path_within_dir(entry, base_resolved):
-            continue
-        if _is_integrity_blocked(str(entry)):
+    for entry in _orphan_scan_entries(base_resolved, app_name, base_dev):
+        if _is_integrity_blocked(str(entry), stop_at=base_resolved):
             continue
         if claims is not None and claims.is_claimed(str(entry), now=now):
             continue
@@ -2981,22 +3260,25 @@ def run_orphan_alias_import_task(
         if not isinstance(cands, list):
             continue
         target = matches[0]
+        entry_resolved = entry.resolve()
         valid_files: list[dict[str, Any]] = []
         for cand in cands:
             if not isinstance(cand, dict) or not cand.get("path"):
                 continue
             cp = Path(str(cand["path"]))
-            if cp.is_symlink() or not _path_within_dir(cp, entry.resolve()):
+            cp_str = str(cp)
+            if cp.is_symlink() or not _path_within_dir(cp, entry_resolved):
                 continue
-            if _is_integrity_blocked(str(cp)) or is_junk_path(str(cp)):
+            if _is_integrity_blocked(cp_str, stop_at=base_resolved) or is_junk_path(cp_str):
                 continue
             if cand.get("downloadId") and str(cand["downloadId"]) in dl_ids:
                 continue
-            norm_cp = os.path.normpath(str(cp))
+            norm_cp = os.path.normpath(cp_str)
             if recent_imports is not None and norm_cp in recent_imports:
                 continue
             if claims is not None and claims.is_claimed(norm_cp, now=now):
                 continue
+            parsed_cp_se = season_episode_from_text(cp_str) if app_name == "sonarr" else None
             if cp.exists():
                 try:
                     if not cp.is_file() or os.stat(cp.resolve()).st_dev != base_dev:
@@ -3006,87 +3288,126 @@ def run_orphan_alias_import_task(
                 if validate_media_files:
                     exp_rt = target.get("runtime")
                     v_ok, _v_reason = validate_video_file(
-                        str(cp),
+                        cp_str,
                         media_type=media_type,
                         expected_runtime_min=int(exp_rt) if exp_rt else None,
+                        is_special=bool(parsed_cp_se is not None and parsed_cp_se[0] == 0),
                         min_movie_bytes=int(max(1.0, float(min_size_mb)) * 1024 * 1024),
                         min_episode_bytes=min_bytes,
                         require_ffprobe=require_ffprobe,
                     )
                     if not v_ok:
                         continue
-            if int(cand.get("size") or 0) < min_bytes or cand.get("rejections"):
+            if int(cand.get("size") or 0) < min_bytes or has_fatal_import_rejection(_rejection_text(cand.get("rejections"))):
                 continue
             valid_files.append(cand)
-        if len(valid_files) != 1:
+        if not valid_files:
             continue
-        picked = valid_files[0]
-        picked_path = str(picked["path"])
-        norm_picked = os.path.normpath(picked_path)
-        payload_file: dict[str, Any] = {
-            "path": picked_path,
-            "folderName": str(picked.get("folderName") or entry.name),
-            "quality": picked.get("quality") or {},
-            "languages": picked.get("languages") or [],
-            "importMode": "auto",
-        }
-        if picked.get("downloadId"):
-            payload_file["downloadId"] = picked["downloadId"]
+
+        payload_files: list[dict[str, Any]] = []
+        picked_paths: list[str] = []
         if app_name == "radarr":
-            tid = int(target.get("id") or 0)
+            if len(valid_files) != 1:
+                continue
+            tid = _safe_int_id(target.get("id"))
             if not tid:
                 continue
-            payload_file["movieId"] = tid
+            picked = valid_files[0]
+            picked_path = str(picked["path"])
+            pf = _build_import_file_metadata(picked, hint=picked_path or entry.name, folder_name=entry.name)
+            pf["movieId"] = tid
+            payload_files.append(pf)
+            picked_paths.append(picked_path)
         else:
-            sid = int(target.get("id") or 0)
-            ep_ids = [int(e["id"]) for e in (picked.get("episodes") or []) if isinstance(e, dict) and e.get("id")]
+            sid = _safe_int_id(target.get("id"))
             if not sid:
                 continue
+            real_eps: Optional[list[dict[str, Any]]] = None
+            valid_ep_ids: Optional[set[int]] = None
             if hasattr(client, "episodes"):
                 real_eps = client.episodes(sid)
                 if real_eps is None:
                     result["errors"].append(f"orphan_episodes_unavailable:{app_name}:{sid}")
                     result["ok"] = False
                     continue
-                valid_ep_ids = {int(e["id"]) for e in real_eps if isinstance(e, dict) and e.get("id")}
-                if ep_ids:
-                    ep_ids = [eid for eid in ep_ids if eid in valid_ep_ids]
+                if isinstance(real_eps, list):
+                    valid_ep_ids = {
+                        eid for e in real_eps
+                        if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
+                    }
+            seen_ep_ids: set[int] = set()
+            ambiguous = False
+            for picked in valid_files:
+                picked_path = str(picked["path"])
+                raw_ep_ids = [
+                    eid for e in (picked.get("episodes") or [])
+                    if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
+                ]
+                if raw_ep_ids:
+                    # Explicit candidate episode IDs must match real Sonarr IDs; never override bogus IDs by filename.
+                    ep_ids = [eid for eid in raw_ep_ids if eid in valid_ep_ids] if valid_ep_ids is not None else raw_ep_ids
                 else:
-                    parsed = season_episode_from_text(picked_path)
-                    if parsed:
-                        matched_id = next(
-                            (
-                                int(e["id"]) for e in real_eps
-                                if isinstance(e, dict)
-                                and e.get("seasonNumber") == parsed[0]
-                                and e.get("episodeNumber") == parsed[1]
-                                and e.get("id")
-                            ),
-                            0,
-                        )
-                        if matched_id:
-                            ep_ids = [matched_id]
-            if not ep_ids:
+                    ep_ids = []
+                    if isinstance(real_eps, list):
+                        if is_multi_episode_text(picked_path):
+                            ambiguous = True
+                            break
+                        parsed = season_episode_from_text(picked_path)
+                        if parsed is not None:
+                            matched_id = next(
+                                (
+                                    eid for e in real_eps
+                                    if isinstance(e, dict)
+                                    and e.get("seasonNumber") == parsed[0]
+                                    and e.get("episodeNumber") == parsed[1]
+                                    and (eid := _safe_int_id(e.get("id"))) is not None
+                                ),
+                                None,
+                            )
+                            if matched_id is not None:
+                                ep_ids = [matched_id]
+                if not ep_ids or any(eid in seen_ep_ids for eid in ep_ids):
+                    ambiguous = True
+                    break
+                seen_ep_ids.update(ep_ids)
+                pf = _build_import_file_metadata(picked, hint=picked_path or entry.name, folder_name=entry.name)
+                pf["seriesId"] = sid
+                pf["episodeIds"] = ep_ids
+                payload_files.append(pf)
+                picked_paths.append(picked_path)
+            if ambiguous or not payload_files:
                 continue
-            payload_file["seriesId"] = sid
-            payload_file["episodeIds"] = ep_ids
 
-        if claims is not None and not claims.claim(picked_path, now=now):
+        claimed_paths: list[str] = []
+        all_claimed = True
+        for pp in picked_paths:
+            if claims is not None and not claims.claim(pp, now=now):
+                all_claimed = False
+                break
+            claimed_paths.append(pp)
+        if not all_claimed:
+            if claims is not None:
+                for pp in claimed_paths:
+                    claims.release(pp)
             continue
+
         title = _safe_str(target.get("title") or entry.name)
-        result["proposals"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
+        result["proposals"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name), "files": len(payload_files)})
         if apply_actions:
-            if client.post_command({"name": "ManualImport", "files": [payload_file]}):
-                result["applied"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
+            if client.post_command({"name": "ManualImport", "files": payload_files}):
+                result["applied"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name), "files": len(payload_files)})
                 if recent_imports is not None:
-                    recent_imports[norm_picked] = now
+                    for pp in picked_paths:
+                        recent_imports[os.path.normpath(pp)] = now
             else:
                 if claims is not None:
-                    claims.release(picked_path)
+                    for pp in claimed_paths:
+                        claims.release(pp)
                 result["errors"].append(f"orphan_manual_import_cmd_failed:{app_name}")
                 result["ok"] = False
         elif claims is not None:
-            claims.release(picked_path)
+            for pp in claimed_paths:
+                claims.release(pp)
 
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True

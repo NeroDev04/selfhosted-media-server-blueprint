@@ -19,6 +19,10 @@ RE_TAG_PATTERN = re.compile(
 )
 RE_WORDS_AND_DIGITS = re.compile(r"\b[a-zA-Z0-9]+\b")
 RE_SEASON_EPISODE = re.compile(r"[Ss]0*(\d+)[Ee]0*(\d+)")
+RE_MULTI_EPISODE = re.compile(
+    r"[Ss]0*(\d+)[Ee]0*(\d+)(?:[._\-\s]*[Ee]0*(\d+)|-0*(\d{1,2})(?=$|[._\-\s\]\)]))",
+    re.IGNORECASE,
+)
 RE_FILE_EXTENSION = re.compile(
     r"\.(mkv|mp4|avi|ts|m2ts|iso|vob|m4v|mov|wmv|nfo|srt|ass|sub)$",
     re.IGNORECASE,
@@ -120,6 +124,18 @@ def season_episode_from_text(text: Optional[str]) -> Optional[tuple[int, int]]:
         return None
     m = RE_SEASON_EPISODE.search(text)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def is_multi_episode_text(text: Optional[str]) -> bool:
+    """Return True for filenames/titles mentioning multiple episode numbers (e.g. S01E01E02, S01E01-E02, S01E01-02)."""
+    if not text:
+        return False
+    m = RE_MULTI_EPISODE.search(str(text))
+    if not m:
+        return False
+    first = int(m.group(2))
+    second_raw = m.group(3) or m.group(4)
+    return second_raw is not None and int(second_raw) != first
 
 
 def filename_mentions_season(filename: str, season: int) -> bool:

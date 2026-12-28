@@ -740,11 +740,12 @@ class MediaSyncRuntime:
             if not client.configured:
                 continue
             try:
-                records = (
-                    client.queue(include_details=True)
-                    if (self.s.live_cards_enabled and self.s.live_cards_mode == "pipeline")
-                    else client.queue()
+                need_details = bool(
+                    (self.s.live_cards_enabled and self.s.live_cards_mode == "pipeline")
+                    or self.s.enable_force_import
+                    or self.s.enable_sab_queue_control
                 )
+                records = client.queue(include_details=True) if need_details else client.queue()
                 arr_queues[app_name] = records
                 if records is None:
                     summary["errors"].append(f"{app_name}: queue unavailable")
@@ -1290,6 +1291,8 @@ class MediaSyncRuntime:
                         queue_records=arr_queues.get(app_name),
                         mount_ok=m_ok,
                         apply_actions=self.apply_mode,
+                        sab_queue=sab_queue if self.sab.configured else None,
+                        require_sab_queue=self.sab.configured,
                     )
                 except Exception as exc:
                     summary["errors"].append(f"auto_import_{app_name}: {type(exc).__name__}")
@@ -1824,11 +1827,20 @@ class MediaSyncRuntime:
                             for it in ([*(r_items or []), *(s_items or [])])
                             if isinstance(it, dict) and it.get("title")
                         }
-                ep_by_nzo = {
-                    str(r["downloadId"]): int((r.get("episode") or {}).get("episodeNumber"))
-                    for r in (arr_queues.get("sonarr") or [])
-                    if isinstance(r, dict) and r.get("downloadId") and (r.get("episode") or {}).get("episodeNumber")
-                }
+                son_q_recs = arr_queues.get("sonarr")
+                ep_by_nzo = (
+                    {
+                        str(r["downloadId"]): int((r.get("episode") or {}).get("episodeNumber"))
+                        for r in son_q_recs
+                        if isinstance(r, dict)
+                        and r.get("downloadId")
+                        and isinstance((r.get("episode") or {}).get("episodeNumber"), int)
+                        and not isinstance((r.get("episode") or {}).get("episodeNumber"), bool)
+                        and (r.get("episode") or {}).get("episodeNumber") > 0
+                    }
+                    if isinstance(son_q_recs, list)
+                    else {}
+                )
                 summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
                     sab=self.sab,
                     sab_queue=sab_queue,

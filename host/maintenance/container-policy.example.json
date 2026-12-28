@@ -143,6 +143,12 @@
       "compose_prefix": "tailscale/tailscale:",
       "reason": "Remote access component; review release notes manually."
     },
+    "caddy": {
+      "policy": "notify_only",
+      "registry": "manual",
+      "compose_prefix": "caddy:",
+      "reason": "Reverse proxy (alpine tag requires manual review of TLS/Caddyfile compatibility)."
+    },
     "code-server": {
       "policy": "tools_stopped",
       "registry": "dockerhub",

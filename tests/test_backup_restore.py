@@ -751,6 +751,51 @@ class BackupRestoreTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_restore_dry_run_rejects_missing_compose_file(self) -> None:
+        # Maps to Ref test_backup_isolated.py::test_restore_dry_run_rejects_missing_compose_file
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            db = t / "ok.db"
+            _make_wal_sqlite(db, "no-compose")
+            con = sqlite3.connect(str(db))
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+            arch = t / "missing_compose.tar.gz"
+            _make_archive(arch, db.read_bytes(), include_compose=False)
+            cp = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(arch)],
+                env={**os.environ, "MIN_SQLITE_DBS": "1"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp.returncode, 0)
+            self.assertIn("docker-compose.yml missing from archive", cp.stderr + cp.stdout)
+
+    def test_backup_fails_closed_when_min_sqlite_count_not_met(self) -> None:
+        # Maps to Ref test_backup_isolated.py::test_backup_fails_closed_when_min_sqlite_count_not_met
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            _make_wal_sqlite(src / "config" / "demo" / "demo.db", "only-one")
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            env = {**self._base_env(t), "MIN_SQLITE_DBS": "5"}
+            cp = subprocess.run(
+                [str(BACKUP_SH)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp.returncode, 0)
+            self.assertIn("Expected at least 5", cp.stderr + cp.stdout)
+            bak = t / "bak"
+            if bak.exists():
+                self.assertEqual(list(bak.glob("*.tar.gz")), [])
+                self.assertEqual(list(bak.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

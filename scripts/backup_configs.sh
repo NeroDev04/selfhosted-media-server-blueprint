@@ -613,7 +613,12 @@ if [ -n "$OFFSITE_RCLONE_REMOTE" ]; then
         log "ERROR: OFFSITE_RCLONE_REMOTE is set, but rclone is not installed." >&2
         exit 1
     fi
-    if ! rclone listremotes 2>/dev/null | grep -Fqx "${OFFSITE_RCLONE_REMOTE}:"; then
+    RCLONE_REMOTES=""
+    if ! RCLONE_REMOTES="$(rclone listremotes 2>/dev/null)"; then
+        log "ERROR: rclone listremotes failed (unable to verify remote '${OFFSITE_RCLONE_REMOTE}:')." >&2
+        exit 1
+    fi
+    if ! grep -Fqx -- "${OFFSITE_RCLONE_REMOTE}:" <<< "$RCLONE_REMOTES"; then
         log "ERROR: rclone remote '${OFFSITE_RCLONE_REMOTE}:' is not configured." >&2
         exit 1
     fi

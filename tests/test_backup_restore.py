@@ -515,6 +515,84 @@ class BackupRestoreTests(unittest.TestCase):
             calls_ok = call_log.read_text(encoding="utf-8")
             self.assertIn("delete ", calls_ok)
 
+    def test_backup_rclone_listremotes_avoids_sigpipe_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            src.mkdir()
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            call_log = t / "rclone_calls.log"
+            fake_rclone = fake_bin / "rclone"
+            fake_rclone.write_text(
+                "#!/bin/sh\n"
+                f'echo "$@" >> "{call_log}"\n'
+                'case "$1" in\n'
+                '  listremotes)\n'
+                '    case "${FAKE_LR_MODE:-slow_match}" in\n'
+                '      slow_match)\n'
+                '        echo "cryptbak:"\n'
+                '        sleep 0.05\n'
+                '        i=0\n'
+                '        while [ "$i" -lt 2000 ]; do\n'
+                '          echo "other_remote_${i}_padding_xxxxxxxxxxxxxxxxxxxxxxxxxxxx:"\n'
+                '          i=$((i + 1))\n'
+                '        done\n'
+                '        exit 0 ;;\n'
+                '      missing)\n'
+                '        echo "other_a:"\n'
+                '        echo "other_b:"\n'
+                '        exit 0 ;;\n'
+                '      partial_error)\n'
+                '        echo "cryptbak:"\n'
+                '        exit 2 ;;\n'
+                '    esac ;;\n'
+                '  copy) exit 0 ;;\n'
+                '  lsf)\n'
+                '    shift\n'
+                '    for a in "$@"; do last="$a"; done\n'
+                '    echo "$last"; exit 0 ;;\n'
+                '  delete) exit 0 ;;\n'
+                'esac\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_rclone.chmod(0o755)
+            base = {
+                **self._base_env(t),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "OFFSITE_RCLONE_REMOTE": "cryptbak",
+                "OFFSITE_RCLONE_FOLDER": "safe-backups",
+                "OFFSITE_PRUNE_ENABLED": "true",
+                "OFFSITE_RETENTION_DAYS": "7",
+            }
+
+            # 1) Match before slow trailing multi-line output (>64 KiB) must NOT trigger SIGPIPE
+            cp_sig = subprocess.run([str(BACKUP_SH)], env={**base, "FAKE_LR_MODE": "slow_match"}, text=True, capture_output=True, timeout=30)
+            self.assertEqual(cp_sig.returncode, 0, cp_sig.stderr + cp_sig.stdout)
+            calls_sig = call_log.read_text(encoding="utf-8")
+            self.assertIn("copy ", calls_sig)
+            self.assertIn("delete ", calls_sig)
+
+            # 2) Missing remote fails closed with no copy/prune
+            call_log.unlink()
+            cp_miss = subprocess.run([str(BACKUP_SH)], env={**base, "FAKE_LR_MODE": "missing"}, text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(cp_miss.returncode, 0)
+            self.assertIn("not configured", cp_miss.stderr + cp_miss.stdout)
+            calls_miss = call_log.read_text(encoding="utf-8")
+            self.assertNotIn("copy ", calls_miss)
+            self.assertNotIn("delete ", calls_miss)
+
+            # 3) Real listremotes error fails closed even with matching partial output (no copy/prune)
+            call_log.unlink()
+            cp_err = subprocess.run([str(BACKUP_SH)], env={**base, "FAKE_LR_MODE": "partial_error"}, text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(cp_err.returncode, 0)
+            self.assertIn("listremotes failed", cp_err.stderr + cp_err.stdout)
+            calls_err = call_log.read_text(encoding="utf-8")
+            self.assertNotIn("copy ", calls_err)
+            self.assertNotIn("delete ", calls_err)
+
     def test_restore_rejects_system_dir_symlinks_and_protects_unrelated_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)

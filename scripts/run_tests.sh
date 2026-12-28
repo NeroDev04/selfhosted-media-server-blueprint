@@ -52,4 +52,43 @@ python3 -m py_compile \
 echo "    Python syntax OK."
 
 echo "==> [3/3] Isolated unit, integration, and Compose validation tests..."
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_*.py" -v
+REQUIRE_OPTIONAL_TEST_DEPS="${REQUIRE_OPTIONAL_TEST_DEPS:-0}"
+test_log=""
+cleanup_test_log() {
+    if [ -n "$test_log" ]; then
+        rm -f "$test_log"
+    fi
+}
+trap cleanup_test_log EXIT
+
+if [ "$REQUIRE_OPTIONAL_TEST_DEPS" = "1" ]; then
+    echo "    Verifying required CI test dependencies (Pillow, ffmpeg, ffprobe)..."
+    python3 -c '
+import sys
+sys.path.insert(0, "scripts")
+from toolkit.sync_banners import banners_available
+import PIL
+assert banners_available(), "Pillow is required when REQUIRE_OPTIONAL_TEST_DEPS=1"
+print(f"    Python: {sys.executable} ({sys.version.split()[0]}) | Pillow: {PIL.__version__}")
+'
+    for bin_name in ffmpeg ffprobe; do
+        if ! command -v "$bin_name" >/dev/null 2>&1; then
+            echo "ERROR: Missing required CI test dependency '$bin_name' on PATH (REQUIRE_OPTIONAL_TEST_DEPS=1)." >&2
+            exit 1
+        fi
+        printf '    %s: %s (%s)\n' "$bin_name" "$(command -v "$bin_name")" "$("$bin_name" -version | head -n 1)"
+    done
+    test_log="$(mktemp)"
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee "$test_log"
+    if grep -qE '^OK \(skipped=[0-9]+\)' "$test_log" || grep -qE '\.\.\. skipped ' "$test_log"; then
+        echo "ERROR: REQUIRE_OPTIONAL_TEST_DEPS=1 forbids skipped tests, but skips were reported:" >&2
+        grep -E '\.\.\. skipped |^OK \(skipped=' "$test_log" >&2 || true
+        exit 1
+    fi
+    if ! grep -qE '^OK$' "$test_log"; then
+        echo "ERROR: Expected unittest summary 'OK' with zero skips." >&2
+        exit 1
+    fi
+else
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_*.py" -v
+fi

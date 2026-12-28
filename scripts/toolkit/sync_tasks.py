@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import time
 from typing import Any, Callable, Optional
 
@@ -67,7 +68,7 @@ from .sync_queue import compute_tuning_diff
 
 MAX_RECOVERY_RECORDS = 100
 INTEGRITY_BLOCKED_MARKER = ".media_integrity_blocked"
-RE_NUMERIC_DUP_SUFFIX = re.compile(r"\.\d+$")
+RE_NUMERIC_DUP_SUFFIX = re.compile(r"\.\d{1,3}$")
 RE_OBFUSCATED_NAME = re.compile(r"^[a-zA-Z0-9]{16,}$")
 RE_YEAR_TOKEN = re.compile(r"\b(19\d\d|20\d\d)\b")
 TEMP_CLEANUP_PREFIXES = ("_FAILED_", "_UNPACK_")
@@ -2270,6 +2271,62 @@ def run_request_healing_task(
     return result
 
 
+def _has_descendant_integrity_marker(root: Path) -> bool:
+    """Return True if any non-symlink descendant inside root holds INTEGRITY_BLOCKED_MARKER (fail-closed)."""
+    saw_error = False
+
+    def _on_err(_exc: OSError) -> None:
+        nonlocal saw_error
+        saw_error = True
+
+    try:
+        for _dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_err):
+            if INTEGRITY_BLOCKED_MARKER in filenames or INTEGRITY_BLOCKED_MARKER in dirnames:
+                return True
+            if saw_error:
+                return True
+    except OSError:
+        return True
+    return saw_error
+
+
+def _stat_cleanup_candidate(entry: Path, base_resolved: Path, base_dev: int) -> Optional[tuple[Path, os.stat_result, bool]]:
+    """Return (resolved, lstat, is_dir) for a safe directory or TEMP_CLEANUP_PREFIXES regular file."""
+    st = os.lstat(entry)
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    is_dir = stat.S_ISDIR(st.st_mode)
+    is_temp_file = stat.S_ISREG(st.st_mode) and entry.name.startswith(TEMP_CLEANUP_PREFIXES)
+    if not is_dir and not is_temp_file:
+        return None
+    if st.st_dev != base_dev:
+        return None
+    resolved = entry.resolve()
+    if base_resolved not in resolved.parents:
+        return None
+    return resolved, st, is_dir
+
+
+def _check_cleanup_guard(guard: Any, label: str, result: dict[str, Any]) -> bool:
+    """Run read-only mount check and JIT write+fsync probe (when supported) right before a destructive action."""
+    if guard is None:
+        return True
+    g_ok, _g_errs = guard.verify_integrity()
+    if not g_ok:
+        result["errors"].append(f"jit_mount_failed:{label}")
+        result["blocked"] = True
+        result["ok"] = False
+        return False
+    if hasattr(guard, "jit_write_probe"):
+        j_ok, _j_errs = guard.jit_write_probe()
+        if not j_ok:
+            result["errors"].append(f"jit_write_probe_failed:{label}")
+            result["blocked"] = True
+            result["ok"] = False
+            return False
+    return True
+
+
 def _delete_zombie_sab_slots(
     *,
     sab: Any,
@@ -2280,43 +2337,101 @@ def _delete_zombie_sab_slots(
     seen_obfuscated_zombies: Optional[set[str]],
     apply_actions: bool,
     result: dict[str, Any],
-) -> None:
+    active_titles: Optional[set[str]] = None,
+    guard: Any = None,
+    refresh_zombie_context_fn: Optional[
+        Callable[[], tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]]
+    ] = None,
+) -> bool:
+    """Remove clearly unlinked SAB queue entries (always del_files=False); returns False on JIT abort."""
     if not getattr(sab, "configured", False) or sab_slots is None:
-        return
-    if library_movies is None or library_series is None or active_download_ids is None:
-        return
+        return True
+    if not isinstance(sab_slots, list) or any(not isinstance(s, dict) for s in sab_slots):
+        return True
+    if not isinstance(library_movies, list) or not isinstance(library_series, list) or active_download_ids is None:
+        return True
     valid_titles: set[str] = set()
     for item in [*library_movies, *library_series]:
         if isinstance(item, dict):
             valid_titles.update(series_aliases(item))
-    seen = seen_obfuscated_zombies if seen_obfuscated_zombies is not None else set()
-    current_nzos = {str(s["nzo_id"]) for s in sab_slots if isinstance(s, dict) and s.get("nzo_id")}
-    seen.intersection_update(current_nzos)
+    active_ids_norm = {str(x).strip().lower() for x in active_download_ids if str(x or "").strip()}
+    # Keep dry-run completely traceless: never mutate caller's seen set unless applying.
+    seen = seen_obfuscated_zombies if (apply_actions and seen_obfuscated_zombies is not None) else set(seen_obfuscated_zombies or ())
+    if apply_actions:
+        current_nzos = {str(s["nzo_id"]).strip() for s in sab_slots if str(s.get("nzo_id") or "").strip()}
+        seen.intersection_update(current_nzos)
 
     for slot in sab_slots:
-        if not isinstance(slot, dict):
+        nzo = str(slot.get("nzo_id") or "").strip()
+        filename = str(slot.get("filename") or "").strip()
+        status = str(slot.get("status") or "").strip().lower()
+        if not nzo or not filename or not status:
             continue
-        nzo = str(slot.get("nzo_id") or "")
-        filename = str(slot.get("filename") or "")
-        status = str(slot.get("status") or "").lower()
-        if not nzo or nzo in active_download_ids or is_sab_processing_status(status):
-            seen.discard(nzo)
+        if nzo.lower() in active_ids_norm or is_sab_processing_status(status):
+            if apply_actions:
+                seen.discard(nzo)
+            continue
+        storage_path = str(slot.get("storage") or "").strip()
+        if storage_path and _is_integrity_blocked(storage_path):
+            if apply_actions:
+                seen.discard(nzo)
             continue
         if any(matches_title(t, filename) for t in valid_titles):
-            seen.discard(nzo)
+            if apply_actions:
+                seen.discard(nzo)
             continue
-        stem = os.path.splitext(filename.strip())[0]
+        if active_titles and _matches_any_title(filename, active_titles):
+            if apply_actions:
+                seen.discard(nzo)
+            continue
+        stem = os.path.splitext(filename)[0]
         if RE_OBFUSCATED_NAME.match(stem) and nzo not in seen:
-            seen.add(nzo)
+            if apply_actions:
+                seen.add(nzo)
             continue
-        seen.discard(nzo)
         result["proposals"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
         if apply_actions:
+            if not _check_cleanup_guard(guard, f"sab_zombie:{nzo}", result):
+                return False
+            if refresh_zombie_context_fn is not None:
+                fresh_slots, fresh_ids, fresh_titles = refresh_zombie_context_fn()
+                if (
+                    not isinstance(fresh_slots, list)
+                    or any(not isinstance(s, dict) for s in fresh_slots)
+                    or fresh_ids is None
+                ):
+                    result["errors"].append(f"jit_queue_failed:sab_zombie:{nzo}")
+                    result["blocked"] = True
+                    result["ok"] = False
+                    return False
+                fresh_ids_norm = {str(x).strip().lower() for x in fresh_ids if str(x or "").strip()}
+                fresh_slot = next(
+                    (s for s in fresh_slots if str(s.get("nzo_id") or "").strip() == nzo),
+                    None,
+                )
+                if fresh_slot is None:
+                    continue
+                fresh_fn = str(fresh_slot.get("filename") or "").strip()
+                fresh_st = str(fresh_slot.get("status") or "").strip().lower()
+                fresh_storage = str(fresh_slot.get("storage") or "").strip()
+                if (
+                    not fresh_fn
+                    or not fresh_st
+                    or fresh_fn != filename
+                    or nzo.lower() in fresh_ids_norm
+                    or is_sab_processing_status(fresh_st)
+                    or (fresh_storage and _is_integrity_blocked(fresh_storage))
+                    or any(matches_title(t, fresh_fn) for t in valid_titles)
+                    or (fresh_titles and _matches_any_title(fresh_fn, fresh_titles))
+                ):
+                    continue
             if sab.delete_queue_item(nzo, del_files=False):
+                seen.discard(nzo)
                 result["applied"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
             else:
                 result["errors"].append(f"sab_zombie_delete_failed:{nzo}")
                 result["ok"] = False
+    return True
 
 
 def run_usenet_cleanup_task(
@@ -2338,10 +2453,15 @@ def run_usenet_cleanup_task(
     sab: Any = None,
     sab_slots: Optional[list[dict[str, Any]]] = None,
     active_download_ids: Optional[set[str]] = None,
+    zombie_active_titles: Optional[set[str]] = None,
     seen_obfuscated_zombies: Optional[set[str]] = None,
     cleanup_zombie_slots: bool = False,
+    refresh_active_refs_fn: Optional[Callable[[], tuple[Optional[set[str]], Optional[set[str]]]]] = None,
+    refresh_zombie_context_fn: Optional[
+        Callable[[], tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]]
+    ] = None,
 ) -> dict[str, Any]:
-    """Find stale orphaned completed (and optional incomplete) staging folders; fail-closed."""
+    """Find stale orphaned completed/incomplete folders, prefixed temp files, and zombie SAB slots; fail-closed."""
     result: dict[str, Any] = {
         "enabled": True,
         "ok": True,
@@ -2363,8 +2483,37 @@ def run_usenet_cleanup_task(
         result.update({"ok": False, "blocked": True, "reason": "active queue unavailable (fail-closed)"})
         return result
 
+    targets: list[tuple[str, str, float]] = []
+    if downloads_dir:
+        targets.append(("complete", downloads_dir, max_age_hours))
+    if incomplete_dir:
+        targets.append(("incomplete", incomplete_dir, incomplete_max_age_hours))
+
+    # Validate all configured directories fail-closed before deleting anything (including zombie slots)
+    validated: list[tuple[str, Path, int, int, float]] = []
+    for kind, raw_dir, age_hours in targets:
+        base = Path(raw_dir)
+        try:
+            lst = os.lstat(base)
+        except OSError:
+            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir missing or symlink"})
+            return result
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir missing or symlink"})
+            return result
+        try:
+            base_resolved = base.resolve()
+            base_st = os.lstat(base_resolved)
+            if not stat.S_ISDIR(base_st.st_mode):
+                result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir unreadable"})
+                return result
+        except OSError:
+            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir unreadable"})
+            return result
+        validated.append((kind, base_resolved, int(base_st.st_dev), int(base_st.st_ino), max(1.0, float(age_hours)) * 3600.0))
+
     if cleanup_zombie_slots and sab is not None:
-        _delete_zombie_sab_slots(
+        if not _delete_zombie_sab_slots(
             sab=sab,
             sab_slots=sab_slots,
             library_movies=library_movies,
@@ -2373,42 +2522,32 @@ def run_usenet_cleanup_task(
             seen_obfuscated_zombies=seen_obfuscated_zombies,
             apply_actions=apply_actions,
             result=result,
-        )
-
-    targets: list[tuple[str, str, float]] = []
-    if downloads_dir:
-        targets.append(("complete", downloads_dir, max_age_hours))
-    if incomplete_dir:
-        targets.append(("incomplete", incomplete_dir, incomplete_max_age_hours))
-
-    # Validate all configured directories fail-closed before deleting anything
-    validated: list[tuple[str, Path, int, float]] = []
-    for kind, raw_dir, age_hours in targets:
-        base = Path(raw_dir)
-        if not base.is_dir() or base.is_symlink():
-            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir missing or symlink"})
+            active_titles=active_titles if zombie_active_titles is None else zombie_active_titles,
+            guard=guard,
+            refresh_zombie_context_fn=refresh_zombie_context_fn,
+        ):
+            if result["errors"] and result["applied"]:
+                result["partial_failure"] = True
             return result
-        try:
-            base_resolved = base.resolve()
-            base_dev = os.stat(base_resolved).st_dev
-        except OSError:
-            result.update({"ok": False, "blocked": True, "reason": f"{kind}_dir unreadable"})
-            return result
-        validated.append((kind, base_resolved, base_dev, max(1.0, float(age_hours)) * 3600.0))
 
-    episodes_cache: dict[Any, list[dict[str, Any]]] = {}
+    episodes_cache: dict[Any, Optional[list[dict[str, Any]]]] = {}
+    reported_ep_errors: set[Any] = set()
 
-    def _classify_complete_reason(entry: Path, resolved: Path, age: float, default_age_sec: float, category: str) -> Optional[str]:
+    def _classify_complete_reason(entry: Path, resolved: Path, age: float, default_age_sec: float, category: str) -> Optional[tuple[str, float]]:
         if not tiered_ages:
-            return "orphan_timeout" if age >= default_age_sec else None
+            return ("orphan_timeout", default_age_sec) if age >= default_age_sec else None
         if entry.name.startswith(TEMP_CLEANUP_PREFIXES):
-            return "temp_prefix" if age >= min(default_age_sec, 2 * 3600.0) else None
+            req = min(default_age_sec, 2 * 3600.0)
+            return ("temp_prefix", req) if age >= req else None
         if not folder_has_videos(str(resolved)):
-            return "no_video_files" if age >= min(default_age_sec, 24 * 3600.0) else None
-        if RE_NUMERIC_DUP_SUFFIX.search(entry.name) and age >= min(default_age_sec, 6 * 3600.0):
-            return "numeric_dup_suffix"
+            req = min(default_age_sec, 24 * 3600.0)
+            return ("no_video_files", req) if age >= req else None
+        dup_req = min(default_age_sec, 6 * 3600.0)
+        if RE_NUMERIC_DUP_SUFFIX.search(entry.name) and age >= dup_req:
+            return ("numeric_dup_suffix", dup_req)
         in_library = False
-        if age >= min(default_age_sec, 24 * 3600.0):
+        imp_req = min(default_age_sec, 24 * 3600.0)
+        if age >= imp_req:
             if category == "movies" and library_movies:
                 in_library = any(_movie_folder_matches_imported(m, entry.name) for m in library_movies if isinstance(m, dict))
             elif category == "tv" and library_series:
@@ -2419,66 +2558,94 @@ def run_usenet_cleanup_task(
                         s for s in library_series
                         if isinstance(s, dict) and any(matches_title(a, entry.name) for a in series_aliases(s))
                     ]
+                    ep_unavailable = False
                     for ser in matched_series:
                         sid = ser.get("id")
                         if sid is None or episodes_loader is None:
                             continue
                         if sid not in episodes_cache:
                             loaded = episodes_loader(sid)
-                            episodes_cache[sid] = loaded if isinstance(loaded, list) else []
+                            episodes_cache[sid] = loaded if isinstance(loaded, list) else None
+                        loaded_eps = episodes_cache[sid]
+                        if loaded_eps is None:
+                            ep_unavailable = True
+                            if sid not in reported_ep_errors:
+                                reported_ep_errors.add(sid)
+                                result["errors"].append(f"episodes_unavailable:{sid}")
+                                result["ok"] = False
+                            continue
                         if any(
                             ep.get("seasonNumber") == s_num and ep.get("episodeNumber") == e_num and ep.get("hasFile")
-                            for ep in episodes_cache[sid]
+                            for ep in loaded_eps
                             if isinstance(ep, dict)
                         ):
                             in_library = True
                             break
+                    if ep_unavailable and not in_library:
+                        return None
         if in_library:
-            return "already_imported"
-        return "orphan_timeout" if age >= default_age_sec else None
+            return ("already_imported", imp_req)
+        return ("orphan_timeout", default_age_sec) if age >= default_age_sec else None
 
     guard_failed = False
-    for kind, base_resolved, base_dev, min_age_sec in validated:
+    for kind, base_resolved, base_dev, base_ino, min_age_sec in validated:
         if guard_failed:
             break
-        scan_buckets: list[tuple[str, Path]] = []
-        if kind == "complete":
-            for entry in sorted(base_resolved.iterdir()):
-                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
-                    continue
-                if entry.name.lower() in CLEANUP_CATEGORIES:
-                    # Never delete category root folders (movies/tv); inspect their children instead.
-                    cat_resolved = entry.resolve()
-                    if base_resolved in cat_resolved.parents:
-                        scan_buckets.append((entry.name.lower(), cat_resolved))
-                    continue
-                scan_buckets.append(("", entry))
-        else:
-            for entry in sorted(base_resolved.iterdir()):
-                scan_buckets.append(("", entry))
+        try:
+            root_entries = sorted(base_resolved.iterdir())
+        except OSError as exc:
+            result["errors"].append(f"listdir_failed:{kind}:root:{type(exc).__name__}")
+            result["blocked"] = True
+            result["ok"] = False
+            guard_failed = True
+            break
 
-        entries_to_check: list[tuple[str, Path]] = []
-        for cat, target in scan_buckets:
+        scan_buckets: list[tuple[str, Path, int, int]] = []
+        if kind == "complete":
+            for entry in root_entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    est = os.lstat(entry)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if stat.S_ISDIR(est.st_mode) and entry.name.lower() in CLEANUP_CATEGORIES:
+                    # Never delete category root folders (movies/tv); inspect their children instead.
+                    try:
+                        cat_resolved = entry.resolve()
+                        cat_st = os.lstat(cat_resolved)
+                        if base_resolved in cat_resolved.parents and stat.S_ISDIR(cat_st.st_mode) and int(cat_st.st_dev) == base_dev:
+                            scan_buckets.append((entry.name.lower(), cat_resolved, int(cat_st.st_dev), int(cat_st.st_ino)))
+                    except OSError:
+                        continue
+                    continue
+                scan_buckets.append(("", entry, base_dev, base_ino))
+        else:
+            for entry in root_entries:
+                scan_buckets.append(("", entry, base_dev, base_ino))
+
+        entries_to_check: list[tuple[str, Path, Path, int, int]] = []
+        for cat, target, p_dev, p_ino in scan_buckets:
             if cat:
                 try:
                     for child in sorted(target.iterdir()):
-                        entries_to_check.append((cat, child))
+                        entries_to_check.append((cat, child, target, p_dev, p_ino))
                 except OSError as exc:
                     result["errors"].append(f"listdir_failed:{kind}:{cat}:{type(exc).__name__}")
                     result["ok"] = False
             else:
-                entries_to_check.append((cat, target))
+                entries_to_check.append((cat, target, base_resolved, p_dev, p_ino))
 
-        for cat, entry in entries_to_check:
-            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+        for cat, entry, parent_dir, parent_dev, parent_ino in entries_to_check:
+            if entry.name.startswith("."):
                 continue
             try:
-                resolved = entry.resolve()
-                if base_resolved not in resolved.parents:
+                cand_info = _stat_cleanup_candidate(entry, base_resolved, base_dev)
+                if cand_info is None:
                     continue
-                st = entry.stat(follow_symlinks=False)
-                if st.st_dev != base_dev:
-                    continue
+                resolved, st, is_dir = cand_info
                 age = now - latest_mtime(str(resolved))
             except OSError as exc:
                 result["errors"].append(f"stat_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
@@ -2488,31 +2655,94 @@ def run_usenet_cleanup_task(
                 continue
             if active_titles and _matches_any_title(entry.name, active_titles):
                 continue
-            if _is_integrity_blocked(str(entry)):
+            if _is_integrity_blocked(str(entry)) or (is_dir and _has_descendant_integrity_marker(entry)):
                 continue
             if kind == "complete":
-                reason = _classify_complete_reason(entry, resolved, age, min_age_sec, cat)
-                if not reason:
-                    continue
+                if not is_dir:
+                    req_age_sec = min(min_age_sec, 2 * 3600.0) if tiered_ages else min_age_sec
+                    if age < req_age_sec:
+                        continue
+                    reason = "temp_prefix"
+                else:
+                    classified = _classify_complete_reason(entry, resolved, age, min_age_sec, cat)
+                    if not classified:
+                        continue
+                    reason, req_age_sec = classified
             else:
-                if age < min_age_sec:
+                req_age_sec = min_age_sec
+                if age < req_age_sec:
                     continue
-                reason = "incomplete_timeout"
+                reason = "incomplete_temp_prefix" if not is_dir else "incomplete_timeout"
             result["proposals"].append({"kind": kind, "path": entry.name, "reason": reason, "age_hours": round(age / 3600.0, 1)})
             if apply_actions:
-                if guard is not None:
-                    g_ok, _g_errs = guard.verify_integrity()
-                    if not g_ok:
-                        result["errors"].append(f"jit_mount_failed:{kind}:{sanitize_text(entry.name)}")
+                if not _check_cleanup_guard(guard, f"{kind}:{sanitize_text(entry.name)}", result):
+                    guard_failed = True
+                    break
+                if refresh_active_refs_fn is not None:
+                    fresh_titles, fresh_paths = refresh_active_refs_fn()
+                    if fresh_titles is None or fresh_paths is None:
+                        result["errors"].append(f"jit_queue_failed:{kind}:{sanitize_text(entry.name)}")
                         result["blocked"] = True
                         result["ok"] = False
                         guard_failed = True
                         break
+                    if (
+                        _path_is_referenced(str(entry), fresh_paths)
+                        or _path_is_referenced(str(resolved), fresh_paths)
+                        or (fresh_titles and _matches_any_title(entry.name, fresh_titles))
+                    ):
+                        continue
+                # Re-verify base, parent, and candidate identity + marker + age right before deletion
                 try:
-                    shutil.rmtree(resolved)
+                    cur_base = os.lstat(base_resolved)
+                    cur_parent = os.lstat(parent_dir)
+                    if (
+                        not stat.S_ISDIR(cur_base.st_mode)
+                        or int(cur_base.st_dev) != base_dev
+                        or int(cur_base.st_ino) != base_ino
+                        or stat.S_ISLNK(cur_parent.st_mode)
+                        or not stat.S_ISDIR(cur_parent.st_mode)
+                        or int(cur_parent.st_dev) != parent_dev
+                        or int(cur_parent.st_ino) != parent_ino
+                    ):
+                        result["errors"].append(f"mount_swapped:{kind}:{sanitize_text(entry.name)}")
+                        result["blocked"] = True
+                        result["ok"] = False
+                        guard_failed = True
+                        break
+                    recheck = _stat_cleanup_candidate(entry, base_resolved, base_dev)
+                    if recheck is None:
+                        result["errors"].append(f"candidate_changed:{kind}:{sanitize_text(entry.name)}")
+                        result["ok"] = False
+                        continue
+                    cur_resolved, cur_st, cur_is_dir = recheck
+                    if (
+                        cur_is_dir != is_dir
+                        or stat.S_IFMT(cur_st.st_mode) != stat.S_IFMT(st.st_mode)
+                        or int(cur_st.st_dev) != int(st.st_dev)
+                        or int(cur_st.st_ino) != int(st.st_ino)
+                        or cur_resolved != resolved
+                    ):
+                        result["errors"].append(f"candidate_changed:{kind}:{sanitize_text(entry.name)}")
+                        result["ok"] = False
+                        continue
+                    if _is_integrity_blocked(str(entry)) or (cur_is_dir and _has_descendant_integrity_marker(entry)):
+                        continue
+                    if (now - latest_mtime(str(entry))) < req_age_sec:
+                        continue
+                except OSError as exc:
+                    result["errors"].append(f"jit_stat_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
+                    result["ok"] = False
+                    continue
+                try:
+                    if cur_is_dir:
+                        shutil.rmtree(entry)
+                    else:
+                        os.unlink(entry)
                     result["applied"].append({"kind": kind, "path": entry.name, "reason": reason})
                 except OSError as exc:
-                    result["errors"].append(f"rmtree_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
+                    op_name = "rmtree_failed" if cur_is_dir else "unlink_failed"
+                    result["errors"].append(f"{op_name}:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
                     result["ok"] = False
 
     if result["errors"] and result["applied"]:

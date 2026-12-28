@@ -246,12 +246,30 @@ class StorageGuard:
         if not ok:
             return False, errors
         targets = write_targets if write_targets is not None else [self.data_canary_path, self.media_canary_path]
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         for canary in targets:
+            fd = -1
             try:
-                with open(canary, "w", encoding="utf-8") as fh:
+                lst = os.lstat(canary)
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    errors.append(f"Write probe refused non-regular canary: {canary}")
+                    continue
+                fd = os.open(canary, flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    errors.append(f"Write probe refused non-regular canary: {canary}")
+                    continue
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
                     fh.write(f"probe {int(time.time())}\n")
                     fh.flush()
                     os.fsync(fh.fileno())
             except OSError as exc:
                 errors.append(f"Write probe failed on {canary}: {exc}")
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         return len(errors) == 0, errors

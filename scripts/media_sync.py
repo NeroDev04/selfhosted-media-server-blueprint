@@ -42,7 +42,11 @@ from toolkit.http_client import HttpClient, ServiceHealth, sanitize_text  # noqa
 from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
-from toolkit.scan_guard import default_scan_guard_state, evaluate_scan_guard  # noqa: E402
+from toolkit.scan_guard import (  # noqa: E402
+    default_scan_guard_state,
+    evaluate_scan_guard,
+    record_scan_guard_alert_result,
+)
 from toolkit.sync_first_import_scan import default_first_import_scan_state, run_first_import_scan_task  # noqa: E402
 from toolkit.sync_access import run_access_sync_task  # noqa: E402
 from toolkit.sync_collections import run_collection_sync_task  # noqa: E402
@@ -589,6 +593,7 @@ class MediaSyncRuntime:
                 persist_fn=lambda: self._save_state(force=True),
                 now=now,
                 lang=(self.notifier.lang if self.notifier.lang in ("en", "de") else "en"),
+                track_delivery=bool(self.s.scan_guard_alerts_enabled and self.apply_mode),
             )
             m_ok = bool(sg_res["mount_ok"])
             sg_blocked = bool(sg_res["blocked"])
@@ -598,7 +603,14 @@ class MediaSyncRuntime:
             for dedup_k, sg_card in sg_res["cards"]:
                 summary["events"].append(sg_card)
                 if self.s.scan_guard_alerts_enabled:
-                    self._emit_card(dedup_k, sg_card, now=now)
+                    _emitted, sent_ok = self._emit_card_checked(dedup_k, sg_card, now=now)
+                    if self.apply_mode:
+                        record_scan_guard_alert_result(
+                            state=self._scan_guard_state,
+                            dedup_key=dedup_k,
+                            delivered=sent_ok,
+                            persist_fn=lambda: self._save_state(force=True),
+                        )
         summary["mount_ok"] = m_ok
         storage_blocked = bool(sg_blocked or not m_ok)
         if not m_ok:

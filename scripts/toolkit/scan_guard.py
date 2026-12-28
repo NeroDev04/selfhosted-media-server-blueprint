@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, Callable, Optional
 
 from .http_client import sanitize_text
@@ -42,6 +43,11 @@ STATUS_HEALTHY = "healthy"
 STATUS_OUTAGE = "outage"
 STATUS_STABILIZING = "stabilizing"
 STATUS_MANUAL_CONFIRM = "manual_confirm_required"
+
+ALERT_RETRY_BASE_SEC = 60.0
+ALERT_RETRY_MAX_BACKOFF_SEC = 480.0
+MAX_ALERT_RETRIES = 5
+MAX_SENT_ALERT_KEYS = 16
 
 _SCAN_GUARD_STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -90,8 +96,62 @@ def default_scan_guard_state() -> dict[str, Any]:
         "outage_since": 0.0,
         "last_transition_at": 0.0,
         "alerted_outage_key": "",
+        "alert_exhausted_key": "",
+        "pending_alert": None,
+        "sent_alert_keys": [],
         "pending_identity_confirm_hash": "",
         "jellyfin_refresh_backup": None,
+    }
+
+
+def _retry_backoff_sec(attempts: int) -> float:
+    return min(ALERT_RETRY_MAX_BACKOFF_SEC, ALERT_RETRY_BASE_SEC * (2 ** min(3, max(0, attempts - 1))))
+
+
+def _normalize_pending_alert(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    key = sanitize_text(str(raw.get("key") or "")).strip()[:128]
+    ev_type = sanitize_text(str(raw.get("event_type") or "")).strip()[:48]
+    card = raw.get("card")
+    if not key or not ev_type or not isinstance(card, dict):
+        return None
+    raw_attempts = raw.get("attempts")
+    if isinstance(raw_attempts, bool):
+        attempts = 0
+    else:
+        try:
+            attempts = max(0, min(MAX_ALERT_RETRIES, int(raw_attempts or 0)))
+        except (TypeError, ValueError):
+            attempts = 0
+    raw_next = raw.get("next_retry_at")
+    raw_created = raw.get("created_at")
+    try:
+        next_retry_at = float(raw_next) if (raw_next is not None and not isinstance(raw_next, bool)) else 0.0
+    except (TypeError, ValueError):
+        next_retry_at = 0.0
+    try:
+        created_at = float(raw_created) if (raw_created is not None and not isinstance(raw_created, bool)) else 0.0
+    except (TypeError, ValueError):
+        created_at = 0.0
+    if not math.isfinite(next_retry_at):
+        next_retry_at = 0.0
+    if not math.isfinite(created_at):
+        created_at = 0.0
+    clean_card = {
+        "kind": "event",
+        "event_type": ev_type,
+        "severity": sanitize_text(str(card.get("severity") or "info")).lower()[:16],
+        "title": sanitize_text(str(card.get("title") or "Storage status"))[:256],
+        "lines": [sanitize_text(str(line))[:512] for line in (card.get("lines") or [])[:8]],
+    }
+    return {
+        "key": key,
+        "event_type": ev_type,
+        "card": clean_card,
+        "attempts": attempts,
+        "next_retry_at": next_retry_at,
+        "created_at": created_at,
     }
 
 
@@ -110,7 +170,121 @@ def _normalize_state(raw: Optional[dict[str, Any]], required_stable: int) -> dic
         base["consecutive_stable"] = max(0, int(base["consecutive_stable"] or 0))
     except (TypeError, ValueError):
         base["consecutive_stable"] = 0
+    if not isinstance(base["alerted_outage_key"], str):
+        base["alerted_outage_key"] = ""
+    if not isinstance(base["alert_exhausted_key"], str):
+        base["alert_exhausted_key"] = ""
+    base["pending_alert"] = _normalize_pending_alert(base["pending_alert"])
+    raw_sent = base["sent_alert_keys"]
+    if isinstance(raw_sent, list):
+        deduped: list[str] = []
+        for item in raw_sent:
+            if isinstance(item, str) and item and item not in deduped:
+                deduped.append(item[:128])
+        base["sent_alert_keys"] = deduped[-MAX_SENT_ALERT_KEYS:]
+    else:
+        base["sent_alert_keys"] = []
     return base
+
+
+def _pop_due_pending_alert(state: dict[str, Any], now: float) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """Return due pending alert while reserving its retry slot (zero flood on crash/restart).
+
+    Delivery guarantee is intentionally at-least-once if the process crashes after
+    an external webhook returns HTTP 2xx and before the atomic state file write completes.
+    """
+    pending = _normalize_pending_alert(state.get("pending_alert"))
+    state["pending_alert"] = pending
+    if pending is None:
+        return [], False
+    if pending["attempts"] >= MAX_ALERT_RETRIES:
+        state["alert_exhausted_key"] = pending["key"]
+        state["pending_alert"] = None
+        return [], True
+    if float(now) < pending["next_retry_at"]:
+        return [], False
+    pending["attempts"] += 1
+    pending["next_retry_at"] = float(now) + _retry_backoff_sec(pending["attempts"])
+    state["pending_alert"] = pending
+    return [(pending["key"], dict(pending["card"]))], True
+
+
+def _queue_transition_alert(
+    state: dict[str, Any],
+    key: str,
+    card: dict[str, Any],
+    now: float,
+    *,
+    track_delivery: bool,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Queue a transition alert (replacing any stale pending alert) until delivery is confirmed."""
+    ev_type = str(card.get("event_type") or "")
+    if not track_delivery:
+        state["pending_alert"] = None
+        state["alert_exhausted_key"] = ""
+        if ev_type in ("storage_outage", "storage_identity_mismatch"):
+            if state.get("alerted_outage_key") == key:
+                return []
+            state["alerted_outage_key"] = key
+        return [(key, card)]
+    if (
+        state.get("alerted_outage_key") == key
+        or state.get("alert_exhausted_key") == key
+        or key in (state.get("sent_alert_keys") or [])
+    ):
+        if isinstance(state.get("pending_alert"), dict) and state["pending_alert"].get("key") != key:
+            state["pending_alert"] = None
+        return []
+    pending = _normalize_pending_alert(state.get("pending_alert"))
+    if pending is None or pending["key"] != key:
+        state["pending_alert"] = {
+            "key": key[:128],
+            "event_type": ev_type[:48],
+            "card": dict(card),
+            "attempts": 0,
+            "next_retry_at": float(now),
+            "created_at": float(now),
+        }
+        state["alert_exhausted_key"] = ""
+    else:
+        state["pending_alert"] = pending
+    emitted, _dirty = _pop_due_pending_alert(state, now)
+    return emitted
+
+
+def record_scan_guard_alert_result(
+    *,
+    state: dict[str, Any],
+    dedup_key: str,
+    delivered: bool,
+    persist_fn: Optional[Callable[[], Any]] = None,
+) -> None:
+    """Acknowledge or keep pending a Scan Guard alert based strictly on confirmed delivery.
+
+    Stale acknowledgements for already-superseded keys are safely ignored.
+    Never modifies protection status, recovery counters, or Jellyfin task backups.
+    """
+    pending = _normalize_pending_alert(state.get("pending_alert"))
+    if pending is None or pending["key"] != dedup_key:
+        return
+    if delivered:
+        ev_type = pending["event_type"]
+        if ev_type in ("storage_outage", "storage_identity_mismatch"):
+            state["alerted_outage_key"] = dedup_key
+        elif ev_type == "storage_recovered":
+            sent = list(state.get("sent_alert_keys") or [])
+            if dedup_key not in sent:
+                sent.append(dedup_key)
+            state["sent_alert_keys"] = sent[-MAX_SENT_ALERT_KEYS:]
+        state["pending_alert"] = None
+        state["alert_exhausted_key"] = ""
+    elif pending["attempts"] >= MAX_ALERT_RETRIES:
+        state["alert_exhausted_key"] = dedup_key
+        state["pending_alert"] = None
+    else:
+        state["pending_alert"] = pending
+    if persist_fn is not None:
+        persist_fn()
 
 
 def compute_identity_hash(identity: dict[str, Any]) -> str:
@@ -217,12 +391,19 @@ def evaluate_scan_guard(
     persist_fn: Optional[Callable[[], Any]] = None,
     now: float = 0.0,
     lang: str = "en",
+    track_delivery: bool = True,
 ) -> dict[str, Any]:
     """Run one fail-closed Storage-outage Scan Guard evaluation cycle.
 
     Never creates canary files, never deletes data, never stops services or
     active playback streams. Mutates state dict in-place (caller persists via
     ``JsonStore(mode=0o600)``).
+
+    When ``track_delivery=True`` (default), transition alerts remain in the
+    bounded ``pending_alert`` slot until confirmed via
+    ``record_scan_guard_alert_result(..., delivered=True)`` (exponential retry
+    backoff ``60s..480s``, max ``MAX_ALERT_RETRIES`` attempts). A crash after
+    HTTP 2xx and before the state write yields honest at-least-once delivery.
     """
     texts = _sg_texts(lang)
     norm = _normalize_state(state, required_stable_cycles)
@@ -250,24 +431,20 @@ def evaluate_scan_guard(
         state["pending_identity_confirm_hash"] = ""
         state["last_errors"] = all_errs[:10]
 
-        if not state["alerted_outage_key"]:
-            outage_key = f"scan_guard:outage:{int(state['outage_since'] or now)}"
-            state["alerted_outage_key"] = outage_key
-            cards_to_emit.append(
-                (
-                    outage_key,
-                    build_event_card(
-                        "storage_outage",
-                        texts["outage_title"],
-                        [
-                            texts["outage_paused"],
-                            *[f"{texts['reason_prefix']}: {e}" for e in state["last_errors"][:3]],
-                            texts["outage_recovery"].format(cycles=req_cycles),
-                        ],
-                        severity="error",
-                    ),
-                )
-            )
+        outage_key = f"scan_guard:outage:{int(state['outage_since'] or now)}"
+        outage_card = build_event_card(
+            "storage_outage",
+            texts["outage_title"],
+            [
+                texts["outage_paused"],
+                *[f"{texts['reason_prefix']}: {e}" for e in state["last_errors"][:3]],
+                texts["outage_recovery"].format(cycles=req_cycles),
+            ],
+            severity="error",
+        )
+        cards_to_emit.extend(
+            _queue_transition_alert(state, outage_key, outage_card, now, track_delivery=track_delivery)
+        )
         if pause_jellyfin_task and apply_actions and jellyfin is not None:
             _ok_p, task_action = _pause_jellyfin_refresh_task(
                 jellyfin=jellyfin,
@@ -326,6 +503,9 @@ def evaluate_scan_guard(
             state["consecutive_stable"] = 0
             state["status"] = STATUS_STABILIZING
             state["last_transition_at"] = float(now)
+            # Operator confirmed this mount identity; drop any stale mismatch alert.
+            if isinstance(state.get("pending_alert"), dict) and state["pending_alert"].get("event_type") == "storage_identity_mismatch":
+                state["pending_alert"] = None
             if persist_fn is not None:
                 persist_fn()
         else:
@@ -338,24 +518,20 @@ def evaluate_scan_guard(
             state["consecutive_stable"] = 0
             state["pending_identity_confirm_hash"] = new_hash
             state["last_errors"] = id_diffs
-            if not state["alerted_outage_key"]:
-                mm_key = f"scan_guard:identity_mismatch:{new_hash[:12]}"
-                state["alerted_outage_key"] = mm_key
-                cards_to_emit.append(
-                    (
-                        mm_key,
-                        build_event_card(
-                            "storage_identity_mismatch",
-                            texts["mismatch_title"],
-                            [
-                                texts["mismatch_desc"],
-                                f"{texts['diffs_prefix']}: {', '.join(id_diffs[:4])}",
-                                texts["mismatch_confirm"].format(identity_hash=new_hash),
-                            ],
-                            severity="error",
-                        ),
-                    )
-                )
+            mm_key = f"scan_guard:identity_mismatch:{new_hash[:12]}"
+            mm_card = build_event_card(
+                "storage_identity_mismatch",
+                texts["mismatch_title"],
+                [
+                    texts["mismatch_desc"],
+                    f"{texts['diffs_prefix']}: {', '.join(id_diffs[:4])}",
+                    texts["mismatch_confirm"].format(identity_hash=new_hash),
+                ],
+                severity="error",
+            )
+            cards_to_emit.extend(
+                _queue_transition_alert(state, mm_key, mm_card, now, track_delivery=track_delivery)
+            )
             if pause_jellyfin_task and apply_actions and jellyfin is not None:
                 _ok_p, task_action = _pause_jellyfin_refresh_task(
                     jellyfin=jellyfin,
@@ -384,6 +560,11 @@ def evaluate_scan_guard(
     if prev_status == STATUS_HEALTHY and state.get("jellyfin_refresh_backup") is None:
         state["last_errors"] = []
         state["consecutive_stable"] = req_cycles
+        if track_delivery:
+            due_alerts, dirty = _pop_due_pending_alert(state, now)
+            cards_to_emit.extend(due_alerts)
+            if dirty and persist_fn is not None:
+                persist_fn()
         return {
             "status": STATUS_HEALTHY,
             "blocked": False,
@@ -395,7 +576,7 @@ def evaluate_scan_guard(
             "pending_identity_confirm_hash": "",
             "jellyfin_refresh_paused": False,
             "jellyfin_task_action": "none",
-            "cards": [],
+            "cards": cards_to_emit,
         }
 
     # In outage / stabilizing / pending-restore -> advance stabilization counter
@@ -404,6 +585,9 @@ def evaluate_scan_guard(
     state["last_errors"] = []
 
     if state["consecutive_stable"] < req_cycles:
+        if track_delivery:
+            due_alerts, _dirty = _pop_due_pending_alert(state, now)
+            cards_to_emit.extend(due_alerts)
         if persist_fn is not None:
             persist_fn()
         return {
@@ -417,7 +601,7 @@ def evaluate_scan_guard(
             "pending_identity_confirm_hash": "",
             "jellyfin_refresh_paused": state.get("jellyfin_refresh_backup") is not None,
             "jellyfin_task_action": "none",
-            "cards": [],
+            "cards": cards_to_emit,
         }
 
     # Re-verify integrity & identity immediately before declaring full recovery
@@ -489,22 +673,21 @@ def evaluate_scan_guard(
     state["status"] = STATUS_HEALTHY
     state["outage_since"] = 0.0
     state["alerted_outage_key"] = ""
+    state["alert_exhausted_key"] = ""
     state["last_transition_at"] = float(now)
     state["last_errors"] = []
     rec_key = f"scan_guard:recovered:{outage_ts}"
-    cards_to_emit.append(
-        (
-            rec_key,
-            build_event_card(
-                "storage_recovered",
-                texts["recovered_title"],
-                [
-                    texts["recovered_verified"].format(cycles=req_cycles),
-                    texts["recovered_resumed"] + (texts["recovered_triggers"] if task_action == "restored" else ""),
-                ],
-                severity="ok",
-            ),
-        )
+    rec_card = build_event_card(
+        "storage_recovered",
+        texts["recovered_title"],
+        [
+            texts["recovered_verified"].format(cycles=req_cycles),
+            texts["recovered_resumed"] + (texts["recovered_triggers"] if task_action == "restored" else ""),
+        ],
+        severity="ok",
+    )
+    cards_to_emit.extend(
+        _queue_transition_alert(state, rec_key, rec_card, now, track_delivery=track_delivery)
     )
     if persist_fn is not None:
         persist_fn()

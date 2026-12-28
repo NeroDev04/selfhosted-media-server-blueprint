@@ -15,6 +15,7 @@ Design & safety guarantees:
 
 from __future__ import annotations
 
+import datetime
 from functools import lru_cache
 import hashlib
 import importlib.util
@@ -144,8 +145,24 @@ def _accent_hex(key: str, color_int: int | None = None) -> str:
     return _BANNER_ACCENTS.get(key.lower(), "#8292a8")
 
 
-def _clean_plain(text: str) -> str:
-    cleaned = sanitize_text(str(text or ""))
+_RE_DISCORD_TS = re.compile(r"<t:(\d+)(?::[tTdDfFR])?>")
+
+
+def _format_static_timestamps(text: str, lang: str = "en") -> str:
+    """Replace Discord ``<t:UNIX:STYLE>`` tokens with fixed readable UTC dates for static PNGs."""
+    def _repl(match: re.Match[str]) -> str:
+        try:
+            ts = int(match.group(1))
+            dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+            return dt.strftime("%d.%m.%Y %H:%M UTC") if lang == "de" else dt.strftime("%Y-%m-%d %H:%M UTC")
+        except (OSError, OverflowError, ValueError):
+            return "später" if lang == "de" else "later"
+
+    return _RE_DISCORD_TS.sub(_repl, text)
+
+
+def _clean_plain(text: str, lang: str = "en") -> str:
+    cleaned = _format_static_timestamps(sanitize_text(str(text or "")), lang=lang)
     for tok in ("**", "`", "●", "○", "◌", "⏸", "◆", "✓", "✕", "▲"):
         cleaned = cleaned.replace(tok, "")
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -840,7 +857,7 @@ def render_status_banner(
 
     if subtitle:
         sub_fnt = _font(19, False)
-        s_lines = _wrap(subtitle, sub_fnt, w - 64, max_lines=1)
+        s_lines = _wrap(_clean_plain(subtitle, lang=eff_lang), sub_fnt, w - 64, max_lines=1)
         if s_lines:
             draw.text((32, h - 30), s_lines[0], fill=TEXT_HEX, font=sub_fnt, anchor="lb")
 

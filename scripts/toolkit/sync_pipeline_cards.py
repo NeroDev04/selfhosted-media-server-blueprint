@@ -831,6 +831,70 @@ def _meta_line(kind: str, quality_tag: str, approval_label: str) -> str:
     return "  ·  ".join(parts)
 
 
+def _select_unique_season_jobs(
+    records: list[dict[str, Any]],
+    sab: PipelineSabSnapshot,
+    lang: str,
+) -> tuple[list[PipelineTransfer], bool]:
+    """Deduplicate season jobs by ``downloadId`` and drop exact/subsumed overlaps.
+
+    Independent disjoint jobs (and records lacking episode numbers) are always kept.
+    Returns ``(kept_transfers, has_partial_overlap)``.
+    """
+    slot_pos = {
+        str(s.get("nzo_id")): idx
+        for idx, s in enumerate(sab.slots)
+        if isinstance(s, dict) and s.get("nzo_id")
+    }
+    by_dl: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if not isinstance(rec, dict) or not rec.get("downloadId"):
+            continue
+        dl_id = str(rec["downloadId"])
+        entry = by_dl.get(dl_id)
+        if entry is None:
+            tr = compute_transfer(rec, sab, lang)
+            entry = {
+                "dl_id": dl_id,
+                "transfer": tr,
+                "eps": set(),
+                "is_active": bool(sab.top_nzo and dl_id == sab.top_nzo),
+                "slot_idx": slot_pos.get(dl_id, 10_000_000),
+            }
+            by_dl[dl_id] = entry
+        ep = rec.get("episode")
+        ep_num = ep.get("episodeNumber") if isinstance(ep, dict) else None
+        if isinstance(ep_num, (int, float)) and not isinstance(ep_num, bool):
+            entry["eps"].add(int(ep_num))
+
+    ordered = sorted(
+        by_dl.values(),
+        key=lambda e: (
+            -len(e["eps"]),
+            0 if e["is_active"] else 1,
+            0 if e["transfer"].color != COLOR_WARNING else 1,
+            0 if e["transfer"].left_mb is not None else 1,
+            e["slot_idx"],
+            e["dl_id"],
+        ),
+    )
+    kept: list[dict[str, Any]] = []
+    for cand in ordered:
+        c_eps: set[int] = cand["eps"]
+        if c_eps and any(k["eps"] and c_eps <= k["eps"] for k in kept):
+            continue
+        kept.append(cand)
+
+    has_partial_overlap = False
+    seen_eps: set[int] = set()
+    for entry in kept:
+        if entry["eps"] & seen_eps:
+            has_partial_overlap = True
+            break
+        seen_eps.update(entry["eps"])
+    return [e["transfer"] for e in kept], has_partial_overlap
+
+
 def render_pipeline_tv_card(
     group: dict[str, Any],
     sab: PipelineSabSnapshot,
@@ -970,19 +1034,23 @@ def render_pipeline_tv_card(
         summary += f"\n**{dl_label}**  ·  {job.progress_text(eff_lang, bar_style=bar_style)}"
 
     extra_amounts: list[str] = []
-    # Dedupe season packs by downloadId so remaining bytes are summed exactly once.
-    unique_recs = {str(r["downloadId"]): r for r in records if r.get("downloadId")}
-    if len(unique_recs) > 1 and all(r.get("downloadId") for r in records):
-        pending_trs = [compute_transfer(r, sab, eff_lang) for r in unique_recs.values()]
-        if all(t.left_mb is not None for t in pending_trs):
-            left_sum = sum(t.left_mb for t in pending_trs if t.left_mb is not None)
+    # Deduplicate season packs by downloadId AND drop subsumed single-ep/duplicate overlaps.
+    if all(r.get("downloadId") for r in records) and records:
+        kept_trs, partial_overlap = _select_unique_season_jobs(records, sab, eff_lang)
+        focus_dl_id = str(focus.get("downloadId") or "")
+        show_sum = len(kept_trs) > 1 or (
+            len(kept_trs) == 1 and str(kept_trs[0].record.get("downloadId") or "") != focus_dl_id
+        )
+        if show_sum and all(t.left_mb is not None for t in kept_trs):
+            left_sum = sum(t.left_mb for t in kept_trs if t.left_mb is not None)
             if left_sum > 0.0:
                 sz = format_size_mb(left_sum, lang=eff_lang)
-                extra_amounts.append(
-                    f"Offene Downloads dieser Staffel  ·  {sz} übrig"
-                    if eff_lang == "de"
-                    else f"Open season downloads  ·  {sz} left"
-                )
+                if eff_lang == "de":
+                    ov_note = " (inkl. Überlappung)" if partial_overlap else ""
+                    extra_amounts.append(f"Offene Downloads dieser Staffel  ·  {sz} übrig{ov_note}")
+                else:
+                    ov_note = " (incl. overlap)" if partial_overlap else ""
+                    extra_amounts.append(f"Open season downloads  ·  {sz} left{ov_note}")
     if imported_mb > 0.0:
         sz_imp = format_size_mb(imported_mb, lang=eff_lang)
         extra_amounts.append(
@@ -1504,13 +1572,15 @@ class PipelineCardManager:
                     resolve_dns=self.resolve_poster_dns,
                     resolver_fn=self.poster_resolver_fn,
                 )
-            if b_out is None and obj.get("backdrop_url"):
-                b_out = fetch_safe_artwork_bytes(
-                    str(obj["backdrop_url"]),
-                    allowed_hosts=self.allowed_poster_hosts,
-                    resolve_dns=self.resolve_poster_dns,
-                    resolver_fn=self.poster_resolver_fn,
-                )
+            if b_out is None:
+                b_url = obj.get("backdrop_url") or obj.get("banner_url")
+                if b_url:
+                    b_out = fetch_safe_artwork_bytes(
+                        str(b_url),
+                        allowed_hosts=self.allowed_poster_hosts,
+                        resolve_dns=self.resolve_poster_dns,
+                        resolver_fn=self.poster_resolver_fn,
+                    )
         return p_out, b_out
 
     def _collect_groups(
@@ -1534,6 +1604,7 @@ class PipelineCardManager:
             season = int(ep.get("seasonNumber", 1))
             key = f"series_{sid}_s{season}"
             if key not in groups:
+                fanart_url = _extract_image_url(series.get("images"), "fanart")
                 groups[key] = {
                     "m_type": "tv",
                     "id": sid,
@@ -1541,7 +1612,8 @@ class PipelineCardManager:
                     "season": season,
                     "tvdb_id": series.get("tvdbId"),
                     "tmdb_id": series.get("tmdbId"),
-                    "banner_url": _extract_image_url(series.get("images"), "fanart"),
+                    "banner_url": fanart_url,
+                    "backdrop_url": fanart_url,
                     "poster_url": _extract_image_url(series.get("images"), "poster"),
                     "poster_bytes": series.get("poster_bytes"),
                     "backdrop_bytes": series.get("backdrop_bytes"),
@@ -1590,6 +1662,7 @@ class PipelineCardManager:
                         if verified is None:
                             continue
                         if aired and len(_aired_verified(aired, verified)) < len(aired):
+                            fanart_url = _extract_image_url(series.get("images"), "fanart")
                             groups[key] = {
                                 "m_type": "tv",
                                 "id": sid,
@@ -1597,7 +1670,8 @@ class PipelineCardManager:
                                 "season": int(season),
                                 "tvdb_id": series.get("tvdbId"),
                                 "tmdb_id": series.get("tmdbId"),
-                                "banner_url": _extract_image_url(series.get("images"), "fanart"),
+                                "banner_url": fanart_url,
+                                "backdrop_url": fanart_url,
                                 "poster_url": _extract_image_url(series.get("images"), "poster"),
                                 "poster_bytes": series.get("poster_bytes"),
                                 "backdrop_bytes": series.get("backdrop_bytes"),
@@ -1615,6 +1689,7 @@ class PipelineCardManager:
             movie = rec.get("movie") if isinstance(rec.get("movie"), dict) else {}
             key = f"movie_{mid}"
             if key not in groups:
+                fanart_url = _extract_image_url(movie.get("images"), "fanart")
                 groups[key] = {
                     "m_type": "movie",
                     "id": mid,
@@ -1622,7 +1697,8 @@ class PipelineCardManager:
                     "year": movie.get("year"),
                     "tmdb_id": movie.get("tmdbId"),
                     "imdb_id": movie.get("imdbId"),
-                    "banner_url": _extract_image_url(movie.get("images"), "fanart"),
+                    "banner_url": fanart_url,
+                    "backdrop_url": fanart_url,
                     "poster_url": _extract_image_url(movie.get("images"), "poster"),
                     "poster_bytes": movie.get("poster_bytes"),
                     "backdrop_bytes": movie.get("backdrop_bytes"),
@@ -1807,26 +1883,49 @@ class PipelineCardManager:
         failover_note = self._failover_note(m_type, obj_id, now_dt)
         req_info = self._lookup_requester(title, tmdb_id=group.get("tmdb_id"), tvdb_id=group.get("tvdb_id"))
 
-        poster_b, backdrop_b = self._resolve_artwork_bytes(group) if (self.banners_enabled and apply_actions) else (
-            bytes(group["poster_bytes"]) if isinstance(group.get("poster_bytes"), (bytes, bytearray)) else None,
-            bytes(group["backdrop_bytes"]) if isinstance(group.get("backdrop_bytes"), (bytes, bytearray)) else None,
+        raw_poster_b = bytes(group["poster_bytes"]) if isinstance(group.get("poster_bytes"), (bytes, bytearray)) and group.get("poster_bytes") else None
+        raw_backdrop_b = bytes(group["backdrop_bytes"]) if isinstance(group.get("backdrop_bytes"), (bytes, bytearray)) and group.get("backdrop_bytes") else None
+        eff_banner_title = (
+            f"{title} · {'Staffel' if self.lang == 'de' else 'Season'} {group.get('season', 1)}"
+            if m_type == "tv"
+            else (f"{title} ({group['year']})" if group.get("year") else title)
         )
-        b_fp = (
-            banner_static_fingerprint(
-                title=(
-                    f"{title} · {'Staffel' if self.lang == 'de' else 'Season'} {group.get('season', 1)}"
-                    if m_type == "tv"
-                    else (f"{title} ({group['year']})" if group.get("year") else title)
-                ),
+        eff_poster_url = "" if self.minimize_data else str(group.get("poster_url") or "")
+        eff_backdrop_url = "" if self.minimize_data else str(group.get("backdrop_url") or group.get("banner_url") or "")
+        meta_fp = (
+            hashlib.sha256(
+                (
+                    f"{eff_banner_title}|{quality_tag}|{m_type}|{self.lang}|{eff_poster_url}|{eff_backdrop_url}|"
+                    f"{hashlib.sha256(raw_poster_b).hexdigest()[:16] if raw_poster_b else ''}|"
+                    f"{hashlib.sha256(raw_backdrop_b).hexdigest()[:16] if raw_backdrop_b else ''}"
+                ).encode("utf-8")
+            ).hexdigest()
+            if self.banners_enabled
+            else ""
+        )
+        # Decide keep_hero from static metadata BEFORE fetching any remote artwork bytes!
+        can_keep_existing = bool(
+            msg_id
+            and self.banners_enabled
+            and card.get("has_banner")
+            and card.get("banner_fp")
+            and card.get("banner_meta_fp") == meta_fp
+        )
+        poster_b: Optional[bytes] = raw_poster_b
+        backdrop_b: Optional[bytes] = raw_backdrop_b
+        if self.banners_enabled and can_keep_existing:
+            b_fp = str(card["banner_fp"])
+        elif self.banners_enabled:
+            b_fp = banner_static_fingerprint(
+                title=eff_banner_title,
                 quality=quality_tag,
                 media_type=m_type,
                 lang=self.lang,
                 poster_bytes=poster_b,
                 backdrop_bytes=backdrop_b,
             )
-            if self.banners_enabled
-            else ""
-        )
+        else:
+            b_fp = ""
 
         if m_type == "tv":
             ep_files = (
@@ -1898,8 +1997,9 @@ class PipelineCardManager:
             "title": sanitize_text(title)[:120],
             "display_header": sanitize_text(display_header)[:140],
             "quality_tag": quality_tag,
-            "poster_url": "" if self.minimize_data else str(group.get("poster_url") or ""),
-            "banner_url": "" if self.minimize_data else str(group.get("banner_url") or card.get("banner_url") or ""),
+            "poster_url": eff_poster_url,
+            "banner_url": eff_backdrop_url,
+            "backdrop_url": eff_backdrop_url,
             "tmdb_id": group.get("tmdb_id"),
             "tvdb_id": group.get("tvdb_id"),
             "imdb_id": group.get("imdb_id"),
@@ -1934,6 +2034,17 @@ class PipelineCardManager:
                 return False, False
             summary["actions"].append({"key": group_key, "op": "create", "stage": stage})
             if apply_actions:
+                if self.banners_enabled:
+                    poster_b, backdrop_b = self._resolve_artwork_bytes(group)
+                    b_fp = banner_static_fingerprint(
+                        title=eff_banner_title,
+                        quality=quality_tag,
+                        media_type=m_type,
+                        lang=self.lang,
+                        poster_bytes=poster_b,
+                        backdrop_bytes=backdrop_b,
+                    )
+                    fp = _payload_fingerprint({**payload, "_bfp": b_fp})
                 hero_png = (
                     render_media_banner(
                         title=display_header,
@@ -1957,6 +2068,7 @@ class PipelineCardManager:
                         "message_id": str(new_id),
                         "fingerprint": fp,
                         "banner_fp": b_fp if hero_png else "",
+                        "banner_meta_fp": meta_fp if hero_png else "",
                         "has_banner": bool(hero_png),
                         "last_update": now_epoch,
                         "last_pct": current_pct,
@@ -1973,7 +2085,7 @@ class PipelineCardManager:
         elapsed = max(0.0, now_epoch - float(card.get("last_update", 0.0)))
         pct_delta = abs(current_pct - float(card.get("last_pct", -999)))
         stage_changed = stage != card.get("last_stage")
-        keep_hero = bool(self.banners_enabled and card.get("has_banner") and card.get("banner_fp") == b_fp)
+        keep_hero = can_keep_existing
         if not stage_changed and (not self.banners_enabled or keep_hero):
             if not allow_progress_patch:
                 summary["actions"].append({"key": group_key, "op": "deferred_patch_cap", "stage": stage})
@@ -1990,14 +2102,27 @@ class PipelineCardManager:
         if apply_actions:
             hero_png = None
             if self.banners_enabled and not keep_hero:
-                hero_png = render_media_banner(
-                    title=display_header,
+                poster_b, backdrop_b = self._resolve_artwork_bytes(group)
+                b_fp = banner_static_fingerprint(
+                    title=eff_banner_title,
                     quality=quality_tag,
                     media_type=m_type,
                     lang=self.lang,
                     poster_bytes=poster_b,
                     backdrop_bytes=backdrop_b,
                 )
+                fp = _payload_fingerprint({**payload, "_bfp": b_fp})
+                if card.get("has_banner") and card.get("banner_fp") == b_fp:
+                    keep_hero = True
+                else:
+                    hero_png = render_media_banner(
+                        title=display_header,
+                        quality=quality_tag,
+                        media_type=m_type,
+                        lang=self.lang,
+                        poster_bytes=poster_b,
+                        backdrop_bytes=backdrop_b,
+                    )
             send_payload = payload
             if self.banners_enabled and not keep_hero and hero_png is None:
                 emb = {k: v for k, v in payload["embeds"][0].items() if k != "image"}
@@ -2016,6 +2141,7 @@ class PipelineCardManager:
                     {
                         "fingerprint": fp,
                         "banner_fp": b_fp if (hero_png or keep_hero) else "",
+                        "banner_meta_fp": meta_fp if (hero_png or keep_hero) else "",
                         "has_banner": bool(hero_png or keep_hero),
                         "last_update": now_epoch,
                         "last_pct": current_pct,

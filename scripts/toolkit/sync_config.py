@@ -420,9 +420,10 @@ class SyncSettings:
             errors.append("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS must be >= 1.0.")
         if self.incomplete_max_age_hours < 1.0:
             errors.append("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS must be >= 1.0.")
-        if self.backlog_search_cooldown_sec < 60.0:
-            errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be >= 60.0.")
         import math
+
+        if not math.isfinite(self.backlog_search_cooldown_sec) or self.backlog_search_cooldown_sec < 60.0:
+            errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be a finite number >= 60.0.")
 
         for env_name, val in (
             ("MEDIA_SYNC_QUEUE_CADENCE_SEC", self.queue_cadence_sec),

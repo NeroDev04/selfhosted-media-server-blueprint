@@ -312,6 +312,83 @@ class TestP1BCadenceAndDiscovery(unittest.TestCase):
             )
         self.assertEqual(ff_cli.episode_calls, 3)
 
+    def test_discovery_clock_small_now_mono_and_real_deadline_budget(self) -> None:
+        breaker = RetryCircuitBreaker()
+        breaker.record_failure("backlog:sonarr:ep:999", now=100.0)
+
+        # (a) Small injected now_mono=100.0 under real uptime (>145s) MUST NOT abort prematurely,
+        #     and a deleted/missing series folder (None result) is cached without double disk walks.
+        disk_walks = [0]
+        orig_walk = sync_tasks._series_folder_files
+
+        def _counting_walk(path):
+            disk_walks[0] += 1
+            return orig_walk(path)
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_dir = Path(td) / "deleted-show"
+            cli = _StubSonarr({1: []})
+            cache: dict = {"timestamp": None, "retry_after_mono": 0.0, "series_episodes": {}, "series_files": {}}
+            items = [{"id": 1, "title": "Deleted", "monitored": True, "path": str(missing_dir)}]
+            with mock.patch.object(sync_tasks, "_series_folder_files", side_effect=_counting_walk):
+                r1 = run_backlog_search_task(
+                    app_name="sonarr", client=cli, items=items, breaker=breaker,
+                    now=1_800_000_000.0, apply_actions=False, episode_level=True,
+                    discovery_cache=cache, now_mono=100.0,
+                )
+                r2 = run_backlog_search_task(
+                    app_name="sonarr", client=cli, items=items, breaker=breaker,
+                    now=1_800_000_020.0, apply_actions=False, episode_level=True,
+                    discovery_cache=cache, now_mono=120.0,
+                )
+            self.assertFalse(r1["discovery_incomplete"])
+            self.assertEqual(cli.episode_calls, 1)
+            self.assertEqual(disk_walks[0], 1)
+            self.assertIn(1, cache["series_files"])
+            self.assertIsNone(cache["series_files"][1])
+            self.assertEqual(r2["proposals"], [])
+
+        # (b) Consistent injectable mono_fn enforces deadline budget without touching real clock.
+        breaker.record_failure("backlog:sonarr:ep:999", now=100.0)
+        fake_now = [100.0]
+
+        class _SlowInjectedCli(_StubSonarr):
+            def episodes(self, series_id: int):
+                self.episode_calls += 1
+                fake_now[0] += 3.0
+                return []
+
+        cli_inj = _SlowInjectedCli({1: [], 2: []})
+        cache_inj: dict = {"timestamp": None, "retry_after_mono": 0.0, "series_episodes": {}, "series_files": {}}
+        r_inj = run_backlog_search_task(
+            app_name="sonarr", client=cli_inj,
+            items=[{"id": 1, "monitored": True}, {"id": 2, "monitored": True}],
+            breaker=breaker, now=1_800_000_000.0, apply_actions=False, episode_level=True,
+            discovery_time_budget_sec=2.0, discovery_cache=cache_inj, mono_fn=lambda: fake_now[0],
+        )
+        self.assertTrue(r_inj["discovery_incomplete"])
+        self.assertEqual(cli_inj.episode_calls, 1)
+        self.assertIn("backlog:sonarr:ep:999", breaker.export())
+
+        # (c) Real time.monotonic() deadline still fires on a genuinely slow HTTP call even with small now_mono=100.0.
+        class _RealSlowCli(_StubSonarr):
+            def episodes(self, series_id: int):
+                self.episode_calls += 1
+                time.sleep(1.05)
+                return []
+
+        cli_real = _RealSlowCli({1: [], 2: []})
+        cache_real: dict = {"timestamp": None, "retry_after_mono": 0.0, "series_episodes": {}, "series_files": {}}
+        r_real = run_backlog_search_task(
+            app_name="sonarr", client=cli_real,
+            items=[{"id": 1, "monitored": True}, {"id": 2, "monitored": True}],
+            breaker=breaker, now=1_800_000_000.0, apply_actions=False, episode_level=True,
+            discovery_time_budget_sec=1.0, discovery_cache=cache_real, now_mono=100.0,
+        )
+        self.assertTrue(r_real["discovery_incomplete"])
+        self.assertEqual(cli_real.episode_calls, 1)
+        self.assertIn("backlog:sonarr:ep:999", breaker.export())
+
 
 class TestP1BBacklogStateAndRetries(unittest.TestCase):
     def test_backlog_search_respects_grace_and_queue_srt_and_s01e030(self) -> None:
@@ -720,6 +797,15 @@ class TestP1BHttp500LogRedaction(unittest.TestCase):
             self.assertTrue(any("MEDIA_SYNC_BACKLOG_CADENCE_SEC" in e for e in SyncSettings.from_env().validate()))
         with mock.patch.dict(os.environ, {"MEDIA_SYNC_QUEUE_CADENCE_SEC": "nan"}, clear=True):
             self.assertTrue(any("MEDIA_SYNC_QUEUE_CADENCE_SEC" in e for e in SyncSettings.from_env().validate()))
+        for bad_cd in ("nan", "inf", "-inf", "59.9"):
+            with mock.patch.dict(os.environ, {"MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC": bad_cd}, clear=True):
+                self.assertTrue(
+                    any("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC" in e for e in SyncSettings.from_env().validate()),
+                    f"expected validation error for MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC={bad_cd}",
+                )
+        for ok_cd in ("60", "21600"):
+            with mock.patch.dict(os.environ, {"MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC": ok_cd}, clear=True):
+                self.assertEqual(SyncSettings.from_env().validate(), [])
 
 
 if __name__ == "__main__":

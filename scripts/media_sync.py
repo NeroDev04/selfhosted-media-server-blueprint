@@ -807,6 +807,8 @@ class MediaSyncRuntime:
                 summary["errors"].append(f"seerr: {type(exc).__name__}")
 
         # Evaluate monotonic task cadences once per cycle (startup always due).
+        # Note: force_all=True bypasses cadence gates only; the 5m Sonarr discovery cache TTL stays active
+        # intentionally (matching reference discovery caching).
         queue_due = force_all or self._queue_cadence.due(now_mono)
         consistency_due = force_all or self._consistency_cadence.due(now_mono)
         retention_due = force_all or self._retention_cadence.due(now_mono)

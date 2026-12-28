@@ -669,6 +669,221 @@ class UpdateStackUnitTests(unittest.TestCase):
             self.assertIn("sibling check failed", res_sib["error"])
             self.assertTrue(res_sib["rollback_steps"])
 
+    def test_apply_blocked_paths_expose_top_level_blockers_and_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            target_maj = f"lscr.io/linuxserver/radarr:8.0.0.12000-ls400@{DIG_C}"
+            http_ok = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, "[]", None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+            })
+
+            def runner(argv, **_kw):
+                if "ps" in argv:
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": "cid-jf-1", "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": "cid-rad-1", "State": "running", "Health": "healthy"},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    return _FakeCp(0, json.dumps([{"Image": IMG_A_ID, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    return _FakeCp(0, json.dumps([{"Id": IMG_A_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"]}]))
+                return _FakeCp(1, "", "unexpected")
+
+            common = dict(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_ok,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            plan = update_stack.build_update_plan(**common)
+
+            # 1. Missing --confirm-plan via CLI --json
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = update_stack.main(["--project-dir", str(root), "--services", "radarr", "--apply", "--json"])
+            self.assertEqual(rc, update_stack.EXIT_BLOCKED)
+            obj = json.loads(buf.getvalue())
+            self.assertEqual(obj["status"], "blocked")
+            self.assertTrue(obj["blockers"])
+            self.assertEqual(obj["blocker_codes"], ["missing_confirm_plan"])
+
+            # 2. Non-interactive missing --yes via CLI --json
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2), mock.patch("sys.stdin.isatty", return_value=False):
+                rc2 = update_stack.main(["--project-dir", str(root), "--services", "radarr", "--apply", "--confirm-plan", "a" * 64, "--json"])
+            self.assertEqual(rc2, update_stack.EXIT_BLOCKED)
+            obj2 = json.loads(buf2.getvalue())
+            self.assertTrue(obj2["blockers"])
+            self.assertEqual(obj2["blocker_codes"], ["missing_yes_flag"])
+
+            # 3. Invalid --confirm-plan
+            r_inv = update_stack.apply_update_plan(confirm_plan="not-a-hash", **common)
+            self.assertTrue(r_inv["blockers"])
+            self.assertEqual(r_inv["blocker_codes"], ["invalid_confirm_plan"])
+
+            # 4. Plan drift
+            r_drift = update_stack.apply_update_plan(confirm_plan="0" * 64, **common)
+            self.assertEqual(r_drift["status"], "blocked")
+            self.assertTrue(r_drift["blockers"])
+            self.assertIn("plan_drift", r_drift["blocker_codes"])
+            self.assertIn("plan", r_drift)
+
+            # 5. Symlinked lock file
+            lp = ic.lock_path_for(paths["state"])
+            lp.unlink(missing_ok=True)
+            real_lk = root / "real.lock"
+            real_lk.write_text("", encoding="utf-8")
+            lp.symlink_to(real_lk)
+            r_sym = update_stack.apply_update_plan(confirm_plan=plan["plan_sha256"], **common)
+            self.assertEqual(r_sym["blocker_codes"], ["lock_symlink"])
+            self.assertTrue(r_sym["blockers"])
+            lp.unlink()
+
+            # 6. Active stream guard blocker mirrors plan.blockers
+            http_busy = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, json.dumps([{"NowPlayingItem": {"Id": "1"}}]), None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+            })
+            busy_kwargs = {**common, "http_client": http_busy}
+            busy_plan = update_stack.build_update_plan(**busy_kwargs)
+            r_busy = update_stack.apply_update_plan(confirm_plan=busy_plan["plan_sha256"], **busy_kwargs)
+            self.assertEqual(r_busy["blockers"], r_busy["plan"]["blockers"])
+            self.assertIn("active_streams", r_busy["blocker_codes"])
+
+            # 7. Previous failed journal blocker mirrors plan.blockers
+            jpath = update_stack.update_journal_path_for(paths["state"])
+            jpath.write_text(json.dumps({"status": "failed", "failed_service": "radarr"}), encoding="utf-8")
+            prev_plan = update_stack.build_update_plan(**common)
+            r_prev = update_stack.apply_update_plan(confirm_plan=prev_plan["plan_sha256"], **common)
+            self.assertEqual(r_prev["blockers"], r_prev["plan"]["blockers"])
+            self.assertIn("previous_update_failed", r_prev["blocker_codes"])
+            jpath.unlink()
+
+            # 8. Major upgrade without --allow-major
+            maj_kwargs = {**common, "target_args": [f"radarr={target_maj}"]}
+            maj_plan = update_stack.build_update_plan(**maj_kwargs)
+            r_maj = update_stack.apply_update_plan(confirm_plan=maj_plan["plan_sha256"], allow_major=False, **maj_kwargs)
+            self.assertTrue(r_maj["blockers"])
+            self.assertEqual(r_maj["blocker_codes"], ["major_upgrade_requires_flag"])
+
+    def test_lang_de_localizes_dynamic_blockers_errors_and_preserves_json_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _setup_workspace(root)
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            http_busy = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, json.dumps([{"NowPlayingItem": {"Id": "1"}}]), None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 2}), None),
+            })
+
+            def runner(argv, **_kw):
+                if "ps" in argv:
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": "cid-jf-1", "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": "cid-rad-1", "State": "running", "Health": "unhealthy"},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    return _FakeCp(0, json.dumps([{"Image": IMG_A_ID, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    return _FakeCp(0, json.dumps([{"Id": IMG_A_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"]}]))
+                return _FakeCp(1, "", "unexpected")
+
+            plan = update_stack.build_update_plan(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_busy,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            # JSON output stays canonical English & identical regardless of --lang
+            en_text = update_stack._format_human_plan(plan, lang="en")
+            de_text = update_stack._format_human_plan(plan, lang="de")
+            self.assertIn("active playback stream", en_text)
+            self.assertIn("aktive Wiedergabesession", de_text)
+            self.assertIn("Download-/Import-Eintrag", de_text)
+            self.assertIn("muss vor dem Update healthy sein", de_text)
+            self.assertIn("jellyfin", de_text)
+            self.assertIn("radarr", de_text)
+
+            # Raw third-party stderr is preserved verbatim inside localized wrapper
+            res_pull = {
+                "status": "failed",
+                "error": "docker pull failed for radarr (exit 1): raw upstream error XYZ-123",
+                "blockers": ["Another installer/update operation currently holds lock: /tmp/x.lock"],
+            }
+            apply_de = update_stack._format_human_apply(res_pull, lang="de")
+            self.assertIn("Fehler: docker pull fehlgeschlagen für radarr (Exit 1): raw upstream error XYZ-123", apply_de)
+            self.assertIn("Eine andere Installer-/Update-Aktion hält aktuell den Lock: /tmp/x.lock", apply_de)
+
+            res_hc = {
+                "status": "failed",
+                "error": "post-update verification failed for radarr: container reported health=unhealthy",
+            }
+            hc_de = update_stack._format_human_apply(res_hc, lang="de")
+            self.assertIn("Prüfung nach Update fehlgeschlagen für radarr: Container meldete health=unhealthy", hc_de)
+
+            # CLI --lang en --json vs --lang de --json identical
+            out_en = io.StringIO()
+            out_de = io.StringIO()
+            with mock.patch("sys.stdout", out_en):
+                update_stack.main(["--project-dir", str(root), "--services", "radarr", "--apply", "--lang", "en", "--json"])
+            with mock.patch("sys.stdout", out_de):
+                update_stack.main(["--project-dir", str(root), "--services", "radarr", "--apply", "--lang", "de", "--json"])
+            self.assertEqual(out_en.getvalue(), out_de.getvalue())
+
+    def test_real_cli_subprocess_lock_contention_blocks_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            orig_env = paths["env"].read_bytes()
+            jpath = update_stack.update_journal_path_for(paths["state"])
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            lp = ic.lock_path_for(paths["state"])
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                sys.executable,
+                str(SCRIPTS / "update_stack.py"),
+                "--project-dir", str(root),
+                "--services", "radarr",
+                "--target", f"radarr={target_rad}",
+                "--apply",
+                "--confirm-plan", "a" * 64,
+                "--yes",
+                "--json",
+            ]
+
+            # Hold real OS flock from a separate process context (parent process vs child CLI subprocess)
+            with lp.open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                cp_locked = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            self.assertEqual(cp_locked.returncode, update_stack.EXIT_BLOCKED, cp_locked.stderr)
+            locked_obj = json.loads(cp_locked.stdout)
+            self.assertEqual(locked_obj["status"], "blocked")
+            self.assertTrue(locked_obj["blockers"])
+            self.assertEqual(locked_obj["blocker_codes"], ["lock_busy"])
+            self.assertEqual(paths["env"].read_bytes(), orig_env)
+            self.assertFalse(jpath.exists())
+            self.assertEqual(list(paths["backups"].iterdir()), [])
+
+            # After releasing lock, CLI is no longer blocked by lock_busy
+            cp_free = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
+            self.assertEqual(cp_free.returncode, update_stack.EXIT_BLOCKED, cp_free.stderr)
+            free_obj = json.loads(cp_free.stdout)
+            self.assertNotIn("lock_busy", free_obj.get("blocker_codes", []))
+            self.assertIn("plan_drift", free_obj.get("blocker_codes", []))
+            self.assertEqual(paths["env"].read_bytes(), orig_env)
+            self.assertFalse(jpath.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

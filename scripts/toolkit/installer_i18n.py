@@ -180,6 +180,295 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"^Unable to verify fixed network name collision for '([^']+)' \((.+)\)\.$"),
         r"Feste Netznamen-Kollision für '\1' nicht prüfbar (\2).",
     ),
+    # Controlled container update (update_stack.py) presentation-layer patterns
+    (
+        re.compile(r"^--apply requires --confirm-plan <plan_sha256> from a reviewed dry-run\.$"),
+        r"--apply erfordert --confirm-plan <plan_sha256> aus einem geprüften Dry-Run.",
+    ),
+    (
+        re.compile(r"^Missing or invalid --confirm-plan <64-hex sha256>\.$"),
+        r"Fehlendes oder ungültiges --confirm-plan <64-hex sha256>.",
+    ),
+    (
+        re.compile(r"^Non-interactive --apply requires --yes alongside --confirm-plan\.$"),
+        r"Nicht-interaktives --apply erfordert --yes zusammen mit --confirm-plan.",
+    ),
+    (
+        re.compile(r"^Lock file is a symlink \(refused\): (.+)$"),
+        r"Lock-Datei ist ein Symlink (abgelehnt): \1",
+    ),
+    (
+        re.compile(r"^Another installer/update operation currently holds lock: (.+)$"),
+        r"Eine andere Installer-/Update-Aktion hält aktuell den Lock: \1",
+    ),
+    (
+        re.compile(r"^Plan drift detected: current plan_sha256 does not match --confirm-plan\. Re-run dry-run and review\.$"),
+        r"Plan-Drift erkannt: aktueller plan_sha256 stimmt nicht mit --confirm-plan überein. Dry-Run erneut ausführen und prüfen.",
+    ),
+    (
+        re.compile(r"^Update blocked by preflight checks\.$"),
+        r"Update durch Preflight-Prüfungen blockiert.",
+    ),
+    (
+        re.compile(r"^Major upgrade included in plan; pass --allow-major explicitly after reviewing breaking changes\.$"),
+        r"Major-Upgrade im Plan enthalten; nach Prüfung von Breaking Changes explizit --allow-major übergeben.",
+    ),
+    (
+        re.compile(r"^Mandatory pre-update backup failed \(zero changes applied\): (.+)$"),
+        r"Verpflichtendes Backup vor dem Update fehlgeschlagen (keine Änderungen vorgenommen): \1",
+    ),
+    (
+        re.compile(r"^Incomplete installer state \(install_in_progress=true, phase=([^)]+)\) — resolve with `install\.py --resume` or `--doctor` first\.$"),
+        r"Unvollständiger Installer-Zustand (install_in_progress=true, phase=\1) — zuerst mit `install.py --resume` oder `--doctor` auflösen.",
+    ),
+    (
+        re.compile(r"^Previous controlled update ended with status=([^ ]+) \(failed_service=([^)]+)\)\. Inspect (.+) first\. Pass --ack-previous-failure only after manual review\.$"),
+        r"Vorheriges kontrolliertes Update endete mit status=\1 (failed_service=\2). Zuerst \3 prüfen. --ack-previous-failure erst nach manueller Prüfung übergeben.",
+    ),
+    (
+        re.compile(r"^Previous controlled update ended with status=([^ ]+) \(failed_service=([^)]+)\)\. Inspect (.+) first\. \(acknowledged via --ack-previous-failure\)$"),
+        r"Vorheriges kontrolliertes Update endete mit status=\1 (failed_service=\2). Zuerst \3 prüfen. (über --ack-previous-failure bestätigt)",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): (\d+) active playback stream\(s\) — wait until idle before updating\.$"),
+        r"\1: \2 aktive Wiedergabesession(s) — vor dem Update warten, bis keine Wiedergabe läuft.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): (\d+) active download/import item\(s\) in queue — wait until idle before updating\.$"),
+        r"\1: \2 aktive(r) Download-/Import-Eintrag/-Einträge in der Warteschlange — vor dem Update warten.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): (\d+) active/queued download\(s\) — wait until idle before updating\.$"),
+        r"\1: \2 aktive(r)/wartende(r) Download(s) — vor dem Update warten.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): (\d+) active post-processing job\(s\) \(unpack/repair/verify/move\) — wait until idle before updating\.$"),
+        r"\1: \2 aktive(r) Post-Processing-Job(s) (Entpacken/Reparatur/Prüfung/Verschieben) — vor dem Update warten.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): queue status is '([^']+)' \(expected idle/paused\) — wait until idle before updating\.$"),
+        r"\1: Queue-Status ist '\2' (erwartet idle/paused) — vor dem Update warten.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): active stream check failed \(([^)]+)\) — fail-closed\.$"),
+        r"\1: Prüfung aktiver Streams fehlgeschlagen (\2) — fail-closed.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): queue/import check failed \(([^)]+)\) — fail-closed\.$"),
+        r"\1: Queue-/Import-Prüfung fehlgeschlagen (\2) — fail-closed.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): queue check failed \(([^)]+)\) — fail-closed\.$"),
+        r"\1: Queue-Prüfung fehlgeschlagen (\2) — fail-closed.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): history/post-processing check failed \(([^)]+)\) — fail-closed\.$"),
+        r"\1: History-/Post-Processing-Prüfung fehlgeschlagen (\2) — fail-closed.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): ([A-Z0-9_]+) missing in \.env — cannot verify 0 active playback streams \(fail-closed\)\.$"),
+        r"\1: \2 fehlt in .env — 0 aktive Wiedergabesessions nicht prüfbar (fail-closed).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): ([A-Z0-9_]+) missing in \.env — cannot verify idle download/import queue \(fail-closed\)\.$"),
+        r"\1: \2 fehlt in .env — leere Download-/Import-Queue nicht prüfbar (fail-closed).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): ([A-Z0-9_]+) missing in \.env — cannot verify idle download queue \(fail-closed\)\.$"),
+        r"\1: \2 fehlt in .env — leere Download-Queue nicht prüfbar (fail-closed).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): cannot verify active streams automatically on non-loopback BIND_ADDRESS\.$"),
+        r"\1: aktive Streams können bei nicht-lokaler BIND_ADDRESS nicht automatisch geprüft werden.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): cannot verify active download/import queue on non-loopback BIND_ADDRESS\.$"),
+        r"\1: Download-/Import-Queue kann bei nicht-lokaler BIND_ADDRESS nicht automatisch geprüft werden.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): cannot verify active downloads on non-loopback BIND_ADDRESS\.$"),
+        r"\1: aktive Downloads können bei nicht-lokaler BIND_ADDRESS nicht automatisch geprüft werden.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): container state is '([^']+)' \(must be running and healthy before updating\)\.$"),
+        r"\1: Container-Status ist '\2' (muss vor dem Update running und healthy sein).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): container health is '([^']+)' \(must be healthy before updating\)\.$"),
+        r"\1: Container-Health ist '\2' (muss vor dem Update healthy sein).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): container is not present in this Compose project \(start/verify first\)\.$"),
+        r"\1: Container ist in diesem Compose-Projekt nicht vorhanden (zuerst starten/prüfen).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): unable to inspect current container '([^']+)' \(unknown state\)\.$"),
+        r"\1: aktueller Container '\2' kann nicht inspiziert werden (Status unbekannt).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): no explicit target image candidate provided\.$"),
+        r"\1: kein expliziter Ziel-Image-Kandidat angegeben.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): target image lacks immutable @sha256:<64hex> digest \(blind tags refused\)\.$"),
+        r"\1: Ziel-Image ohne unveränderlichen @sha256:<64hex>-Digest (blinde Tags abgelehnt).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): target tag '([^']+)' is floating, pre-release, or invalid \(never use latest\)\.$"),
+        r"\1: Ziel-Tag '\2' ist beweglich, Vorabversion oder ungültig (niemals latest verwenden).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): downgrade '([^']+)' -> '([^']+)' refused\.$"),
+        r"\1: Downgrade '\2' -> '\3' abgelehnt.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): target repository '([^']+)' does not match current repository '([^']+)'\.$"),
+        r"\1: Ziel-Repository '\2' stimmt nicht mit aktuellem Repository '\3' überein.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): policy 'local_build' cannot be updated via image digest \(rebuild locally\)\.$"),
+        r"\1: Policy 'local_build' kann nicht per Image-Digest aktualisiert werden (lokal neu bauen).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): policy 'tools_stopped' is excluded from stack updates\.$"),
+        r"\1: Policy 'tools_stopped' ist von Stack-Updates ausgeschlossen.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): stateful DB/config service — verified backup required; do not blind-restore SQLite after migration\.$"),
+        r"\1: zustandsbehafteter DB-/Konfigurationsdienst — verifiziertes Backup nötig; SQLite nach Migration niemals blind zurücksichern.",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): MAJOR version upgrade \(([^)]+)\) — high DB/breaking-change risk \(requires --allow-major\)\.$"),
+        r"\1: MAJOR-Versionsupgrade (\2) — hohes DB-/Breaking-Change-Risiko (erfordert --allow-major).",
+    ),
+    (
+        re.compile(r"^([a-z0-9_-]+): minor upgrade \(([^)]+)\) — review release notes before applying\.$"),
+        r"\1: Minor-Upgrade (\2) — vor der Anwendung Release-Notes prüfen.",
+    ),
+    (
+        re.compile(r"^post-update verification failed for ([a-z0-9_-]+): (.+)$"),
+        r"Prüfung nach Update fehlgeschlagen für \1: \2",
+    ),
+    (
+        re.compile(r"^docker pull failed for ([a-z0-9_-]+) \(exit (\d+)\): (.*)$"),
+        r"docker pull fehlgeschlagen für \1 (Exit \2): \3",
+    ),
+    (
+        re.compile(r"^docker pull error for ([a-z0-9_-]+): (.+)$"),
+        r"docker-pull-Fehler für \1: \2",
+    ),
+    (
+        re.compile(r"^docker compose up failed for ([a-z0-9_-]+) \(exit (\d+)\): (.*)$"),
+        r"docker compose up fehlgeschlagen für \1 (Exit \2): \3",
+    ),
+    (
+        re.compile(r"^docker compose up error for ([a-z0-9_-]+): (.+)$"),
+        r"docker-compose-up-Fehler für \1: \2",
+    ),
+    (
+        re.compile(r"^post-update sibling check failed for ([a-z0-9_-]+) \(exit (\d+)\)$"),
+        r"Prüfung der Nachbarcontainer nach Update fehlgeschlagen für \1 (Exit \2)",
+    ),
+    (
+        re.compile(r"^post-update sibling check error for ([a-z0-9_-]+): (.+)$"),
+        r"Fehler bei der Prüfung der Nachbarcontainer nach Update für \1: \2",
+    ),
+    (
+        re.compile(r"^unexpected recreate of sibling service '([^']+)' detected while updating '([^']+)'$"),
+        r"Unerwartetes Neuerstellen des Nachbardienstes '\1' während Update von '\2' erkannt",
+    ),
+    (
+        re.compile(r"^0 active streams$"),
+        r"0 aktive Streams",
+    ),
+    (
+        re.compile(r"^(\d+) active stream\(s\)$"),
+        r"\1 aktive(r) Stream(s)",
+    ),
+    (
+        re.compile(r"^0 queued/importing items$"),
+        r"0 wartende/importierende Einträge",
+    ),
+    (
+        re.compile(r"^(\d+) queued/importing item\(s\)$"),
+        r"\1 wartende(r)/importierende(r) Einträge",
+    ),
+    (
+        re.compile(r"^0 active downloads/post-processing$"),
+        r"0 aktive Downloads/Post-Processing",
+    ),
+    (
+        re.compile(r"^(\d+) active/queued download\(s\)$"),
+        r"\1 aktive(r)/wartende(r) Download(s)",
+    ),
+    (
+        re.compile(r"^(\d+) active post-processing job\(s\)$"),
+        r"\1 aktive(r) Post-Processing-Job(s)",
+    ),
+    (
+        re.compile(r"^timed out waiting for healthy container$"),
+        r"Zeitüberschreitung beim Warten auf gesunden Container",
+    ),
+    (
+        re.compile(r"^container entered state=(.+)$"),
+        r"Container erreichte Status=\1",
+    ),
+    (
+        re.compile(r"^container reported health=unhealthy$"),
+        r"Container meldete health=unhealthy",
+    ),
+    (
+        re.compile(r"^container '([^']+)' missing after recreate$"),
+        r"Container '\1' fehlt nach Neuerstellung",
+    ),
+    (
+        re.compile(r"^running image mismatch \((.+)\)$"),
+        r"Abweichendes laufendes Image (\1)",
+    ),
+    (
+        re.compile(r"^HTTP probe failed \((.+)\)$"),
+        r"HTTP-Probe fehlgeschlagen (\1)",
+    ),
+    (
+        re.compile(r"^pulled image digest mismatch for ([a-z0-9_-]+) \((.+)\)$"),
+        r"Abweichender Digest des geladenen Images für \1 (\2)",
+    ),
+    (
+        re.compile(r"^platform mismatch for ([a-z0-9_-]+): (.+)$"),
+        r"Plattform-Konflikt für \1: \2",
+    ),
+    (
+        re.compile(r"^unable to inspect pulled image for ([a-z0-9_-]+)$"),
+        r"geladenes Image für \1 kann nicht inspiziert werden",
+    ),
+    (
+        re.compile(r"^failed updating \.env for ([a-z0-9_-]+): (.+)$"),
+        r"Aktualisieren von .env fehlgeschlagen für \1: \2",
+    ),
+    (
+        re.compile(r"^Docker CLI \('docker'\) not found on PATH\.$"),
+        r"Docker-CLI ('docker') nicht im PATH gefunden.",
+    ),
+    (
+        re.compile(r"^Backup directory low free space: (.+)$"),
+        r"Zu wenig freier Speicher im Backup-Verzeichnis: \1",
+    ),
+    (
+        re.compile(r"^Backup directory is a symlink \(refused\): (.+)$"),
+        r"Backup-Verzeichnis ist ein Symlink (abgelehnt): \1",
+    ),
+    (
+        re.compile(r"^\.env check failed \((.+)\)\.$"),
+        r".env-Prüfung fehlgeschlagen (\1).",
+    ),
+    (
+        re.compile(r"^docker-compose\.yml check failed \((.+)\)\.$"),
+        r"docker-compose.yml-Prüfung fehlgeschlagen (\1).",
+    ),
+    (
+        re.compile(r"^preflight: (.+)$"),
+        r"Preflight: \1",
+    ),
     (
         re.compile(r"^Option '([^']+)' requires profile '([^']+)'\.$"),
         r"Option '\1' benötigt Profil '\2'.",

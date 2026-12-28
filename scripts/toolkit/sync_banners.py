@@ -33,6 +33,7 @@ BANNER_FILENAME = "hero.png"
 BANNER_MIME = "image/png"
 
 MEDIA_BANNER_SIZE: tuple[int, int] = (960, 268)
+STORAGE_BANNER_SIZE: tuple[int, int] = (960, 200)
 STATUS_BANNER_SIZE: tuple[int, int] = (960, 172)
 POSTER_SIZE: tuple[int, int] = (150, 222)
 
@@ -665,6 +666,128 @@ def render_media_banner(
         )
 
     banner.putalpha(_rounded_mask(MEDIA_BANNER_SIZE, 14))
+    out = BytesIO()
+    banner.save(out, format="PNG", compress_level=3)
+    return out.getvalue()
+
+
+def _gradient_bar(size: tuple[int, int], hex_start: str, hex_end: str, radius: int):
+    from PIL import Image
+
+    w, h = max(1, size[0]), max(1, size[1])
+    r1, g1, b1 = _hex_rgb(hex_start)
+    r2, g2, b2 = _hex_rgb(hex_end)
+    grad = Image.new("RGBA", (w, 1), (0, 0, 0, 255))
+    px = grad.load()
+    for x in range(w):
+        t = x / max(1, w - 1)
+        px[x, 0] = (int(r1 + (r2 - r1) * t), int(g1 + (g2 - g1) * t), int(b1 + (b2 - b1) * t), 255)
+    bar = grad.resize((w, h), Image.Resampling.BILINEAR)
+    bar.putalpha(_rounded_mask((w, h), min(radius, w // 2, h // 2)))
+    return bar
+
+
+def render_storage_banner(
+    *,
+    used_pct: float,
+    stage: int = 1,
+    stage1_trigger_pct: float = 80.0,
+    stage2_trigger_pct: float = 90.0,
+    stage3_trigger_pct: float = 95.0,
+    label: str = "",
+    subtitle: str = "",
+    lang: str = "en",
+) -> Optional[bytes]:
+    """Render a generic 960x200 storage-stage progress PNG banner (zero hardcoded disk size)."""
+    if not banners_available():
+        return None
+    from PIL import ImageDraw
+
+    eff_lang = lang if lang in ("en", "de") else "en"
+    eff_stage = max(1, min(3, int(stage)))
+    pct = max(0.0, min(100.0, float(used_pct)))
+    stage_meta = {
+        1: (
+            "#38bdf8",
+            "#fbbf24",
+            ("#38bdf8", "#fbbf24"),
+            "STUFE 1 · SANFT" if eff_lang == "de" else "STAGE 1 · SOFT",
+            "#fbbf24",
+        ),
+        2: (
+            "#f97316",
+            "#f97316",
+            ("#f59e0b", "#f97316"),
+            "STUFE 2 · ERWEITERT" if eff_lang == "de" else "STAGE 2 · EXTENDED",
+            "#fb923c",
+        ),
+        3: (
+            "#ef4444",
+            "#ef4444",
+            ("#f97316", "#ef4444"),
+            "STUFE 3 · KRITISCH" if eff_lang == "de" else "STAGE 3 · CRITICAL",
+            "#f87171",
+        ),
+    }[eff_stage]
+    ambient_c, dot_c, bar_grad, pill_lbl, pct_color = stage_meta
+    w, h = STORAGE_BANNER_SIZE
+
+    banner = _ambient_bg(ambient_c, STORAGE_BANNER_SIZE).copy()
+    draw = ImageDraw.Draw(banner)
+
+    eyebrow = _clean_plain(label)[:48] or ("MEDIENSPEICHER" if eff_lang == "de" else "MEDIA STORAGE")
+    draw.text((28, 28), eyebrow.upper(), fill=MUTED_HEX, font=_font(17, True), anchor="lt")
+
+    pct_str = f"{pct:.1f} %".replace(".", ",") if eff_lang == "de" else f"{pct:.1f}%"
+    pct_fnt = _font(36, True)
+    pct_w = int(_text_width(pct_str, pct_fnt))
+    draw.text((w - 28, 20), pct_str, fill=pct_color, font=pct_fnt, anchor="rt")
+
+    pill_fnt = _font(15, True)
+    pill_w = _pill_width(pill_lbl, pill_fnt, dot_color=dot_c, px=14)
+    pill_x = max(360, w - 28 - pct_w - 16 - pill_w)
+    _draw_pill(
+        banner,
+        (pill_x, 22),
+        pill_lbl,
+        pill_fnt,
+        _rgba(_tint(dot_c, 0.25), 215),
+        WHITE_HEX,
+        border_rgba=_rgba(dot_c, 215),
+        dot_color=dot_c,
+        px=14,
+        py=7,
+    )
+
+    bx, by, bw, bh = 28, 96, w - 56, 24
+    _draw_aa_rect(banner, (bx, by, bx + bw, by + bh), 12, (30, 41, 59, 255))
+    fill_w = max(14, int(bw * pct / 100.0))
+    banner.alpha_composite(_gradient_bar((fill_w, bh), bar_grad[0], bar_grad[1], 12), (bx, by))
+
+    markers = [
+        (1, float(stage1_trigger_pct), "#bae6fd", True),
+        (2, float(stage2_trigger_pct), "#fed7aa", False),
+        (3, float(stage3_trigger_pct), "#fecaca", True),
+    ]
+    mfnt = _font(14, True)
+    for m_stage, m_pct, hi_color, above in markers:
+        clamped = max(1.0, min(99.0, m_pct))
+        mx = bx + int(bw * clamped / 100.0)
+        lbl_txt = f"S{m_stage} {clamped:g} %" if eff_lang == "de" else f"S{m_stage} {clamped:g}%"
+        if above:
+            draw.line((mx, by - 7, mx, by + bh + 2), fill=WHITE_HEX, width=2)
+            draw.text((mx, by - 10), lbl_txt, fill=hi_color if eff_stage == m_stage else MUTED_HEX, font=mfnt, anchor="mb")
+        else:
+            draw.line((mx, by - 2, mx, by + bh + 7), fill=WHITE_HEX, width=2)
+            draw.text((mx, by + bh + 10), lbl_txt, fill=hi_color if eff_stage == m_stage else MUTED_HEX, font=mfnt, anchor="mt")
+
+    if subtitle:
+        sub_fnt = _font(17, True)
+        s_lines = _wrap(subtitle, sub_fnt, w - 56, max_lines=1)
+        if s_lines:
+            draw.text((28, h - 20), s_lines[0], fill=TEXT_HEX, font=sub_fnt, anchor="lb")
+
+    banner.putalpha(_rounded_mask(STORAGE_BANNER_SIZE, 14))
     out = BytesIO()
     banner.save(out, format="PNG", compress_level=3)
     return out.getvalue()

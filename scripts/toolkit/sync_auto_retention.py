@@ -56,6 +56,8 @@ from .sync_retention import compute_storage_stage
 UTC = datetime.timezone.utc
 GRANULARITY_RANK: dict[str, int] = {"season": 0, "movie": 1, "series_last_season": 2}
 MAX_AUTO_JOURNAL_ENTRIES = 100
+STAGE1_WARNING_COOLDOWN_SEC = 21600.0
+WARNING_COOLDOWN_SEC = 3600.0
 
 
 def cycle_initial_import_dt(
@@ -739,6 +741,33 @@ def run_auto_retention_task(
                     guardian_state["sab_paused_by_guardian"] = True
                     if persist_state_fn is not None:
                         persist_state_fn()
+        last_warn = float(guardian_state.get("last_exhausted_warn_ts") or 0.0)
+        last_warn_stage = int(guardian_state.get("last_exhausted_warn_stage") or 0)
+        cooldown = STAGE1_WARNING_COOLDOWN_SEC if stage == 1 else WARNING_COOLDOWN_SEC
+        if stage > last_warn_stage or (ts - last_warn) >= cooldown:
+            trig = (
+                settings.storage_stage1_trigger_pct
+                if stage == 1
+                else (settings.storage_stage2_trigger_pct if stage == 2 else settings.storage_stage3_trigger_pct)
+            )
+            tgt = (
+                settings.storage_stage1_target_pct
+                if stage == 1
+                else (settings.storage_stage2_target_pct if stage == 2 else settings.storage_stage3_target_pct)
+            )
+            res["exhausted_alert"] = {
+                "stage": stage,
+                "used_pct": round(used_pct, 1),
+                "trigger_pct": trig,
+                "target_pct": tgt,
+                "sab_paused": bool(guardian_state.get("sab_paused_by_guardian")),
+                "stats": stats,
+            }
+            if apply_actions:
+                guardian_state["last_exhausted_warn_ts"] = ts
+                guardian_state["last_exhausted_warn_stage"] = stage
+                if persist_state_fn is not None:
+                    persist_state_fn()
         return res
 
     if apply_actions and not confirmed:

@@ -962,7 +962,7 @@ class RequestClient(_BaseClient):
         now = time.monotonic()
         with self._requests_cache_lock:
             ts = float(self._requests_cache.get("timestamp") or 0.0)
-            if ts > 0.0 and (now - ts) <= max(0.0, ttl):
+            if ttl > 0.0 and ts > 0.0 and (now - ts) <= ttl:
                 return list(self._requests_cache["results"])
         collected: list[dict[str, Any]] = []
         skip = 0
@@ -975,14 +975,21 @@ class RequestClient(_BaseClient):
             data = self._get(f"/api/v1/request?{qs}", headers={"X-Api-Key": self.api_key}, timeout=timeout)
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                 return None
-            batch = [r for r in data["results"] if isinstance(r, dict)]
+            if not all(isinstance(r, dict) for r in data["results"]):
+                return None
+            batch = list(data["results"])
             collected.extend(batch)
             raw_total = (data.get("pageInfo") or {}).get("results") if isinstance(data.get("pageInfo"), dict) else None
-            if raw_total is not None and not isinstance(raw_total, bool):
+            if raw_total is not None:
+                if isinstance(raw_total, bool):
+                    return None
                 try:
-                    total = max(total, int(raw_total))
+                    parsed_total = int(raw_total)
                 except (TypeError, ValueError):
                     return None
+                if parsed_total < 0:
+                    return None
+                total = max(total, parsed_total)
             if not batch or len(batch) < eff_take or (total > 0 and len(collected) >= total):
                 completed = True
                 break

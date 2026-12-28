@@ -451,3 +451,190 @@ class MissingItemTracker:
         if entry["count"] >= self.min_cycles and elapsed >= self.min_sec:
             return "propose_remove"
         return "debouncing"
+
+
+SEERR_REQUEST_PENDING = 1
+SEERR_REQUEST_APPROVED = 2
+SEERR_REQUEST_DECLINED = 3
+SEERR_REQUEST_FAILED = 4
+SEERR_REQUEST_COMPLETED = 5
+
+SEERR_MEDIA_AVAILABLE = 5
+SEERR_MEDIA_PARTIALLY_AVAILABLE = 4
+
+
+def parse_seerr_season_int(val: Any) -> Optional[int]:
+    """Parse a non-negative season number, rejecting None, bool, negative, and invalid values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        text = val.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def parse_positive_id_str(val: Any) -> str:
+    """Return canonical positive integer ID string, or empty string for absent/invalid/bool/zero."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val) if val > 0 else ""
+    if isinstance(val, str):
+        text = val.strip()
+        if text.isdigit() and int(text) > 0:
+            return str(int(text))
+    return ""
+
+
+def _inspect_optional_positive_id(val: Any) -> tuple[bool, str]:
+    """Return (valid, normalized_id): absent -> (True, ''), positive int -> (True, id), malformed -> (False, '')."""
+    if val is None:
+        return True, ""
+    if isinstance(val, str) and not val.strip():
+        return True, ""
+    norm = parse_positive_id_str(val)
+    return (True, norm) if norm else (False, "")
+
+
+def parse_seerr_status_int(val: Any) -> Optional[int]:
+    """Parse a Seerr integer status code strictly (rejects bool, float, empty, invalid)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        text = val.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def extract_seerr_request_seasons(req: dict[str, Any]) -> Optional[set[int]]:
+    """Return validated requested season numbers (empty set if omitted/empty), or None if malformed."""
+    raw = req.get("seasons")
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        return None
+    out: set[int] = set()
+    for sn in raw:
+        if not isinstance(sn, dict):
+            return None
+        snum = parse_seerr_season_int(sn.get("seasonNumber"))
+        if snum is None:
+            return None
+        out.add(snum)
+    return out
+
+
+def match_seerr_request_identity(
+    req: dict[str, Any],
+    *,
+    expected_type: str,
+    target_tmdb: Any = None,
+    target_tvdb: Any = None,
+) -> str:
+    """Strictly match a Seerr request against a movie/TV target.
+
+    Returns one of: 'match', 'conflict', 'no_match', 'invalid'.
+    - Never matches across media types ('movie' vs 'tv').
+    - Returns 'conflict' when one stable ID matches while the other present ID contradicts.
+    - Returns 'invalid' when type/media/IDs are malformed (never treated as safe match/skip).
+    - Allows a unique match when an optional ID is genuinely absent on one side.
+    """
+    if expected_type not in ("movie", "tv") or not isinstance(req, dict):
+        return "invalid"
+    req_type = str(req.get("type") or "").strip().lower()
+    if req_type not in ("movie", "tv"):
+        return "invalid"
+    rm = req.get("media")
+    if not isinstance(rm, dict):
+        return "invalid"
+    if req_type != expected_type:
+        return "no_match"
+
+    t_tmdb_ok, t_tmdb = _inspect_optional_positive_id(target_tmdb)
+    r_tmdb_ok, r_tmdb = _inspect_optional_positive_id(rm.get("tmdbId"))
+    if not t_tmdb_ok or not r_tmdb_ok:
+        return "invalid"
+
+    if expected_type == "movie":
+        if t_tmdb and r_tmdb:
+            return "match" if t_tmdb == r_tmdb else "no_match"
+        return "no_match"
+
+    t_tvdb_ok, t_tvdb = _inspect_optional_positive_id(target_tvdb)
+    r_tvdb_ok, r_tvdb = _inspect_optional_positive_id(rm.get("tvdbId"))
+    if not t_tvdb_ok or not r_tvdb_ok:
+        return "invalid"
+
+    tmdb_eq = bool(t_tmdb and r_tmdb and t_tmdb == r_tmdb)
+    tvdb_eq = bool(t_tvdb and r_tvdb and t_tvdb == r_tvdb)
+    tmdb_diff = bool(t_tmdb and r_tmdb and t_tmdb != r_tmdb)
+    tvdb_diff = bool(t_tvdb and r_tvdb and t_tvdb != r_tvdb)
+    if (tmdb_eq and tvdb_diff) or (tvdb_eq and tmdb_diff):
+        return "conflict"
+    if tmdb_diff or tvdb_diff:
+        return "no_match"
+    if tmdb_eq or tvdb_eq:
+        return "match"
+    return "no_match"
+
+
+def seerr_request_is_active_protection(req: dict[str, Any], *, target_season: Optional[int] = None) -> bool:
+    """Return True if a matched Seerr request represents an active, unfulfilled, or unclear request.
+
+    Seerr semantics:
+      - request.status: 1=PENDING, 2=APPROVED, 3=DECLINED, 4=FAILED, 5=COMPLETED.
+      - media.status:   1=UNKNOWN, 2=PENDING, 3=PROCESSING, 4=PARTIALLY_AVAILABLE, 5=AVAILABLE.
+      - Approved (2) requests remain status=2 in Seerr even after fulfillment; only media.status==5
+        (or for TV with media.status==4, explicit media.seasons entry status==5 for target_season)
+        marks the request fulfilled so legitimate retention is not blocked permanently.
+      - Missing/unknown request or media status protects conservatively (fail-closed).
+    """
+    if not isinstance(req, dict):
+        return True
+    req_status = parse_seerr_status_int(req.get("status"))
+    if req_status == SEERR_REQUEST_DECLINED or req_status == SEERR_REQUEST_COMPLETED:
+        return False
+    if req_status is None or req_status not in (
+        SEERR_REQUEST_PENDING,
+        SEERR_REQUEST_APPROVED,
+        SEERR_REQUEST_FAILED,
+    ):
+        return True
+
+    req_type = str(req.get("type") or "").strip().lower()
+    if req_type == "tv" and target_season is not None:
+        req_seasons = extract_seerr_request_seasons(req)
+        if req_seasons is None:
+            return True
+        # When request explicitly scopes seasons, do not block unrelated seasons.
+        if req_seasons and target_season not in req_seasons:
+            return False
+
+    if req_status in (SEERR_REQUEST_PENDING, SEERR_REQUEST_FAILED):
+        return True
+
+    # APPROVED (2): fulfilled only when media (or matching TV season when partially available) is AVAILABLE (5).
+    media = req.get("media")
+    if not isinstance(media, dict):
+        return True
+    media_status = parse_seerr_status_int(media.get("status"))
+    if media_status == SEERR_MEDIA_AVAILABLE:
+        return False
+    if req_type == "tv" and target_season is not None and media_status == SEERR_MEDIA_PARTIALLY_AVAILABLE:
+        m_seasons = media.get("seasons")
+        if isinstance(m_seasons, list):
+            for msn in m_seasons:
+                if not isinstance(msn, dict):
+                    return True
+                snum = parse_seerr_season_int(msn.get("seasonNumber"))
+                if snum is None:
+                    return True
+                if snum == target_season:
+                    return parse_seerr_status_int(msn.get("status")) != SEERR_MEDIA_AVAILABLE
+    return True

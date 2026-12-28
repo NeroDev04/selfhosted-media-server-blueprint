@@ -58,6 +58,7 @@ import container_update_report as cur  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit import installer_doctor as doctor  # noqa: E402
 from toolkit.http_client import HttpClient, sanitize_text  # noqa: E402
+from toolkit.installer_i18n import localize_message  # noqa: E402
 from toolkit.media_server_checks import count_active_streams, count_sab_active_postproc  # noqa: E402
 
 EXIT_OK = 0
@@ -845,6 +846,94 @@ def format_rollback_steps(
     return steps
 
 
+def _classify_blocker_code(msg: str) -> str:
+    """Map canonical English blocker text to a stable machine-readable code."""
+    low = (msg or "").lower()
+    if "--apply requires --confirm-plan" in low:
+        return "missing_confirm_plan"
+    if "missing or invalid --confirm-plan" in low:
+        return "invalid_confirm_plan"
+    if "non-interactive --apply requires --yes" in low:
+        return "missing_yes_flag"
+    if "lock file is a symlink" in low:
+        return "lock_symlink"
+    if "currently holds lock" in low:
+        return "lock_busy"
+    if "plan drift detected" in low:
+        return "plan_drift"
+    if "major upgrade included in plan" in low:
+        return "major_upgrade_requires_flag"
+    if "previous controlled update ended" in low:
+        return "previous_update_failed"
+    if "incomplete installer state" in low:
+        return "incomplete_install_recovery"
+    if "active playback stream" in low:
+        return "active_streams"
+    if "active download/import item" in low or "active/queued download" in low or "queue status is" in low:
+        return "active_queue"
+    if "active post-processing job" in low:
+        return "active_postproc"
+    if "missing in .env" in low:
+        return "missing_api_key"
+    if "non-loopback bind_address" in low:
+        return "non_loopback_bind"
+    if "check failed" in low or "invalid queue" in low or "unexpected" in low:
+        return "api_check_failed"
+    if "container is not present" in low:
+        return "container_missing"
+    if "container state is" in low:
+        return "container_not_running"
+    if "container health is" in low:
+        return "container_unhealthy"
+    if "policy 'local_build'" in low or "policy 'tools_stopped'" in low:
+        return "service_policy_excluded"
+    if "lacks immutable @sha256" in low:
+        return "missing_digest"
+    if "no explicit target" in low or "invalid target" in low or "invalid --target" in low:
+        return "invalid_target"
+    if "floating, pre-release, or invalid" in low:
+        return "floating_tag"
+    if "downgrade '" in low:
+        return "downgrade_refused"
+    if "does not match current repository" in low:
+        return "repo_mismatch"
+    if "symlink" in low:
+        return "symlink_refused"
+    if low.startswith("preflight:") or "blocked by preflight" in low:
+        return "preflight_blocked"
+    if "low free space" in low:
+        return "backup_space_low"
+    if "docker cli" in low:
+        return "docker_unavailable"
+    return "generic_blocker"
+
+
+def _blocker_fields(blockers: list[str]) -> dict[str, list[str]]:
+    clean = list(dict.fromkeys(str(b) for b in blockers if str(b).strip()))
+    codes = list(dict.fromkeys(_classify_blocker_code(b) for b in clean))
+    return {"blockers": clean, "blocker_codes": codes}
+
+
+def _loc_msg(msg: str, lang: str) -> str:
+    """Translate presentation-layer text via central i18n while keeping raw nested details intact."""
+    if lang != "de" or not msg:
+        return msg
+    # Unwrap known structured prefixes first so nested canonical details localize too
+    # (third-party raw stderr in docker pull/up messages stays verbatim via regex patterns).
+    for prefix, de_prefix in (
+        ("post-update verification failed for ", "Prüfung nach Update fehlgeschlagen für "),
+        ("Mandatory pre-update backup failed (zero changes applied): ", "Verpflichtendes Backup vor dem Update fehlgeschlagen (keine Änderungen vorgenommen): "),
+        ("preflight: ", "Preflight: "),
+    ):
+        if msg.startswith(prefix):
+            rest = msg[len(prefix):]
+            if prefix.endswith("for ") and ": " in rest:
+                svc, detail = rest.split(": ", 1)
+                return f"{de_prefix}{svc}: {localize_message(detail, lang)}"
+            return f"{de_prefix}{localize_message(rest, lang)}"
+    return localize_message(msg, lang)
+
+
 def compute_update_plan_sha256(plan: dict[str, Any]) -> str:
     """Deterministic SHA-256 over canonical non-secret update plan fields."""
     canonical = {
@@ -1175,6 +1264,7 @@ def build_update_plan(
         "has_updates": has_updates,
         "has_major": has_major,
         "blockers": blockers,
+        "blocker_codes": list(dict.fromkeys(_classify_blocker_code(b) for b in blockers)),
         "warnings": warnings,
         "risks": risks,
         "ready_to_apply": len(blockers) == 0 and has_updates,
@@ -1335,23 +1425,27 @@ def apply_update_plan(
 
     confirm_norm = (confirm_plan or "").strip().lower()
     if not _SHA256_RE.fullmatch(confirm_norm):
+        err = "Missing or invalid --confirm-plan <64-hex sha256>."
         return {
             "ok": False,
             "applied": False,
             "exit_code": EXIT_BLOCKED,
             "status": "blocked",
-            "error": "Missing or invalid --confirm-plan <64-hex sha256>.",
+            "error": err,
+            **_blocker_fields([err]),
             "rollback_steps": [],
         }
 
     lock_path = ic.lock_path_for(state_path)
     if lock_path.is_symlink():
+        err = f"Lock file is a symlink (refused): {lock_path}"
         return {
             "ok": False,
             "applied": False,
             "exit_code": EXIT_BLOCKED,
             "status": "blocked",
-            "error": f"Lock file is a symlink (refused): {lock_path}",
+            "error": err,
+            **_blocker_fields([err]),
             "rollback_steps": [],
         }
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1360,24 +1454,28 @@ def apply_update_plan(
         try:
             fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            err = f"Another installer/update operation currently holds lock: {lock_path}"
             return {
                 "ok": False,
                 "applied": False,
                 "exit_code": EXIT_BLOCKED,
                 "status": "blocked",
-                "error": f"Another installer/update operation currently holds lock: {lock_path}",
+                "error": err,
+                **_blocker_fields([err]),
                 "rollback_steps": [],
             }
 
         # Re-build complete plan UNDER the lock to eliminate TOCTOU/drift races
         fresh = build_update_plan(**plan_kwargs)
         if fresh["plan_sha256"] != confirm_norm:
+            err = "Plan drift detected: current plan_sha256 does not match --confirm-plan. Re-run dry-run and review."
             return {
                 "ok": False,
                 "applied": False,
                 "exit_code": EXIT_BLOCKED,
                 "status": "blocked",
-                "error": "Plan drift detected: current plan_sha256 does not match --confirm-plan. Re-run dry-run and review.",
+                "error": err,
+                **_blocker_fields([err, *(fresh.get("blockers") or [])]),
                 "plan": fresh,
                 "rollback_steps": [],
             }
@@ -1388,6 +1486,7 @@ def apply_update_plan(
                 "exit_code": EXIT_BLOCKED,
                 "status": "blocked",
                 "error": "Update blocked by preflight checks.",
+                **_blocker_fields(list(fresh["blockers"])),
                 "plan": fresh,
                 "rollback_steps": [],
             }
@@ -1399,16 +1498,20 @@ def apply_update_plan(
                 "exit_code": EXIT_OK,
                 "status": "noop",
                 "plan": fresh,
+                "blockers": [],
+                "blocker_codes": [],
                 "updated_services": [],
                 "rollback_steps": [],
             }
         if fresh["has_major"] and not allow_major:
+            err = "Major upgrade included in plan; pass --allow-major explicitly after reviewing breaking changes."
             return {
                 "ok": False,
                 "applied": False,
                 "exit_code": EXIT_BLOCKED,
                 "status": "blocked",
-                "error": "Major upgrade included in plan; pass --allow-major explicitly after reviewing breaking changes.",
+                "error": err,
+                **_blocker_fields([err]),
                 "plan": fresh,
                 "rollback_steps": [],
             }
@@ -1649,22 +1752,22 @@ def _format_human_plan(plan: dict[str, Any], *, lang: str) -> str:
         lines.append("")
         lines.append(f"{t['active_checks']}:")
         for ac in plan["active_checks"]:
-            lines.append(f"  - {ac['service']} ({ac['check']}): {ac['status'].upper()} ({ac['detail']})")
+            lines.append(f"  - {ac['service']} ({ac['check']}): {ac['status'].upper()} ({_loc_msg(str(ac['detail']), lang)})")
     if plan.get("risks"):
         lines.append("")
         lines.append(f"{t['risks']}:")
         for r in plan["risks"]:
-            lines.append(f"  - {r}")
+            lines.append(f"  - {_loc_msg(str(r), lang)}")
     if plan.get("warnings"):
         lines.append("")
         lines.append(f"{t['warnings']}:")
         for w in plan["warnings"]:
-            lines.append(f"  - {w}")
+            lines.append(f"  - {_loc_msg(str(w), lang)}")
     if plan.get("blockers"):
         lines.append("")
         lines.append(f"{t['blockers']}:")
         for b in plan["blockers"]:
-            lines.append(f"  - {b}")
+            lines.append(f"  - {_loc_msg(str(b), lang)}")
     if plan.get("ready_to_apply"):
         lines.append("")
         lines.append(t["next_apply"])
@@ -1693,18 +1796,20 @@ def _format_human_apply(res: dict[str, Any], *, lang: str) -> str:
     if res.get("updated_services"):
         lines.append(f"{t['services']}: {', '.join(res['updated_services'])}")
     if res.get("error"):
-        lines.append(f"Error: {res['error']}")
+        err_label = "Fehler" if lang == "de" else "Error"
+        lines.append(f"{err_label}: {_loc_msg(str(res['error']), lang)}")
     if res.get("previous_image_preserved") is not None:
         lines.append(t["prev_preserved"].format(status=res["previous_image_preserved"]))
     if res.get("rollback_steps"):
         lines.append("")
         lines.append(f"{t['rollback']}:")
         lines.extend(f"  {step}" for step in res["rollback_steps"])
-    if res.get("plan") and res["plan"].get("blockers"):
+    shown_blockers = res.get("blockers") or ((res.get("plan") or {}).get("blockers") or [])
+    if shown_blockers:
         lines.append("")
         lines.append(f"{t['blockers']}:")
-        for b in res["plan"]["blockers"]:
-            lines.append(f"  - {b}")
+        for b in shown_blockers:
+            lines.append(f"  - {_loc_msg(str(b), lang)}")
     return "\n".join(lines) + "\n"
 
 
@@ -1761,12 +1866,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Apply path: require explicit CONFIRM (interactive) or --yes (non-interactive)
     if not args.confirm_plan:
+        err = "--apply requires --confirm-plan <plan_sha256> from a reviewed dry-run."
         err_obj = {
             "ok": False,
             "applied": False,
             "exit_code": EXIT_BLOCKED,
             "status": "blocked",
-            "error": "--apply requires --confirm-plan <plan_sha256> from a reviewed dry-run.",
+            "error": err,
+            **_blocker_fields([err]),
             "rollback_steps": [],
         }
         if args.json:
@@ -1777,12 +1884,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.yes:
         if not sys.stdin.isatty():
+            err = "Non-interactive --apply requires --yes alongside --confirm-plan."
             err_obj = {
                 "ok": False,
                 "applied": False,
                 "exit_code": EXIT_BLOCKED,
                 "status": "blocked",
-                "error": "Non-interactive --apply requires --yes alongside --confirm-plan.",
+                "error": err,
+                **_blocker_fields([err]),
                 "rollback_steps": [],
             }
             if args.json:

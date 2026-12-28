@@ -19,6 +19,14 @@ if str(SCRIPTS) not in sys.path:
 import media_sync  # noqa: E402
 from toolkit import notify as notify_mod  # noqa: E402
 from toolkit.http_client import extract_http_retry_after, header_get_ci  # noqa: E402
+from toolkit.scan_guard import (  # noqa: E402
+    STATUS_HEALTHY,
+    STATUS_MANUAL_CONFIRM,
+    STATUS_OUTAGE,
+    default_scan_guard_state,
+    evaluate_scan_guard,
+)
+from toolkit.storage import StorageGuard  # noqa: E402
 from toolkit.sync_banners import (  # noqa: E402
     MEDIA_BANNER_SIZE,
     STATUS_BANNER_SIZE,
@@ -146,10 +154,13 @@ class _FakeJellyfin:
 class _SeqOpener:
     def __init__(self, responses: list[tuple[int, dict[str, str], bytes]]) -> None:
         self._responses = list(responses)
+        self.raised: list[urllib.error.HTTPError] = []
 
     def open(self, req, timeout=10):
         code, hdrs, body = self._responses.pop(0)
-        raise urllib.error.HTTPError(req.full_url, code, "Too Many Requests", hdrs, io.BytesIO(body))
+        exc = urllib.error.HTTPError(req.full_url, code, "Too Many Requests", hdrs, io.BytesIO(body))
+        self.raised.append(exc)
+        raise exc
 
 
 class P2BDiscordLifecycleParityTests(unittest.TestCase):
@@ -159,35 +170,36 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
         self.assertEqual(header_get_ci({"Retry-After": "3"}, "retry-after"), "3")
         self.assertIsNone(header_get_ci(None, "Retry-After"))
 
-        err_body = urllib.error.HTTPError(
+        with urllib.error.HTTPError(
             "https://discord.com/api/webhooks/1/tok",
             429,
             "limit",
             {"retry-after": "2"},
             io.BytesIO(b'{"retry_after": 12.5}'),
-        )
-        self.assertAlmostEqual(extract_http_retry_after(err_body, max_sec=60.0), 12.5, delta=0.01)
+        ) as err_body:
+            self.assertAlmostEqual(extract_http_retry_after(err_body, max_sec=60.0), 12.5, delta=0.01)
 
-        err_clamp = urllib.error.HTTPError(
+        with urllib.error.HTTPError(
             "https://discord.com/api/webhooks/1/tok",
             429,
             "limit",
             {"retry-after": "999"},
             io.BytesIO(b"{}"),
-        )
-        self.assertEqual(extract_http_retry_after(err_clamp, max_sec=60.0), 60.0)
+        ) as err_clamp:
+            self.assertEqual(extract_http_retry_after(err_clamp, max_sec=60.0), 60.0)
 
         now_box = [100.0]
         transport = DiscordLiveTransport(
             "https://discord.com/api/webhooks/1/tok",
             time_fn=lambda: now_box[0],
         )
-        transport._opener = _SeqOpener(
+        seq_opener = _SeqOpener(
             [
                 (429, {"retry-after": "10"}, b"{}"),
                 (429, {"Retry-After": "1"}, b"{}"),
             ]
         )
+        transport._opener = seq_opener
         st1, _b1, code1 = transport._request("POST", transport.webhook_url, {"content": "a"})
         self.assertEqual((st1, code1), (429, "http_429"))
         first_until = transport._cooldown_until
@@ -198,8 +210,9 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
             st2, _b2, code2 = transport._request("PATCH", transport.webhook_url, {"content": "b"})
         self.assertEqual((st2, code2), (429, "http_429"))
         self.assertGreaterEqual(transport._cooldown_until, first_until)
+        self.assertTrue(all(exc.closed for exc in seq_opener.raised))
 
-        # WebhookNotifier: verify BOTH JSON and multipart branches honor lowercase headers & max().
+        # WebhookNotifier: verify BOTH JSON and multipart branches honor lowercase headers, max(), and close().
         notifier = notify_mod.WebhookNotifier(
             "https://discord.com/api/webhooks/1/tok",
             notify_format="discord",
@@ -210,28 +223,32 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
             "toolkit.notify.time.monotonic",
             return_value=200.0,
         ):
-            m_open.open.side_effect = urllib.error.HTTPError(
+            n_err1 = urllib.error.HTTPError(
                 notifier.webhook_url,
                 429,
                 "limit",
                 {"retry-after": "10"},
                 io.BytesIO(b"{}"),
             )
+            m_open.open.side_effect = n_err1
             ok1, r1 = notifier.send("Alert", ["line"], banner_bytes=fake_png)
             self.assertEqual((ok1, r1), (False, "http_429"))
+            self.assertTrue(n_err1.closed)
             c1 = notifier._cooldown_until
             self.assertAlmostEqual(c1, 210.0, delta=0.01)
 
-            m_open.open.side_effect = urllib.error.HTTPError(
+            n_err2 = urllib.error.HTTPError(
                 notifier.webhook_url,
                 429,
                 "limit",
                 {"Retry-After": "1"},
                 io.BytesIO(b"{}"),
             )
+            m_open.open.side_effect = n_err2
             with mock.patch("toolkit.notify.time.monotonic", side_effect=[220.0, 200.0]):
                 ok2, r2 = notifier.send("Alert", ["line"])
             self.assertEqual((ok2, r2), (False, "http_429"))
+            self.assertTrue(n_err2.closed)
             self.assertGreaterEqual(notifier._cooldown_until, c1)
 
     def test_terminal_renderers_forward_poster_allowlist_and_resolver(self) -> None:
@@ -498,6 +515,186 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
             rt_dry.run_cycle(force_all=True, now_epoch=300.0)
             self.assertEqual(dry_calls, [])
             self.assertFalse(dry_state.exists())
+
+    def test_scan_guard_de_en_localization_and_payloads(self) -> None:
+        import json
+
+        class _JfTasks:
+            configured = True
+
+            def __init__(self) -> None:
+                self.triggers = [{"Type": "IntervalTrigger", "IntervalTicks": 1000}]
+
+            def sessions(self):
+                return []
+
+            def scheduled_tasks(self):
+                return [{"Id": "t1", "Key": "RefreshLibrary", "Triggers": list(self.triggers)}]
+
+            def update_task_triggers(self, _task_id: str, triggers: list) -> bool:
+                self.triggers = list(triggers)
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_d = root / "data"
+            media_d = root / "media"
+            data_d.mkdir()
+            media_d.mkdir()
+            (data_d / ".mount_ok").write_text("data-v1\n", encoding="utf-8")
+            (media_d / ".mount_ok").write_text("media-v1\n", encoding="utf-8")
+
+            # Direct evaluate_scan_guard: de, en, and unsupported-lang fallback -> en across all 3 event cards.
+            for lang, exp_outage, exp_reason, exp_mismatch, exp_diffs, exp_recovered, exp_triggers in (
+                (
+                    "de",
+                    "Speicherausfall — Scan-Schutz aktiv",
+                    "Ursache:",
+                    "Mount-Identität geändert — Manuelle Bestätigung erforderlich",
+                    "Abweichungen:",
+                    "Speicher wiederhergestellt — Scan-Schutz aufgehoben",
+                    "Jellyfin-Trigger für RefreshLibrary wurden wiederhergestellt.",
+                ),
+                (
+                    "en",
+                    "Storage Outage — Scan Guard Active",
+                    "Reason:",
+                    "Mount Identity Changed — Manual Confirmation Required",
+                    "Diffs:",
+                    "Storage Recovered — Scan Guard Cleared",
+                    "Restored Jellyfin RefreshLibrary task triggers.",
+                ),
+                (
+                    "fr",
+                    "Storage Outage — Scan Guard Active",
+                    "Reason:",
+                    "Mount Identity Changed — Manual Confirmation Required",
+                    "Diffs:",
+                    "Storage Recovered — Scan Guard Cleared",
+                    "Restored Jellyfin RefreshLibrary task triggers.",
+                ),
+            ):
+                guard = StorageGuard(data_dir=str(data_d), media_dir=str(media_d), require_separate_device=False)
+                st = default_scan_guard_state()
+                jf = _JfTasks()
+                evaluate_scan_guard(guard=guard, state=st, required_stable_cycles=1, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=10.0, lang=lang)
+
+                saved = root / f"canary_{lang}"
+                (media_d / ".mount_ok").rename(saved)
+                r_out = evaluate_scan_guard(guard=guard, state=st, required_stable_cycles=1, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=20.0, lang=lang)
+                self.assertEqual(r_out["status"], STATUS_OUTAGE)
+                out_card = r_out["cards"][0][1]
+                self.assertEqual(out_card["event_type"], "storage_outage")
+                self.assertEqual(out_card["title"], exp_outage)
+                self.assertTrue(any(line.startswith(exp_reason) for line in out_card["lines"]))
+
+                # Identity mismatch via new file with distinct content/inode while original canary is held aside
+                (media_d / ".mount_ok").write_text("fallback-v2\n", encoding="utf-8")
+                r_mm = evaluate_scan_guard(guard=guard, state=st, required_stable_cycles=1, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=30.0, lang=lang)
+                self.assertEqual(r_mm["status"], STATUS_MANUAL_CONFIRM)
+                mm_card = r_mm["cards"][0][1]
+                self.assertEqual(mm_card["event_type"], "storage_identity_mismatch")
+                self.assertEqual(mm_card["title"], exp_mismatch)
+                self.assertTrue(any(line.startswith(exp_diffs) for line in mm_card["lines"]))
+
+                # Restore exact original canary -> recovered card + trigger restoration text
+                (media_d / ".mount_ok").unlink()
+                saved.rename(media_d / ".mount_ok")
+                r_rec = evaluate_scan_guard(guard=guard, state=st, required_stable_cycles=1, pause_jellyfin_task=True, jellyfin=jf, apply_actions=True, now=40.0, lang=lang)
+                self.assertEqual(r_rec["status"], STATUS_HEALTHY)
+                rec_card = r_rec["cards"][0][1]
+                self.assertEqual(rec_card["event_type"], "storage_recovered")
+                self.assertEqual(rec_card["title"], exp_recovered)
+                self.assertTrue(any(exp_triggers in line for line in rec_card["lines"]))
+
+            # Real MediaSyncRuntime + real StorageGuard + real WebhookNotifier (mocked opener: 500 -> 204)
+            class _FakeResp:
+                def __init__(self, status: int) -> None:
+                    self.status = status
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            captured_payloads: list[dict] = []
+            statuses = [500, 204]
+
+            def _mock_open(req, timeout=10):
+                body = req.data or b""
+                if b"payload_json" in body:
+                    marker = body.split(b'name="payload_json"\r\n\r\n', 1)[1]
+                    raw_json = marker.split(b"\r\n--", 1)[0]
+                    captured_payloads.append(json.loads(raw_json.decode("utf-8")))
+                else:
+                    captured_payloads.append(json.loads(body.decode("utf-8")))
+                code = statuses.pop(0)
+                if code >= 400:
+                    raise urllib.error.HTTPError(req.full_url, code, "err", {}, io.BytesIO(b"{}"))
+                return _FakeResp(code)
+
+            s_de = SyncSettings(
+                data_dir=str(data_d),
+                media_dir=str(media_d),
+                require_separate_device=False,
+                state_file=str(root / "rt_de.json"),
+                heartbeat_file=str(root / "rt_de.hb"),
+                dry_run=False,
+                lang="de",
+                enable_scan_guard=True,
+                scan_guard_stable_cycles=1,
+                scan_guard_alerts_enabled=True,
+                notify_webhook_url="https://discord.com/api/webhooks/1/synth",
+                notify_format="discord",
+                discord_card_style="classic",
+            )
+            rt_de = media_sync.MediaSyncRuntime(s_de, apply=True)
+            with mock.patch("toolkit.notify._NO_REDIRECT_NO_PROXY_OPENER") as m_open:
+                m_open.open.side_effect = _mock_open
+                rt_de.run_cycle(force_all=True, now_epoch=500.0)
+                saved_de = root / "media_canary_de"
+                (media_d / ".mount_ok").rename(saved_de)
+                sum_out = rt_de.run_cycle(force_all=True, now_epoch=510.0)
+                self.assertEqual(sum_out["events"][0]["title"], "Speicherausfall — Scan-Schutz aktiv")
+                self.assertNotIn("Storage Outage", sum_out["events"][0]["title"])
+                self.assertTrue(any("notify: http_500" in e for e in sum_out["errors"]))
+                self.assertNotIn("scan_guard:outage:510", rt_de.cards.export())
+
+                # Repeated outage stays deduplicated by scan_guard state
+                sum_dup = rt_de.run_cycle(force_all=True, now_epoch=520.0)
+                self.assertEqual(sum_dup["events"], [])
+                self.assertEqual(len(captured_payloads), 1)
+                emb_out = captured_payloads[0]["embeds"][0]
+                self.assertEqual(emb_out["title"], "Speicherausfall — Scan-Schutz aktiv")
+                self.assertTrue(any(f["name"] == "Ursache" for f in emb_out.get("fields", [])))
+
+                # Recovery emits localized DE card with HTTP 204 and records dedup key
+                saved_de.rename(media_d / ".mount_ok")
+                sum_rec = rt_de.run_cycle(force_all=True, now_epoch=530.0)
+                self.assertEqual(sum_rec["events"][0]["title"], "Speicher wiederhergestellt — Scan-Schutz aufgehoben")
+                self.assertIn("scan_guard:recovered:510", rt_de.cards.export())
+                self.assertEqual(captured_payloads[1]["embeds"][0]["title"], "Speicher wiederhergestellt — Scan-Schutz aufgehoben")
+
+            # Disabled alerts & dry-run remain silent and side-effect-free for lang=de
+            dry_st = root / "rt_de_dry.json"
+            s_dry = SyncSettings(
+                data_dir=str(data_d),
+                media_dir=str(media_d),
+                require_separate_device=False,
+                state_file=str(dry_st),
+                dry_run=True,
+                lang="de",
+                enable_scan_guard=True,
+                scan_guard_alerts_enabled=True,
+                notify_webhook_url="https://discord.com/api/webhooks/1/synth",
+                notify_format="discord",
+            )
+            rt_dry = media_sync.MediaSyncRuntime(s_dry, apply=False)
+            with mock.patch("toolkit.notify._NO_REDIRECT_NO_PROXY_OPENER") as m_open:
+                rt_dry.run_cycle(force_all=True, now_epoch=600.0)
+                m_open.open.assert_not_called()
+            self.assertFalse(dry_st.exists())
 
     def test_delay_records_ignored_by_pipeline_and_polling(self) -> None:
         # Maps to Ref smoke_test.py::test_delay_records_ignored_by_pipeline_and_polling

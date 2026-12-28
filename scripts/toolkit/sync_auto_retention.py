@@ -61,6 +61,31 @@ STAGE1_WARNING_COOLDOWN_SEC = 21600.0
 WARNING_COOLDOWN_SEC = 3600.0
 
 
+def _parse_season_int(val: Any) -> Optional[int]:
+    """Parse a non-negative season number, rejecting None, bool, negative, and invalid values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        text = val.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _positive_id_str(val: Any) -> str:
+    """Return canonical positive integer ID string, or empty string for invalid/bool/zero."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val) if val > 0 else ""
+    text = str(val).strip()
+    if text.isdigit() and int(text) > 0:
+        return str(int(text))
+    return ""
+
+
 def season_identity_keys(series: dict[str, Any], season_num: int) -> list[str]:
     """Return all keys under which a season may appear in watch states, streams, or Maintainerr."""
     tvdb = str(series.get("tvdbId") or "").strip().lower()
@@ -387,62 +412,79 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
         items = jellyfin.user_watch_items(uid)
         if not isinstance(items, list):
             return None, "jellyfin_watch_items_unavailable"
+        # Two-pass indexing so Series entries are always available before Season/Episode items.
         for it in items:
             if not isinstance(it, dict):
                 continue
-            ud = it.get("UserData") if isinstance(it.get("UserData"), dict) else {}
             itype = str(it.get("Type") or "")
+            ik = identity_keys(it)
+            jf_item_id = str(it.get("Id") or "").strip()
+            if itype == "Series" and jf_item_id:
+                series_keys_by_id[jf_item_id] = ik
+                jf_id_keys.setdefault(jf_item_id, set()).update(ik)
+                for k in ik:
+                    jf_series_ids_by_key.setdefault(k, set()).add(jf_item_id)
+            elif itype == "Movie" and jf_item_id and ik:
+                jf_id_keys.setdefault(jf_item_id, set()).update(ik)
+                for k in ik:
+                    jf_movie_ids_by_key.setdefault(k, set()).add(jf_item_id)
+
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            itype = str(it.get("Type") or "")
+            ud_raw = it.get("UserData")
+            if itype in ("Movie", "Series", "Season", "Episode") and not isinstance(ud_raw, dict):
+                return None, "jellyfin_userdata_missing"
+            ud = ud_raw if isinstance(ud_raw, dict) else {}
             is_fav = bool(ud.get("IsFavorite", False))
             ik = identity_keys(it)
             jf_item_id = str(it.get("Id") or "").strip()
 
             if itype == "Movie":
-                if jf_item_id and ik:
-                    jf_id_keys.setdefault(jf_item_id, set()).update(ik)
-                    for k in ik:
-                        jf_movie_ids_by_key.setdefault(k, set()).add(jf_item_id)
                 for k in ik:
                     _merge(watch_by_key.setdefault(k, _empty()), ud, uid)
                 if is_fav:
                     fav_keys.update(ik)
             elif itype == "Series":
-                if jf_item_id:
-                    series_keys_by_id[jf_item_id] = ik
-                    jf_id_keys.setdefault(jf_item_id, set()).update(ik)
-                    for k in ik:
-                        jf_series_ids_by_key.setdefault(k, set()).add(jf_item_id)
                 if is_fav:
                     fav_keys.update(ik)
                     if it.get("Name"):
                         fav_series_names.add(normalize_title(str(it["Name"])))
             elif itype in ("Season", "Episode"):
-                sid = str(it.get("SeriesId") or "")
+                sid = str(it.get("SeriesId") or "").strip()
                 pkeys = series_keys_by_id.get(sid) or set()
                 sname = str(it.get("SeriesName") or "")
                 snum_raw = it.get("IndexNumber") if itype == "Season" else it.get("ParentIndexNumber")
                 if jf_item_id:
                     jf_id_keys.setdefault(jf_item_id, set()).update(ik | pkeys)
                 if is_fav:
-                    if not pkeys and not sname:
+                    if not pkeys:
                         return None, "favorite_parent_unresolved"
                     fav_keys.update(ik)
                     fav_keys.update(pkeys)
                     if sname:
                         fav_series_names.add(normalize_title(sname))
-                if snum_raw is not None:
-                    try:
-                        snum = int(snum_raw)
-                        if jf_item_id:
-                            for pk in pkeys:
-                                if pk.startswith("provider:tvdb:"):
-                                    jf_id_keys[jf_item_id].add(f"season:tvdb:{pk.split(':', 2)[2]}:s{snum}")
-                                elif pk.startswith("provider:tmdb:"):
-                                    jf_id_keys[jf_item_id].add(f"season:tmdb:{pk.split(':', 2)[2]}:s{snum}")
-                        for sk in (*pkeys, normalize_title(sname)):
-                            if sk:
-                                _merge(season_watch.setdefault((sk, snum), _empty()), ud, uid)
-                    except (TypeError, ValueError):
-                        pass
+                has_watch_signal = bool(
+                    ud.get("Played")
+                    or int(ud.get("PlaybackPositionTicks") or 0) > 0
+                    or str(ud.get("LastPlayedDate") or "").strip()
+                )
+                snum = _parse_season_int(snum_raw)
+                if snum_raw is not None and snum is None:
+                    return None, "season_number_invalid"
+                if snum_raw is None and has_watch_signal:
+                    return None, "season_number_invalid"
+                if snum is not None:
+                    if jf_item_id:
+                        for pk in pkeys:
+                            if pk.startswith("provider:tvdb:"):
+                                jf_id_keys[jf_item_id].add(f"season:tvdb:{pk.split(':', 2)[2]}:s{snum}")
+                            elif pk.startswith("provider:tmdb:"):
+                                jf_id_keys[jf_item_id].add(f"season:tmdb:{pk.split(':', 2)[2]}:s{snum}")
+                    for sk in pkeys:
+                        if sk:
+                            _merge(season_watch.setdefault((sk, snum), _empty()), ud, uid)
 
     if human_user_count == 0:
         return None, "no_active_human_users"
@@ -630,11 +672,12 @@ def _collect_candidates(
         media = req.get("media") if isinstance(req.get("media"), dict) else {}
         snums: set[int] = set()
         for sn in req.get("seasons") or []:
-            if isinstance(sn, dict) and sn.get("seasonNumber") is not None:
-                try:
-                    snums.add(int(sn["seasonNumber"]))
-                except (TypeError, ValueError):
-                    return None, stats, "seerr_request_season_malformed"
+            if not isinstance(sn, dict):
+                return None, stats, "seerr_request_season_malformed"
+            snum_val = _parse_season_int(sn.get("seasonNumber"))
+            if snum_val is None:
+                return None, stats, "seerr_request_season_malformed"
+            snums.add(snum_val)
         if media.get("tvdbId"):
             active_tv_seasons.setdefault(("tvdb", str(media["tvdbId"]).strip().lower()), set()).update(snums)
         if media.get("tmdbId"):
@@ -776,12 +819,8 @@ def _collect_candidates(
             for ef in efiles:
                 if not isinstance(ef, dict) or ef.get("id") is None:
                     continue
-                if ef.get("seasonNumber") is None:
-                    season_malformed = True
-                    break
-                try:
-                    snum_val = int(ef["seasonNumber"])
-                except (TypeError, ValueError):
+                snum_val = _parse_season_int(ef.get("seasonNumber"))
+                if snum_val is None:
                     season_malformed = True
                     break
                 by_season.setdefault(snum_val, []).append(ef)
@@ -791,7 +830,7 @@ def _collect_candidates(
 
             def _sw(snum: int) -> dict[str, Any]:
                 out = {"played_count": 0, "in_progress": False, "is_favorite": False, "last_played": None}
-                for key in (*sk, normalize_title(title)):
+                for key in sk:
                     ent = season_watch.get((key, snum))
                     if not ent:
                         continue
@@ -803,7 +842,19 @@ def _collect_candidates(
                         out["last_played"] = lp
                 return out
 
-            monitored_seasons = {int(sn["seasonNumber"]) for sn in (s.get("seasons") or []) if isinstance(sn, dict) and sn.get("monitored") and int(sn.get("seasonNumber") or 0) > 0}
+            monitored_seasons: set[int] = set()
+            for sn in s.get("seasons") or []:
+                if not isinstance(sn, dict):
+                    continue
+                sn_num = _parse_season_int(sn.get("seasonNumber"))
+                if sn_num is None:
+                    season_malformed = True
+                    break
+                if sn.get("monitored") and sn_num > 0:
+                    monitored_seasons.add(sn_num)
+            if season_malformed:
+                stats["missing_import_date"] += 1
+                continue
             seerr_seasons = active_tv_seasons.get(("tvdb", str(s.get("tvdbId") or "").lower()), set()) | active_tv_seasons.get(("tmdb", str(s.get("tmdbId") or "").lower()), set())
             all_snums = sorted(set(by_season) | monitored_seasons)
 
@@ -937,6 +988,8 @@ def run_auto_retention_task(
     now_dt: Optional[datetime.datetime] = None,
     now_ts: float = 0.0,
     sab_queue: Optional[dict[str, Any]] = None,
+    refresh_active_terms_fn: Optional[Callable[[], Optional[set[str]]]] = None,
+    refresh_seerr_requests_fn: Optional[Callable[[], Optional[list[dict[str, Any]]]]] = None,
 ) -> dict[str, Any]:
     """Run one fail-closed cycle of the opt-in automatic 3-stage retention guardian."""
     confirmed = bool(
@@ -1094,10 +1147,24 @@ def run_auto_retention_task(
             break
         jit_now_dt = now_dt if now_dt is not None else datetime.datetime.now(UTC)
         jit_now_ts = now_ts if now_ts > 0 else time.time()
+        jit_active_terms = active_terms
+        if refresh_active_terms_fn is not None:
+            refreshed_terms = refresh_active_terms_fn()
+            if not isinstance(refreshed_terms, set):
+                res.update({"ok": False, "blocked": True, "reason": "jit_recheck_failed:active_queue_unavailable"})
+                break
+            jit_active_terms = refreshed_terms
+        jit_seerr_requests = seerr_requests
+        if getattr(seerr, "configured", False) and refresh_seerr_requests_fn is not None:
+            refreshed_seerr = refresh_seerr_requests_fn()
+            if not isinstance(refreshed_seerr, list):
+                res.update({"ok": False, "blocked": True, "reason": "jit_recheck_failed:seerr_requests_unavailable"})
+                break
+            jit_seerr_requests = refreshed_seerr
         re_cands, _re_stats, re_err = _collect_candidates(
             radarr=radarr, sonarr=sonarr, jellyfin=jellyfin, maintainerr=maintainerr,
-            seerr_requests=seerr_requests, settings=settings, allowed_roots=allowed_roots,
-            active_terms=active_terms, stage=stage, cooldowns=cooldowns,
+            seerr_requests=jit_seerr_requests, settings=settings, allowed_roots=allowed_roots,
+            active_terms=jit_active_terms, stage=stage, cooldowns=cooldowns,
             now_dt=jit_now_dt, now_ts=jit_now_ts,
             allow_delete_last_season=settings.auto_retention_allow_delete_last_season,
         )
@@ -1177,21 +1244,48 @@ def run_auto_retention_task(
             if getattr(maintainerr, "configured", False) and hasattr(maintainerr, "remove_from_collection"):
                 if not maintainerr.remove_from_collection(cid, ms_id):
                     res["errors"].append(f"maintainerr_remove_failed:{cid}:{ms_id}")
-        if getattr(seerr, "configured", False) and isinstance(seerr_requests, list):
-            for req in seerr_requests:
+        if getattr(seerr, "configured", False) and isinstance(jit_seerr_requests, list):
+            expected_type = "movie" if live_match["kind"] == "movie" else "tv"
+            live_tmdb = _positive_id_str(live_match["tmdb_id"])
+            live_tvdb = _positive_id_str(live_match["tvdb_id"])
+            deleted_req_ids: set[str] = set()
+            deleted_media_ids: set[str] = set()
+            for req in jit_seerr_requests:
                 if not isinstance(req, dict) or req.get("status") == 3:
                     continue
+                req_type = str(req.get("type") or "").strip().lower()
+                if req_type != expected_type:
+                    continue
                 rm = req.get("media") if isinstance(req.get("media"), dict) else {}
-                m_tmdb = live_match["tmdb_id"] and str(rm.get("tmdbId") or "") == str(live_match["tmdb_id"])
-                m_tvdb = live_match["tvdb_id"] and str(rm.get("tvdbId") or "") == str(live_match["tvdb_id"])
+                m_tmdb = bool(live_tmdb and _positive_id_str(rm.get("tmdbId")) == live_tmdb)
+                m_tvdb = bool(expected_type == "tv" and live_tvdb and _positive_id_str(rm.get("tvdbId")) == live_tvdb)
                 if not (m_tmdb or m_tvdb):
                     continue
-                if live_match["kind"] == "season" and req.get("type") == "tv":
-                    rs = {int(sn["seasonNumber"]) for sn in (req.get("seasons") or []) if isinstance(sn, dict) and sn.get("seasonNumber") is not None}
-                    if rs == {int(live_match["season_number"])} and req.get("id") is not None:
+                if live_match["kind"] == "season":
+                    raw_seasons = req.get("seasons") or []
+                    if not isinstance(raw_seasons, list):
+                        continue
+                    rs: set[int] = set()
+                    seasons_ok = True
+                    for sn in raw_seasons:
+                        if not isinstance(sn, dict):
+                            seasons_ok = False
+                            break
+                        sn_num = _parse_season_int(sn.get("seasonNumber"))
+                        if sn_num is None:
+                            seasons_ok = False
+                            break
+                        rs.add(sn_num)
+                    target_snum = _parse_season_int(live_match["season_number"])
+                    req_id_str = _positive_id_str(req.get("id"))
+                    if seasons_ok and target_snum is not None and rs == {target_snum} and req_id_str and req_id_str not in deleted_req_ids:
+                        deleted_req_ids.add(req_id_str)
                         seerr.delete_request(req["id"])
-                elif live_match["kind"] in ("movie", "series_last_season") and rm.get("id") is not None:
-                    seerr.delete_media(rm["id"])
+                elif live_match["kind"] in ("movie", "series_last_season"):
+                    media_id_str = _positive_id_str(rm.get("id"))
+                    if media_id_str and media_id_str not in deleted_media_ids:
+                        deleted_media_ids.add(media_id_str)
+                        seerr.delete_media(rm["id"])
         if hasattr(jellyfin, "trigger_refresh"):
             post_m_ok, _ = guard.verify_integrity()
             if post_m_ok:

@@ -218,21 +218,48 @@ class TestAutoRetentionDefaultsAndHelpers(unittest.TestCase):
         self.assertEqual(s.validate(), [])
 
     def test_new_client_helpers(self) -> None:
-        http = _StubHttp(
-            {
-                "/Users/u1/Items": (200, {"Items": [{"Id": "1"}]}),
-                "/api/v3/history/movie": (200, [{"eventType": "downloadFolderImported"}]),
-                "/api/v3/history/series": (200, []),
-                "/api/v3/series/5": (200, {"id": 5, "seasons": [{"seasonNumber": 1, "monitored": True}]}),
-                "/api/rules/execute/status": (200, {"processingQueue": False}),
-            }
-        )
+        series_state = {"id": 5, "seasons": [{"seasonNumber": 1, "monitored": True}]}
+        ep_state = [{"id": 501, "seasonNumber": 1, "monitored": True}]
+
+        class _StatefulHttp:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, str]] = []
+
+            def request(self, method: str, url: str, data=None, **_kwargs):
+                self.calls.append((method, url))
+                if "/Users/u1/Items" in url:
+                    return 200, {"Items": [{"Id": "1"}]}, None
+                if "/api/v3/history/movie" in url:
+                    return 200, [{"eventType": "downloadFolderImported"}], None
+                if "/api/v3/history/series" in url:
+                    return 200, [], None
+                if "/api/v3/episode/monitor" in url and method == "PUT":
+                    ids = set((data or {}).get("episodeIds") or [])
+                    for ep in ep_state:
+                        if ep["id"] in ids:
+                            ep["monitored"] = bool((data or {}).get("monitored", False))
+                    return 200, [], None
+                if "/api/v3/episode?" in url:
+                    return 200, [dict(ep) for ep in ep_state], None
+                if "/api/v3/series/5" in url:
+                    if method == "PUT" and isinstance(data, dict):
+                        series_state["seasons"] = list(data.get("seasons") or [])
+                        return 200, dict(series_state), None
+                    return 200, {"id": 5, "seasons": [dict(sn) for sn in series_state["seasons"]]}, None
+                if "/api/rules/execute/status" in url:
+                    return 200, {"processingQueue": False}, None
+                return 200, {}, None
+
+        http = _StatefulHttp()
         jf = JellyfinApiClient("http://jf.invalid:8096", "k", http=http)
         self.assertEqual(jf.user_watch_items("u1"), [{"Id": "1"}])
         arr = ArrApiClient("http://arr.invalid:7878", "k", service="radarr", http=http)
         self.assertEqual(len(arr.movie_history(1) or []), 1)
         self.assertEqual(arr.series_import_history(5), [])
         self.assertTrue(arr.unmonitor_season(5, 1))
+        self.assertTrue(any(m == "PUT" and "/api/v3/episode/monitor" in u for m, u in http.calls))
+        self.assertFalse(ep_state[0]["monitored"])
+        self.assertFalse(series_state["seasons"][0]["monitored"])
         self.assertTrue(arr.delete_movie(1, delete_files=True))
         self.assertTrue(arr.delete_series(5, delete_files=True))
         seerr = RequestClient("http://seerr.invalid:5055", "k", http=http)

@@ -505,14 +505,17 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
         self.assertTrue(r_nodel["tasks"]["deletion_sync"]["blocked"])
         self.assertEqual(self.world.radarr_deleted_movies, [])
 
-        # Removing mount canary blocks filesystem/cleanup/deletion even when APIs are healthy
+        # Removing mount canary blocks retention and skips ALL Section 7 tasks even without Scan-Guard
         self.world.radarr_fail_code = None
         (self.media_dir / ".mount_ok").unlink()
         res2 = rt.run_cycle(force_all=True, now_epoch=500_120.0)
         self.assertFalse(res2["mount_ok"])
-        self.assertTrue(res2["tasks"]["deletion_sync"]["blocked"])
-        self.assertTrue(res2["tasks"]["usenet_cleanup"]["blocked"])
+        self.assertTrue(res2["retention"]["blocked"])
+        self.assertTrue(res2["tasks"]["mount_guard"]["blocked"])
+        self.assertNotIn("deletion_sync", res2["tasks"])
+        self.assertNotIn("usenet_cleanup", res2["tasks"])
         self.assertTrue(self.stale_dl.exists())
+        self.assertEqual(self.world.radarr_deleted_movies, [])
 
 
 if __name__ == "__main__":

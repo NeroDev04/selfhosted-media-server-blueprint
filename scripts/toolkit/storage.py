@@ -126,34 +126,34 @@ class StorageGuard:
     def verify_integrity(self) -> tuple[bool, list[str]]:
         """Fail-closed mount and canary verification (read-only)."""
         errors: list[str] = []
-        if not self.data_dir or not os.path.isdir(self.data_dir):
-            errors.append(f"Data directory missing or inaccessible: {self.data_dir}")
-        elif not os.access(self.data_dir, os.R_OK):
-            errors.append(f"Data directory not readable: {self.data_dir}")
+        try:
+            if not self.data_dir or not os.path.isdir(self.data_dir):
+                errors.append(f"Data directory missing or inaccessible: {self.data_dir}")
+            elif not os.access(self.data_dir, os.R_OK):
+                errors.append(f"Data directory not readable: {self.data_dir}")
 
-        if not self.media_dir or not os.path.isdir(self.media_dir):
-            errors.append(f"Media directory missing or inaccessible: {self.media_dir}")
-        elif not os.access(self.media_dir, os.R_OK):
-            errors.append(f"Media directory not readable: {self.media_dir}")
+            if not self.media_dir or not os.path.isdir(self.media_dir):
+                errors.append(f"Media directory missing or inaccessible: {self.media_dir}")
+            elif not os.access(self.media_dir, os.R_OK):
+                errors.append(f"Media directory not readable: {self.media_dir}")
 
-        if self.require_data_canary and self.data_dir:
-            if not (os.path.isfile(self.data_canary_path) and os.access(self.data_canary_path, os.R_OK)):
-                errors.append(f"Data mount canary missing or unreadable: {self.data_canary_path}")
+            if self.require_data_canary and self.data_dir:
+                if not (os.path.isfile(self.data_canary_path) and os.access(self.data_canary_path, os.R_OK)):
+                    errors.append(f"Data mount canary missing or unreadable: {self.data_canary_path}")
 
-        if self.media_dir:
-            if not (os.path.isfile(self.media_canary_path) and os.access(self.media_canary_path, os.R_OK)):
-                errors.append(f"Media mount canary missing or unreadable: {self.media_canary_path}")
+            if self.media_dir:
+                if not (os.path.isfile(self.media_canary_path) and os.access(self.media_canary_path, os.R_OK)):
+                    errors.append(f"Media mount canary missing or unreadable: {self.media_canary_path}")
 
-        if self.require_separate_device and not errors:
-            try:
+            if self.require_separate_device and not errors:
                 data_dev = os.stat(self.data_dir).st_dev
                 media_dev = os.stat(self.media_dir).st_dev
                 if not os.path.ismount(self.media_dir) and data_dev == media_dev:
                     errors.append(
                         f"Media directory ({self.media_dir}) shares device ID with data directory ({self.data_dir})"
                     )
-            except OSError as exc:
-                errors.append(f"stat() failed during separate-device check: {exc}")
+        except OSError as exc:
+            errors.append(f"Storage integrity check OSError: {type(exc).__name__}")
 
         return len(errors) == 0, errors
 

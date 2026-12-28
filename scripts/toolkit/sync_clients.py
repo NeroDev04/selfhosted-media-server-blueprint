@@ -6,6 +6,7 @@ sanitizes all URLs and exception messages so credentials are never echoed.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from typing import Any, Optional
@@ -149,7 +150,7 @@ class JellyfinApiClient(_BaseClient):
             {
                 "Recursive": "true",
                 "IncludeItemTypes": item_types,
-                "Fields": "Path,ProviderIds,MediaSources,RunTimeTicks,DateCreated,LocationType",
+                "Fields": "Path,ProviderIds,MediaSources,MediaStreams,RunTimeTicks,DateCreated,LocationType",
             }
         )
         data = self._get(f"/Items?{qs}", headers=self._headers(), timeout=timeout)
@@ -483,7 +484,7 @@ class JellyfinApiClient(_BaseClient):
             {
                 "Recursive": "true",
                 "IncludeItemTypes": "Movie,Series,Season,Episode",
-                "Fields": "ProviderIds,SeriesId,SeasonId,Path,Type",
+                "Fields": "ProviderIds,SeriesId,SeasonId,Path,Type,UserData,SeriesName,ParentIndexNumber,IndexNumber",
             }
         )
         data = self._get(f"/Users/{safe_id}/Items?{qs}", headers=self._headers(), timeout=timeout)
@@ -708,16 +709,44 @@ class ArrApiClient(_BaseClient):
         return [*imp, *dl]
 
     def unmonitor_season(self, series_id: int, season_number: int, *, timeout: float = 8.0) -> bool:
+        """Set a season and all of its episodes to monitored=False with readback verification (fail-closed)."""
+        if isinstance(season_number, bool) or not isinstance(season_number, int) or season_number < 0:
+            return False
+        snum = season_number
+
+        def _is_target_season(val: Any) -> bool:
+            return isinstance(val, int) and not isinstance(val, bool) and val == snum
+
+        eps = self.episodes(int(series_id), timeout=timeout)
+        if not isinstance(eps, list):
+            return False
+        ep_ids = [
+            e["id"]
+            for e in eps
+            if isinstance(e, dict)
+            and _is_target_season(e.get("seasonNumber"))
+            and e.get("id") is not None
+            and not isinstance(e.get("id"), bool)
+        ]
+        if ep_ids and not self.update_item(
+            "/api/v3/episode/monitor",
+            {"episodeIds": ep_ids, "monitored": False},
+            timeout=timeout,
+        ):
+            return False
+
         cur = self._get(f"/api/v3/series/{int(series_id)}", headers=self._headers(), timeout=timeout)
         if not isinstance(cur, dict):
             return False
-        changed = False
         seasons = cur.get("seasons")
         if not isinstance(seasons, list):
             return False
+        found_season = False
+        changed = False
         updated_seasons = []
         for sn in seasons:
-            if isinstance(sn, dict) and sn.get("seasonNumber") == int(season_number):
+            if isinstance(sn, dict) and _is_target_season(sn.get("seasonNumber")):
+                found_season = True
                 if sn.get("monitored", False):
                     updated_seasons.append({**sn, "monitored": False})
                     changed = True
@@ -725,9 +754,31 @@ class ArrApiClient(_BaseClient):
                     updated_seasons.append(sn)
             else:
                 updated_seasons.append(sn)
-        if not changed:
-            return True
-        return self.update_item(f"/api/v3/series/{int(series_id)}", {**cur, "seasons": updated_seasons}, timeout=timeout)
+        if not found_season and not ep_ids:
+            return False
+        if changed and not self.update_item(
+            f"/api/v3/series/{int(series_id)}",
+            {**cur, "seasons": updated_seasons},
+            timeout=timeout,
+        ):
+            return False
+
+        # Readback verification: confirm both season and all target episodes are unmonitored.
+        eps_after = self.episodes(int(series_id), timeout=timeout)
+        cur_after = self._get(f"/api/v3/series/{int(series_id)}", headers=self._headers(), timeout=timeout)
+        if not isinstance(eps_after, list) or not isinstance(cur_after, dict) or not isinstance(cur_after.get("seasons"), list):
+            return False
+        if any(
+            isinstance(e, dict) and _is_target_season(e.get("seasonNumber")) and bool(e.get("monitored", False))
+            for e in eps_after
+        ):
+            return False
+        if any(
+            isinstance(sn, dict) and _is_target_season(sn.get("seasonNumber")) and bool(sn.get("monitored", False))
+            for sn in cur_after["seasons"]
+        ):
+            return False
+        return True
 
 
 class DownloaderClient(_BaseClient):
@@ -757,8 +808,20 @@ class DownloaderClient(_BaseClient):
         cfg = (data.get("config") or {}).get("misc") if isinstance(data, dict) else None
         return cfg if isinstance(cfg, dict) else None
 
-    def set_speedlimit(self, value: str, *, timeout: float = 6.0) -> bool:
-        data = self._api({"mode": "config", "name": "speedlimit", "value": value}, timeout=timeout)
+    def set_speedlimit(self, value: str | int, *, timeout: float = 6.0) -> bool:
+        if isinstance(value, bool):
+            val = "0"
+        elif isinstance(value, int):
+            val = "0" if value <= 0 else str(value)
+        else:
+            raw = str(value or "").strip().upper()
+            if not raw or raw in ("0", "0B", "0K", "0M", "UNLIMITED", "NONE"):
+                val = "0"
+            elif re.fullmatch(r"\d+(?:\.\d+)?[KMGT]?", raw):
+                val = raw
+            else:
+                raise ValueError(f"Invalid SABnzbd speedlimit: {value!r}")
+        data = self._api({"mode": "config", "name": "speedlimit", "value": val}, timeout=timeout)
         return isinstance(data, dict) and bool(data.get("status", False))
 
     def pause(self, *, timeout: float = 6.0) -> bool:
@@ -904,17 +967,28 @@ class RequestClient(_BaseClient):
         collected: list[dict[str, Any]] = []
         skip = 0
         eff_take = max(1, min(int(page_size), 100))
-        for page in range(max(1, int(max_pages))):
+        eff_max_pages = max(1, int(max_pages))
+        total = 0
+        completed = False
+        for _page in range(eff_max_pages):
             qs = urllib.parse.urlencode({"take": str(eff_take), "skip": str(skip), "filter": "all"})
             data = self._get(f"/api/v1/request?{qs}", headers={"X-Api-Key": self.api_key}, timeout=timeout)
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-                return None if page == 0 else collected
+                return None
             batch = [r for r in data["results"] if isinstance(r, dict)]
             collected.extend(batch)
-            total = int((data.get("pageInfo") or {}).get("results") or 0)
+            raw_total = (data.get("pageInfo") or {}).get("results") if isinstance(data.get("pageInfo"), dict) else None
+            if raw_total is not None and not isinstance(raw_total, bool):
+                try:
+                    total = max(total, int(raw_total))
+                except (TypeError, ValueError):
+                    return None
             if not batch or len(batch) < eff_take or (total > 0 and len(collected) >= total):
+                completed = True
                 break
             skip += len(batch)
+        if not completed:
+            return None
         with self._requests_cache_lock:
             self._requests_cache = {"timestamp": time.monotonic(), "results": list(collected)}
         return list(collected)

@@ -1055,7 +1055,6 @@ def run_maintainerr_guard_task(
                         for it in items_w:
                             if not isinstance(it, dict):
                                 continue
-                            ud = it.get("UserData") if isinstance(it.get("UserData"), dict) else {}
                             itype = str(it.get("Type") or "")
                             ik = identity_keys(it)
                             jid = str(it.get("Id") or "").strip()
@@ -1065,21 +1064,34 @@ def run_maintainerr_guard_task(
                                     for k in ik:
                                         jf_movie_ids_by_key.setdefault(k, set()).add(jid)
                                 elif itype == "Series":
+                                    series_keys_by_id[jid] = ik
                                     for k in ik:
                                         jf_series_ids_by_key.setdefault(k, set()).add(jid)
+                        for it in items_w:
+                            if not isinstance(it, dict):
+                                continue
+                            itype = str(it.get("Type") or "")
+                            ud_raw = it.get("UserData")
+                            if itype in ("Movie", "Series", "Season", "Episode") and not isinstance(ud_raw, dict):
+                                watch_missing = True
+                                break
+                            ud = ud_raw if isinstance(ud_raw, dict) else {}
+                            ik = identity_keys(it)
+                            jid = str(it.get("Id") or "").strip()
                             is_fav = bool(ud.get("IsFavorite", False))
-                            if itype == "Series" and jid:
-                                series_keys_by_id[jid] = ik
-                            elif itype in ("Season", "Episode"):
-                                pkeys = series_keys_by_id.get(str(it.get("SeriesId") or "")) or set()
+                            if itype in ("Season", "Episode"):
+                                pkeys = series_keys_by_id.get(str(it.get("SeriesId") or "").strip()) or set()
                                 if jid and pkeys:
                                     jf_id_keys.setdefault(jid, set()).update(pkeys)
                                 if is_fav:
+                                    if not pkeys:
+                                        watch_missing = True
+                                        break
                                     fav_keys.update(pkeys)
-                                    if it.get("SeriesName"):
-                                        ep_fav_series_names.add(normalize_title(str(it["SeriesName"])))
                             if is_fav:
                                 fav_keys.update(ik)
+                        if watch_missing:
+                            break
                     elif hasattr(jellyfin, "user_all_favorites"):
                         favs = jellyfin.user_all_favorites(uid)
                         if not isinstance(favs, list):
@@ -1092,10 +1104,12 @@ def run_maintainerr_guard_task(
                             fav_keys.update(ik)
                             if str(fav.get("Type") or "") in ("Season", "Episode"):
                                 pkeys = _resolve_fav_parent_keys(jellyfin, fav, series_keys_by_id)
-                                if pkeys:
-                                    fav_keys.update(pkeys)
-                                if fav.get("SeriesName"):
-                                    ep_fav_series_names.add(normalize_title(str(fav["SeriesName"])))
+                                if not pkeys:
+                                    watch_missing = True
+                                    break
+                                fav_keys.update(pkeys)
+                        if watch_missing:
+                            break
                     else:
                         ep_favs = jellyfin.user_episode_favorites(uid)
                         if not isinstance(ep_favs, list):
@@ -1103,9 +1117,14 @@ def run_maintainerr_guard_task(
                             break
                         for ef in ep_favs:
                             if isinstance(ef, dict):
+                                pkeys = _resolve_fav_parent_keys(jellyfin, ef, series_keys_by_id)
+                                if not pkeys:
+                                    watch_missing = True
+                                    break
                                 fav_keys.update(identity_keys(ef))
-                                if ef.get("SeriesName"):
-                                    ep_fav_series_names.add(normalize_title(str(ef["SeriesName"])))
+                                fav_keys.update(pkeys)
+                        if watch_missing:
+                            break
                         if hasattr(jellyfin, "user_favorites"):
                             base_favs = jellyfin.user_favorites(uid)
                             if not isinstance(base_favs, list):
@@ -1662,22 +1681,61 @@ def run_deletion_sync_task(
             result["proposals"].append(prop)
             pending_targets.append((app_name, client, endpoint, item, title, del_ep))
 
-    # Optional Seerr request reconciliation (strictly scoped to missing target tmdbId/tvdbId)
+    # Optional Seerr request reconciliation (strictly scoped by media type + positive IDs + valid seasons)
     matched_requests: list[tuple[int | str, str]] = []
+    seen_req_ids: set[str] = set()
     if sync_seerr_requests and seerr is not None and getattr(seerr, "configured", False):
         if not isinstance(seerr_requests, list):
             result.update({"ok": False, "blocked": True, "reason": "seerr requests unavailable (fail-closed)", "dry_run": True})
         else:
-            target_tmdb = {str(it.get("tmdbId")) for _a, _c, _e, it, _t, _d in pending_targets if it.get("tmdbId")}
-            target_tvdb = {str(it.get("tvdbId")) for _a, _c, _e, it, _t, _d in pending_targets if it.get("tvdbId")}
+            def _pos_id(val: Any) -> str:
+                if val is None or isinstance(val, bool):
+                    return ""
+                if isinstance(val, int):
+                    return str(val) if val > 0 else ""
+                txt = str(val).strip()
+                return str(int(txt)) if txt.isdigit() and int(txt) > 0 else ""
+
+            movie_tmdb = {_pos_id(it.get("tmdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "radarr"} - {""}
+            tv_tmdb = {_pos_id(it.get("tmdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "sonarr"} - {""}
+            tv_tvdb = {_pos_id(it.get("tvdbId")) for app, _c, _e, it, _t, _d in pending_targets if app == "sonarr"} - {""}
             for req in seerr_requests:
-                if not isinstance(req, dict) or req.get("id") is None:
+                if not isinstance(req, dict):
                     continue
+                rid_norm = _pos_id(req.get("id"))
+                if not rid_norm or rid_norm in seen_req_ids:
+                    continue
+                req_type = str(req.get("type") or "").strip().lower()
                 media = req.get("media") if isinstance(req.get("media"), dict) else {}
-                req_tmdb = str(media.get("tmdbId") or "")
-                req_tvdb = str(media.get("tvdbId") or "")
-                if (req_tmdb and req_tmdb in target_tmdb) or (req_tvdb and req_tvdb in target_tvdb):
+                req_tmdb = _pos_id(media.get("tmdbId"))
+                req_tvdb = _pos_id(media.get("tvdbId"))
+                matched = False
+                if req_type == "movie":
+                    matched = bool(req_tmdb and req_tmdb in movie_tmdb)
+                elif req_type == "tv":
+                    raw_seasons = req.get("seasons")
+                    seasons_valid = True
+                    if raw_seasons is not None:
+                        if not isinstance(raw_seasons, list):
+                            seasons_valid = False
+                        else:
+                            for sn in raw_seasons:
+                                snum = sn.get("seasonNumber") if isinstance(sn, dict) else None
+                                if snum is None or isinstance(snum, bool):
+                                    seasons_valid = False
+                                    break
+                                if isinstance(snum, int):
+                                    if snum < 0:
+                                        seasons_valid = False
+                                        break
+                                elif not (isinstance(snum, str) and snum.strip().isdigit()):
+                                    seasons_valid = False
+                                    break
+                    if seasons_valid:
+                        matched = bool((req_tmdb and req_tmdb in tv_tmdb) or (req_tvdb and req_tvdb in tv_tvdb))
+                if matched:
                     rid = req["id"]
+                    seen_req_ids.add(rid_norm)
                     reason = "matching_missing_library_item"
                     result["request_proposals"].append({"service": "seerr", "request_id": rid, "reason": reason})
                     matched_requests.append((rid, reason))

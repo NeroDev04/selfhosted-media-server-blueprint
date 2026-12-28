@@ -34,7 +34,7 @@ import urllib.parse
 from .http_client import sanitize_text
 from .media_check import FAR_FUTURE, UTC, parse_iso_date
 from .media_server_checks import media_playable
-from .media_titles import filename_mentions_season, matches_title
+from .media_titles import filename_mentions_season, matches_title, series_aliases
 from .sync_banners import (
     BANNER_FILENAME,
     banner_static_fingerprint,
@@ -203,13 +203,34 @@ def _extract_image_url(images: Any, cover_type: str) -> str:
 
 
 def _provider_equals(provider_ids: Any, key: str, value: Any, *, case_insensitive: bool = False) -> bool:
-    if not value or not isinstance(provider_ids, dict):
+    if value is None or isinstance(value, bool) or not isinstance(provider_ids, dict):
+        return False
+    expected = str(value).strip()
+    if not expected:
         return False
     found = provider_ids.get(key)
-    if not found:
+    if found is None or isinstance(found, bool):
         return False
-    a, b = str(found).strip(), str(value).strip()
-    return a.lower() == b.lower() if case_insensitive else a == b
+    actual = str(found).strip()
+    if not actual:
+        return False
+    return actual.lower() == expected.lower() if case_insensitive else actual == expected
+
+
+def _provider_conflicts(provider_ids: Any, key: str, value: Any, *, case_insensitive: bool = False) -> bool:
+    """Return True when both expected and candidate provider IDs are valid and disagree."""
+    if value is None or isinstance(value, bool) or not isinstance(provider_ids, dict):
+        return False
+    expected = str(value).strip()
+    if not expected:
+        return False
+    found = provider_ids.get(key)
+    if found is None or isinstance(found, bool):
+        return False
+    actual = str(found).strip()
+    if not actual:
+        return False
+    return (actual.lower() != expected.lower()) if case_insensitive else (actual != expected)
 
 
 def _item_title_matches(title: Optional[str], item: dict[str, Any]) -> bool:
@@ -222,14 +243,11 @@ def _item_title_matches(title: Optional[str], item: dict[str, Any]) -> bool:
 
 
 def _series_aliases(series_obj: dict[str, Any]) -> set[str]:
-    aliases: set[str] = set()
-    for field in ("title", "cleanTitle", "sortTitle"):
-        val = str(series_obj.get(field) or "").strip()
-        if val:
-            aliases.add(val)
-    for alt in series_obj.get("alternateTitles") or []:
-        if isinstance(alt, dict) and alt.get("title"):
-            aliases.add(str(alt["title"]).strip())
+    """Reuse canonical media_titles.series_aliases (includes originalTitle) plus optional sortTitle."""
+    aliases = series_aliases(series_obj)
+    sort_val = series_obj.get("sortTitle")
+    if isinstance(sort_val, str) and sort_val.strip():
+        aliases.add(sort_val.strip())
     return aliases
 
 
@@ -599,18 +617,28 @@ class JellyfinPipelineInspector:
             return _API_ERROR
 
         def _match(candidates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+            id_hits: list[dict[str, Any]] = []
+            title_hits: list[dict[str, Any]] = []
             for item in candidates:
                 if not isinstance(item, dict):
                     continue
+                item_type = str(item.get("Type") or "").strip().lower()
+                if item_type and item_type != "movie":
+                    continue
                 pids = item.get("ProviderIds") or {}
-                hit = (
-                    _provider_equals(pids, "Tmdb", tmdb_id)
-                    or _provider_equals(pids, "Imdb", imdb_id, case_insensitive=True)
-                    or _item_title_matches(title, item)
-                )
-                if hit and media_playable(item, require_codec=True):
-                    return item
-            return None
+                if _provider_conflicts(pids, "Tmdb", tmdb_id) or _provider_conflicts(pids, "Imdb", imdb_id, case_insensitive=True):
+                    continue
+                if not media_playable(item, require_codec=True):
+                    continue
+                if _provider_equals(pids, "Tmdb", tmdb_id) or _provider_equals(pids, "Imdb", imdb_id, case_insensitive=True):
+                    id_hits.append(item)
+                elif _item_title_matches(title, item):
+                    title_hits.append(item)
+            if len(id_hits) == 1:
+                return id_hits[0]
+            if id_hits:
+                return None
+            return title_hits[0] if len(title_hits) == 1 else None
 
         if title:
             res = self.jf.search_items("Movie", title, timeout=5.0)
@@ -632,17 +660,22 @@ class JellyfinPipelineInspector:
     ) -> set[str]:
         aliases: set[str] = {title} if title else set()
         candidates = sonarr_series if isinstance(sonarr_series, list) else []
+        expected_tvdb = "" if (tvdb_id is None or isinstance(tvdb_id, bool)) else str(tvdb_id).strip()
+        title_hits: list[dict[str, Any]] = []
         for s in candidates:
             if not isinstance(s, dict):
                 continue
-            by_tvdb = bool(tvdb_id and s.get("tvdbId") and str(s["tvdbId"]) == str(tvdb_id))
-            by_title = bool(
-                title
-                and (matches_title(title, str(s.get("title") or "")) or matches_title(title, str(s.get("cleanTitle") or "")))
-            )
-            if by_tvdb or by_title:
+            raw_tvdb = s.get("tvdbId")
+            cand_tvdb = "" if (raw_tvdb is None or isinstance(raw_tvdb, bool)) else str(raw_tvdb).strip()
+            if expected_tvdb and cand_tvdb and cand_tvdb == expected_tvdb:
                 aliases.update(_series_aliases(s))
-                break
+                return aliases
+            if expected_tvdb and cand_tvdb and cand_tvdb != expected_tvdb:
+                continue
+            if title and any(matches_title(title, a) for a in _series_aliases(s)):
+                title_hits.append(s)
+        if len(title_hits) == 1:
+            aliases.update(_series_aliases(title_hits[0]))
         return aliases
 
     def find_series_id(
@@ -665,14 +698,26 @@ class JellyfinPipelineInspector:
         aliases = self._aliases_for(title, tvdb_id, sonarr_series)
 
         def _pick(candidates: list[dict[str, Any]]) -> Optional[Any]:
+            id_hits: list[Any] = []
+            title_hits: list[Any] = []
             for s in candidates:
                 if not isinstance(s, dict):
                     continue
-                if _provider_equals(s.get("ProviderIds") or {}, "Tvdb", tvdb_id):
-                    return s.get("Id")
-                if any(_item_title_matches(alias, s) for alias in aliases if alias):
-                    return s.get("Id")
-            return None
+                item_type = str(s.get("Type") or "").strip().lower()
+                if item_type and item_type != "series":
+                    continue
+                pids = s.get("ProviderIds") or {}
+                if _provider_conflicts(pids, "Tvdb", tvdb_id):
+                    continue
+                if _provider_equals(pids, "Tvdb", tvdb_id):
+                    id_hits.append(s.get("Id"))
+                elif any(_item_title_matches(alias, s) for alias in aliases if alias):
+                    title_hits.append(s.get("Id"))
+            if len(id_hits) == 1:
+                return id_hits[0]
+            if id_hits:
+                return None
+            return title_hits[0] if len(title_hits) == 1 else None
 
         ordered_terms = ([title] if title else []) + [a for a in sorted(aliases) if a and a != title]
         for term in ordered_terms:

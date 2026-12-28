@@ -167,28 +167,55 @@ def format_size_mb(size_mb: float, lang: str = "en") -> str:
     return out.replace(".", ",") if lang == "de" else out
 
 
-def extract_quality_label(title: str, *, quality_name: str = "", resolution: int = 0) -> str:
-    """Build a concise technical quality tag without private/group tokens."""
-    low = f"{quality_name} {title}".lower()
-    parts: list[str] = []
-    if resolution == 2160 or any(tok in low for tok in ("2160p", "2160", "4k", "uhd")):
-        parts.append("2160p")
-    elif resolution == 1080 or "1080" in low:
-        parts.append("1080p")
-    elif resolution == 720 or "720" in low:
-        parts.append("720p")
+_RE_QUALITY_RES_API = re.compile(r"(?<![a-z0-9])(2160p|2160|4k|uhd|1080p|1080|720p|720)(?![a-z0-9])", re.IGNORECASE)
+_RE_QUALITY_RES_TITLE = re.compile(r"(?<![a-z0-9])(2160p|4k|uhd|1080p|720p)(?![a-z0-9])", re.IGNORECASE)
 
-    if RE_DOLBY_VISION.search(title):
+
+def _resolution_label(tok: str) -> str:
+    low = tok.lower()
+    if low in ("2160p", "2160", "4k", "uhd"):
+        return "2160p"
+    if low in ("1080p", "1080"):
+        return "1080p"
+    return "720p"
+
+
+def extract_quality_label(title: str, *, quality_name: str = "", resolution: int = 0) -> str:
+    """Build a concise technical quality tag, prioritizing explicit API metadata over filename hints."""
+    res_int = resolution if (isinstance(resolution, int) and not isinstance(resolution, bool) and resolution > 0) else 0
+    q_name_clean = str(quality_name or "").strip()
+    title_str = str(title or "")
+    parts: list[str] = []
+    if res_int == 2160:
+        parts.append("2160p")
+    elif res_int == 1080:
+        parts.append("1080p")
+    elif res_int == 720:
+        parts.append("720p")
+    elif res_int == 0:
+        api_labels = {_resolution_label(tok) for tok in _RE_QUALITY_RES_API.findall(q_name_clean)}
+        if len(api_labels) == 1:
+            parts.append(next(iter(api_labels)))
+        elif not api_labels and (not q_name_clean or q_name_clean.lower() == "unknown"):
+            title_labels = {_resolution_label(tok) for tok in _RE_QUALITY_RES_TITLE.findall(title_str)}
+            if len(title_labels) == 1:
+                parts.append(next(iter(title_labels)))
+
+    if RE_DOLBY_VISION.search(title_str):
         parts.append("Dolby Vision")
-    elif RE_HDR.search(title):
+    elif RE_HDR.search(title_str):
         parts.append("HDR")
 
-    if RE_HEVC.search(title):
+    if RE_HEVC.search(title_str):
         parts.append("HEVC")
-    elif RE_H264.search(title):
+    elif RE_H264.search(title_str):
         parts.append("H.264")
 
-    return " / ".join(parts) if parts else (sanitize_text(quality_name) or "unknown")
+    if parts:
+        if res_int not in (0, 720, 1080, 2160) and q_name_clean and not any(p in ("2160p", "1080p", "720p") for p in parts):
+            return " / ".join([sanitize_text(q_name_clean), *parts])
+        return " / ".join(parts)
+    return sanitize_text(q_name_clean) or "unknown"
 
 
 def build_progress_card(

@@ -244,11 +244,11 @@ class TestParityTasks(unittest.TestCase):
         now = datetime.datetime(2026, 6, 1, tzinfo=datetime.timezone.utc)
         radarr = _StubArr(
             items=[
-                {"id": 1, "title": "Fresh Movie", "tmdbId": 11, "tags": [], "added": "2026-05-20T00:00:00Z"},
-                {"id": 2, "title": "Old Movie", "tmdbId": 22, "tags": [], "added": "2025-01-01T00:00:00Z"},
+                {"id": 1, "title": "Fresh Movie", "tmdbId": 11, "mediaServerId": "jf-11", "tags": [], "added": "2026-05-20T00:00:00Z"},
+                {"id": 2, "title": "Old Movie", "tmdbId": 22, "mediaServerId": "jf-22", "tags": [], "added": "2025-01-01T00:00:00Z"},
             ]
         )
-        sonarr = _StubArr(items=[{"id": 10, "title": "Fav Show", "tmdbId": 33, "tags": [], "added": "2025-01-01T00:00:00Z"}])
+        sonarr = _StubArr(items=[{"id": 10, "title": "Fav Show", "tmdbId": 33, "mediaServerId": "jf-33", "tags": [], "added": "2025-01-01T00:00:00Z"}])
         jf = _StubJellyfin(
             users=[{"Id": "u1", "Name": "viewer"}, {"Id": "u2", "Name": "svc"}],
             ep_favs={"u1": [{"SeriesName": "Fav Show"}], "u2": [{"SeriesName": "Ignored"}]},
@@ -258,7 +258,8 @@ class TestParityTasks(unittest.TestCase):
             maintainerr=maint, radarr=radarr, sonarr=sonarr, protected_tags=frozenset({"keep"}),
             apply_actions=True, min_age_days=60, jellyfin=jf, excluded_usernames=frozenset({"svc"}), now=now,
         )
-        self.assertEqual({p["tmdb_id"] for p in res["applied"]}, {11, 33})
+        self.assertEqual({p["media_server_id"] for p in res["applied"]}, {"jf-11", "jf-33"})
+        self.assertEqual({p["mediaId"] for p in maint.added}, {"jf-11", "jf-33"})
 
     def test_unfound_movies_grace_dedup_and_clear(self) -> None:
         alerted: set[str] = set()

@@ -919,7 +919,15 @@ class RequestClient(_BaseClient):
 
 
 class MaintainerrClient:
-    """Read-only client for Maintainerr app status and exclusion lists."""
+    """Maintainerr 3.34.0+ API client (strict fail-closed contract validation).
+
+    Uses `/api/rules`, `/api/rules/exclusion` (always scoped with `rulegroupId`
+    or `mediaServerId` because Maintainerr 3.34.0 returns `[]` for param-less GET),
+    `/api/collections/overlay-data`, `/api/collections/media/{id}/content/{page}`,
+    `/api/collections/exclusions/{id}/content/{page}`, `/api/collections/remove`,
+    and `/api/rules/execute/status`. The removed legacy `/api/exclusions` route
+    (404 on Maintainerr 3.34.0) is never called.
+    """
 
     def __init__(self, base_url: str, *, http: Optional[HttpClient] = None) -> None:
         self.base_url = base_url.strip().rstrip("/")
@@ -928,6 +936,10 @@ class MaintainerrClient:
     @property
     def configured(self) -> bool:
         return bool(self.base_url)
+
+    @staticmethod
+    def _valid_return_status_ok(payload: Any) -> bool:
+        return isinstance(payload, dict) and type(payload.get("code")) is int and payload["code"] == 1
 
     def status(self, *, timeout: float = 5.0) -> bool:
         if not self.configured:
@@ -938,14 +950,31 @@ class MaintainerrClient:
         return status == 200 and err is None
 
     def exclusions(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        """List all rule-group and global exclusions via `/api/rules` + `/api/rules/exclusion?rulegroupId=...`."""
         if not self.configured:
             return None
-        status, payload, err = self.http.request(
-            "GET", f"{self.base_url}/api/exclusions", timeout=timeout, service="maintainerr", max_retries=1
-        )
-        if err is not None or status is None or status >= 400:
+        groups = self.rule_groups(timeout=timeout)
+        if not isinstance(groups, list):
             return None
-        return payload if isinstance(payload, list) else None
+        dedup: list[dict[str, Any]] = []
+        seen: set[tuple[Any, str, Any]] = set()
+        for rg in groups:
+            if not isinstance(rg, dict):
+                return None
+            rg_id = rg.get("id")
+            if type(rg_id) is not int or rg_id <= 0:
+                return None
+            batch = self.rule_exclusions(rulegroup_id=rg_id, timeout=timeout)
+            if not isinstance(batch, list):
+                return None
+            for ex in batch:
+                if not isinstance(ex, dict):
+                    return None
+                key = (ex.get("id"), str(ex.get("mediaServerId") or "").strip(), ex.get("ruleGroupId"))
+                if key not in seen:
+                    seen.add(key)
+                    dedup.append(ex)
+        return dedup
 
     def collections(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
         if not self.configured:
@@ -955,7 +984,9 @@ class MaintainerrClient:
         )
         if err is not None or status is None or status >= 400:
             return None
-        return payload if isinstance(payload, list) else None
+        if not isinstance(payload, list) or not all(isinstance(x, dict) for x in payload):
+            return None
+        return payload
 
     def collections_with_media(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
         if not self.configured:
@@ -965,7 +996,9 @@ class MaintainerrClient:
         )
         if err is not None or status is None or status >= 400:
             return None
-        return payload if isinstance(payload, list) else None
+        if not isinstance(payload, list) or not all(isinstance(x, dict) for x in payload):
+            return None
+        return payload
 
     def collection_media(
         self, collection_id: int | str, page: int = 1, size: int = 500, *, timeout: float = 6.0
@@ -985,27 +1018,30 @@ class MaintainerrClient:
         return payload if isinstance(payload, dict) else None
 
     def all_collection_media(
-        self, collection_id: int | str, size: int = 500, *, timeout: float = 6.0
+        self, collection_id: int | str, size: int = 500, *, max_pages: int = 200, timeout: float = 6.0
     ) -> Optional[list[dict[str, Any]]]:
-        """Paginate all media items inside a Maintainerr collection (fail-closed: None on page 1 error)."""
+        """Paginate all media items inside a Maintainerr collection (fail-closed: None on any error)."""
         if not self.configured:
             return None
         items: list[dict[str, Any]] = []
-        page = 1
-        while True:
+        for page in range(1, max(1, int(max_pages)) + 1):
             data = self.collection_media(collection_id, page=page, size=size, timeout=timeout)
             if not isinstance(data, dict):
                 return None
-            batch = data.get("items") or []
-            if not isinstance(batch, list):
+            batch = data.get("items")
+            if batch is None:
+                return None
+            if not isinstance(batch, list) or not all(isinstance(x, dict) for x in batch):
                 return None
             if not batch:
                 break
             items.extend(batch)
-            total = int(data.get("totalSize") or 0)
+            try:
+                total = int(data.get("totalSize") or 0)
+            except (TypeError, ValueError):
+                return None
             if len(items) >= total:
                 break
-            page += 1
         return items
 
     def rule_groups(self, *, timeout: float = 5.0) -> Optional[list[dict[str, Any]]]:
@@ -1016,7 +1052,9 @@ class MaintainerrClient:
         )
         if err is not None or status is None or status >= 400:
             return None
-        return payload if isinstance(payload, list) else None
+        if not isinstance(payload, list) or not all(isinstance(x, dict) for x in payload):
+            return None
+        return payload
 
     def collection_exclusions(
         self, collection_id: int | str, page: int = 1, size: int = 500, *, timeout: float = 6.0
@@ -1033,7 +1071,12 @@ class MaintainerrClient:
         )
         if err is not None or status is None or status >= 400:
             return None
-        return payload if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return None
+        items = payload.get("items")
+        if items is not None and (not isinstance(items, list) or not all(isinstance(x, dict) for x in items)):
+            return None
+        return payload
 
     def rule_exclusions(
         self,
@@ -1047,17 +1090,20 @@ class MaintainerrClient:
         params: dict[str, str] = {}
         if rulegroup_id is not None:
             params["rulegroupId"] = str(rulegroup_id)
-        if media_server_id:
-            params["mediaServerId"] = str(media_server_id)
+        if media_server_id and str(media_server_id).strip():
+            params["mediaServerId"] = str(media_server_id).strip()
         if not params:
-            return []
+            # Fail closed: Maintainerr 3.34.0 returns [] without a filter parameter.
+            return None
         qs = urllib.parse.urlencode(params)
         status, payload, err = self.http.request(
             "GET", f"{self.base_url}/api/rules/exclusion?{qs}", timeout=timeout, service="maintainerr", max_retries=1
         )
         if err is not None or status is None or status >= 400:
             return None
-        return payload if isinstance(payload, list) else None
+        if not isinstance(payload, list) or not all(isinstance(x, dict) for x in payload):
+            return None
+        return payload
 
     def execution_status(self, *, timeout: float = 5.0) -> Optional[dict[str, Any]]:
         if not self.configured:
@@ -1070,29 +1116,61 @@ class MaintainerrClient:
         return payload if isinstance(payload, dict) else None
 
     def remove_from_collection(self, collection_id: int | str, media_server_id: int | str, *, timeout: float = 6.0) -> bool:
-        if not self.configured:
+        if not self.configured or isinstance(collection_id, bool):
             return False
-        status, _, err = self.http.request(
+        try:
+            cid_int = int(collection_id)
+        except (TypeError, ValueError):
+            return False
+        clean_ms_id = str(media_server_id or "").strip()
+        if cid_int <= 0 or not clean_ms_id:
+            return False
+        status, payload, err = self.http.request(
             "POST",
             f"{self.base_url}/api/collections/remove",
             headers={"Content-Type": "application/json"},
-            data={"collectionId": int(collection_id), "media": [{"mediaServerId": str(media_server_id)}]},
+            data={"collectionId": cid_int, "media": [{"mediaServerId": clean_ms_id}]},
             timeout=timeout,
             service="maintainerr",
             max_retries=0,
         )
-        return err is None and status is not None and 200 <= status < 300
+        if err is not None or status is None or not (200 <= status < 300):
+            return False
+        if isinstance(payload, dict) and "code" in payload and not self._valid_return_status_ok(payload):
+            return False
+        return True
 
     def add_exclusion(self, payload: dict[str, Any], *, timeout: float = 8.0) -> bool:
-        if not self.configured:
+        """Create a Maintainerr 3.34.0 exclusion via `POST /api/rules/exclusion` and verify `code == 1`."""
+        if not self.configured or not isinstance(payload, dict):
             return False
-        status, _, err = self.http.request(
+        raw_media_id = payload.get("mediaId")
+        media_id = str(raw_media_id).strip() if raw_media_id is not None and not isinstance(raw_media_id, bool) else ""
+        if not media_id:
+            return False
+        body: dict[str, Any] = {"mediaId": media_id, "action": 0}
+        if "action" in payload and payload["action"] is not None:
+            if type(payload["action"]) is not int or payload["action"] not in (0, 1):
+                return False
+            body["action"] = payload["action"]
+        if "collectionId" in payload and payload["collectionId"] is not None:
+            if type(payload["collectionId"]) is not int or payload["collectionId"] <= 0:
+                return False
+            body["collectionId"] = payload["collectionId"]
+        if "context" in payload and payload["context"] is not None:
+            ctx = payload["context"]
+            if not isinstance(ctx, dict) or not str(ctx.get("id") or "").strip() or not str(ctx.get("type") or "").strip():
+                return False
+            body["context"] = {"id": str(ctx["id"]).strip(), "type": str(ctx["type"]).strip()}
+        status, resp_payload, err = self.http.request(
             "POST",
-            f"{self.base_url}/api/exclusions",
+            f"{self.base_url}/api/rules/exclusion",
             headers={"Content-Type": "application/json"},
-            data=payload,
+            data=body,
             timeout=timeout,
             service="maintainerr",
             max_retries=0,
         )
-        return err is None and status is not None and 200 <= status < 300
+        if err is not None or status is None or not (200 <= status < 300):
+            return False
+        return self._valid_return_status_ok(resp_payload)

@@ -40,7 +40,10 @@ class _MockWorld:
             "u1": [{"Name": "Favorite Film", "ProviderIds": {"Tmdb": "101"}}],
             "u2": [{"Name": "Bot Ignored", "ProviderIds": {"Tmdb": "303"}}],
         }
-        self.jf_items = [{"Id": "i1", "Name": "Favorite Film", "ProviderIds": {"Tmdb": "101"}}]
+        self.jf_items = [
+            {"Id": "i1", "Type": "Movie", "Name": "Favorite Film", "ProviderIds": {"Tmdb": "101"}},
+            {"Id": "i2", "Type": "Movie", "Name": "Keep Film", "ProviderIds": {"Tmdb": "202"}},
+        ]
 
         self.radarr_tags: list[dict] = [{"id": 1, "label": "keep"}]
         self.radarr_movies: list[dict] = [
@@ -203,8 +206,13 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
                 else:
                     self._json(404, {})
             elif service == "maintainerr":
-                if parsed.path == "/api/exclusions":
-                    self._json(200, world.maint_exclusions)
+                if parsed.path == "/api/rules":
+                    self._json(200, [{"id": 1, "isActive": True}])
+                elif parsed.path == "/api/rules/exclusion":
+                    if "rulegroupId" in qs or "mediaServerId" in qs:
+                        self._json(200, world.maint_exclusions)
+                    else:
+                        self._json(200, [])
                 elif parsed.path == "/api/rules/execute/status":
                     self._json(200, {"processingQueue": False})
                 elif parsed.path == "/api/collections/overlay-data":
@@ -248,9 +256,13 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
                 else:
                     self._json(404, {})
             elif service == "maintainerr":
-                if parsed.path == "/api/exclusions":
-                    world.maint_exclusions.append(body)
-                    self._json(201, body)
+                if parsed.path == "/api/rules/exclusion":
+                    media_id = body.get("mediaId")
+                    if not media_id or body.get("action") not in (None, 0, 1):
+                        self._json(201, {"code": 0, "result": "Failed - invalid payload"})
+                        return
+                    world.maint_exclusions.append({"id": len(world.maint_exclusions) + 1, "mediaServerId": media_id, "ruleGroupId": None})
+                    self._json(201, {"code": 1, "result": "Success", "message": "Success"})
                 else:
                     self._json(404, {})
             else:
@@ -444,9 +456,9 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
         self.assertIn(fav_tag_id, fav_movie["tags"])
         self.assertNotIn(fav_tag_id, bot_movie["tags"])
 
-        # maintainerr_guard excluded BOTH keep (202) and newly-tagged favorite (101)
-        excluded_ids = {e["tmdbId"] for e in self.world.maint_exclusions}
-        self.assertEqual(excluded_ids, {101, 202})
+        # maintainerr_guard excluded BOTH keep (i2) and newly-tagged favorite (i1) via Maintainerr 3.34.0 /api/rules/exclusion
+        excluded_ids = {e["mediaServerId"] for e in self.world.maint_exclusions}
+        self.assertEqual(excluded_ids, {"i1", "i2"})
 
         # deletion_sync removed ONLY unprotected missing movie 12 (never protected movie 11!)
         self.assertEqual(len(self.world.radarr_deleted_movies), 1)

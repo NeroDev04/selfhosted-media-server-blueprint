@@ -933,6 +933,7 @@ def run_maintainerr_guard_task(
         "proposals": [],
         "applied": [],
         "collection_removals": [],
+        "skipped_unresolved": [],
         "errors": [],
         "partial_outage": False,
         "blocked": False,
@@ -973,6 +974,8 @@ def run_maintainerr_guard_task(
     # Read Jellyfin watch/favorite/session state without silently swallowing outages
     excl_users = {u.strip().lower() for u in excluded_usernames}
     jf_id_keys: dict[str, set[str]] = {}
+    jf_movie_ids_by_key: dict[str, set[str]] = {}
+    jf_series_ids_by_key: dict[str, set[str]] = {}
     series_keys_by_id: dict[str, set[str]] = {}
     fav_keys: set[str] = set()
     ep_fav_series_names: set[str] = set()
@@ -983,13 +986,32 @@ def run_maintainerr_guard_task(
 
     if jellyfin is not None and getattr(jellyfin, "configured", False):
         if hasattr(jellyfin, "items"):
-            jf_series = jellyfin.items(item_types="Series")
-            if isinstance(jf_series, list):
-                for s in jf_series:
-                    if isinstance(s, dict) and s.get("Id"):
-                        sk = identity_keys(s)
-                        series_keys_by_id[str(s["Id"])] = sk
-                        jf_id_keys.setdefault(str(s["Id"]), set()).update(sk)
+            jf_catalog = jellyfin.items(item_types="Movie,Series")
+            if not isinstance(jf_catalog, list):
+                watch_missing = True
+            else:
+                for jf_it in jf_catalog:
+                    if not isinstance(jf_it, dict) or not jf_it.get("Id"):
+                        continue
+                    jid = str(jf_it["Id"]).strip()
+                    jk = identity_keys(jf_it)
+                    if not jid or not jk:
+                        continue
+                    jf_id_keys.setdefault(jid, set()).update(jk)
+                    jtype = str(jf_it.get("Type") or "").strip().lower()
+                    if jtype == "movie":
+                        for k in jk:
+                            jf_movie_ids_by_key.setdefault(k, set()).add(jid)
+                    elif jtype == "series":
+                        series_keys_by_id[jid] = jk
+                        for k in jk:
+                            jf_series_ids_by_key.setdefault(k, set()).add(jid)
+                    else:
+                        # Legacy item mock omitting Type: index under both maps carefully
+                        series_keys_by_id.setdefault(jid, jk)
+                        for k in jk:
+                            jf_movie_ids_by_key.setdefault(k, set()).add(jid)
+                            jf_series_ids_by_key.setdefault(k, set()).add(jid)
         if hasattr(jellyfin, "user_watch_items") or hasattr(jellyfin, "user_all_favorites") or hasattr(jellyfin, "user_episode_favorites"):
             jf_users = jellyfin.users()
             if not isinstance(jf_users, list):
@@ -1022,6 +1044,12 @@ def run_maintainerr_guard_task(
                             jid = str(it.get("Id") or "").strip()
                             if jid and ik:
                                 jf_id_keys.setdefault(jid, set()).update(ik)
+                                if itype == "Movie":
+                                    for k in ik:
+                                        jf_movie_ids_by_key.setdefault(k, set()).add(jid)
+                                elif itype == "Series":
+                                    for k in ik:
+                                        jf_series_ids_by_key.setdefault(k, set()).add(jid)
                             is_fav = bool(ud.get("IsFavorite", False))
                             if itype == "Series" and jid:
                                 series_keys_by_id[jid] = ik
@@ -1086,11 +1114,15 @@ def run_maintainerr_guard_task(
         if streams_missing:
             result["errors"].append("jellyfin_sessions_unavailable")
 
-    excluded_tmdb = {str(e.get("tmdbId")) for e in existing if isinstance(e, dict) and e.get("tmdbId")}
-    excluded_keys: set[str] = set()
+    excluded_global_ms_ids = {
+        str(e.get("mediaServerId")).strip()
+        for e in existing
+        if isinstance(e, dict) and e.get("mediaServerId") and e.get("ruleGroupId") is None
+    }
+    excluded_global_keys: set[str] = set()
     for ex in existing:
-        if isinstance(ex, dict):
-            excluded_keys.update(maintainerr_item_keys(ex, jf_id_keys))
+        if isinstance(ex, dict) and ex.get("ruleGroupId") is None:
+            excluded_global_keys.update(maintainerr_item_keys(ex, jf_id_keys))
 
     libs: dict[str, tuple[list[dict[str, Any]], dict[int, str]]] = {}
     for app_name, client, endpoint, mtype in (
@@ -1209,15 +1241,43 @@ def run_maintainerr_guard_task(
                     reasons.append("episode_favorite")
             if not reasons:
                 continue
-            tmdb_id = item.get("tmdbId")
-            if not tmdb_id or str(tmdb_id) in excluded_tmdb or (ik and (ik & excluded_keys)):
+            title = _safe_str(item.get("title") or f"item-{item.get('id')}")
+            id_index = jf_movie_ids_by_key if app_name == "radarr" else jf_series_ids_by_key
+            direct_ms_id = str(item.get("mediaServerId") or "").strip()
+            if direct_ms_id:
+                candidate_ids = {direct_ms_id}
+            else:
+                candidate_ids = {jid for k in ik for jid in id_index.get(k, ())}
+            if len(candidate_ids) != 1:
+                result["skipped_unresolved"].append(
+                    {
+                        "service": app_name,
+                        "id": item.get("id"),
+                        "title": title,
+                        "reasons": reasons,
+                        "cause": "jellyfin_id_unresolved" if not candidate_ids else "jellyfin_id_ambiguous",
+                    }
+                )
                 continue
-            title = _safe_str(item.get("title") or f"tmdb-{tmdb_id}")
-            payload = {"tmdbId": int(tmdb_id), "type": mtype, "collectionId": None}
-            result["proposals"].append({"service": app_name, "title": title, "tmdb_id": int(tmdb_id), "reasons": reasons})
-            if apply_actions and maintainerr.add_exclusion(payload):
-                excluded_tmdb.add(str(tmdb_id))
-                result["applied"].append({"service": app_name, "title": title, "tmdb_id": int(tmdb_id), "reasons": reasons})
+            ms_id = next(iter(candidate_ids))
+            if ms_id in excluded_global_ms_ids or (ik and (ik & excluded_global_keys)):
+                continue
+            payload = {"mediaId": ms_id, "action": 0}
+            prop = {
+                "service": app_name,
+                "title": title,
+                "media_server_id": ms_id,
+                "tmdb_id": item.get("tmdbId"),
+                "reasons": reasons,
+            }
+            result["proposals"].append(prop)
+            if apply_actions:
+                if maintainerr.add_exclusion(payload):
+                    excluded_global_ms_ids.add(ms_id)
+                    result["applied"].append(prop)
+                else:
+                    result["ok"] = False
+                    result["errors"].append(f"maintainerr_exclude_failed:{app_name}:{ms_id}")
 
     # 2) Active deleting collection guard (remove too-young / favorited / tagged / streaming / unchecked items)
     if collections is not None and not result["blocked"]:

@@ -661,10 +661,9 @@ class MediaSyncRuntime:
 
             if self.radarr.configured or self.sonarr.configured or not m_ok:
                 total_b, used_b = _disk_usage(self.s.media_dir)
-                def _delete_cb(cand: Any) -> bool:
-                    client = self.radarr if cand.media_type == "movie" else self.sonarr
-                    return bool(cand.delete_endpoint and client.delete_item(cand.delete_endpoint))
-
+                # Strictly proposal-only legacy planner: NEVER deletes and NEVER pauses/resumes SABnzbd.
+                # All mutating retention deletions and Stage-3 SAB pause/resume live exclusively in
+                # run_auto_retention_task() behind explicit opt-in flags, all-user favorites, journal, and JIT guards.
                 plan = plan_retention_actions(
                     items=combined_items,
                     active_sessions=jf_sessions,
@@ -674,8 +673,8 @@ class MediaSyncRuntime:
                     current_stage=self._storage_stage,
                     settings=self.s,
                     guard=self.guard,
-                    delete_fn=_delete_cb if self.apply_mode else None,
-                    apply=self.apply_mode,
+                    delete_fn=None,
+                    apply=False,
                 )
                 self._storage_stage = plan.stage
                 summary["retention"] = {
@@ -687,8 +686,8 @@ class MediaSyncRuntime:
                     "protected_count": plan.protected_count,
                     "candidate_count": len(plan.candidates),
                     "pause_downloader": plan.pause_downloader,
-                    "applied_deletions": plan.applied_deletions,
-                    "dry_run": plan.dry_run,
+                    "applied_deletions": [],
+                    "dry_run": True,
                 }
                 if self.s.retention_season_level and self.sonarr.configured and plan.stage > 0 and not plan.blocked:
                     try:
@@ -749,18 +748,6 @@ class MediaSyncRuntime:
                         )
                     except Exception as exc:
                         summary["errors"].append(f"season_retention: {type(exc).__name__}")
-                if plan.pause_downloader and self.apply_mode and self.s.retention_delete_enabled and self.sab.configured:
-                    if self.sab.pause():
-                        self._paused_by_daemon = True
-                elif (
-                    not plan.pause_downloader
-                    and self._paused_by_daemon
-                    and self.s.season_quarantine_auto_resume_sab
-                    and self.apply_mode
-                    and self.sab.configured
-                ):
-                    if self.sab.resume():
-                        self._paused_by_daemon = False
 
                 if self.s.enable_season_quarantine:
                     try:
@@ -1443,7 +1430,7 @@ class MediaSyncRuntime:
                     libraries_ok=libs_ok,
                     apply_actions=self.apply_mode,
                     reorder_mode="switch" if hasattr(self.sab, "switch_slot") else "priority",
-                    resume_paused=not self._paused_by_daemon,
+                    resume_paused=(not self._paused_by_daemon and not self._guardian_state.get("sab_paused_by_guardian")),
                     episode_by_nzo=ep_by_nzo or None,
                 )
             except Exception as exc:

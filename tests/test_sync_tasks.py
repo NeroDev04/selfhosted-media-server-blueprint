@@ -140,7 +140,7 @@ class SyncTasksTests(unittest.TestCase):
         )
         radarr = _StubClient(
             items=[
-                {"id": 10, "title": "Synth Film", "tmdbId": 101, "tags": [], "monitored": True, "hasFile": True},
+                {"id": 10, "title": "Synth Film", "tmdbId": 101, "mediaServerId": "jf-101", "tags": [], "monitored": True, "hasFile": True},
                 {"id": 11, "title": "Missing Film", "tmdbId": 202, "tags": [], "monitored": True, "hasFile": False},
             ],
             tags={1: "keep"},
@@ -162,7 +162,7 @@ class SyncTasksTests(unittest.TestCase):
             protected_tags=frozenset({"favorite", "keep"}), apply_actions=True,
         )
         self.assertEqual(len(mg["applied"]), 1)
-        self.assertEqual(maint.added_exclusions[0]["tmdbId"], 101)
+        self.assertEqual(maint.added_exclusions[0], {"mediaId": "jf-101", "action": 0})
 
         breaker = RetryCircuitBreaker(max_retries=2, cooldown_sec=600.0)
         bl = run_backlog_search_task(

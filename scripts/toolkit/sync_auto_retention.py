@@ -324,19 +324,22 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
     users = jellyfin.users()
     if not isinstance(users, list):
         return None, "jellyfin_users_unavailable"
-    series_items = jellyfin.items(item_types="Series")
-    if not isinstance(series_items, list):
-        return None, "jellyfin_series_unavailable"
+    catalog_items = jellyfin.items(item_types="Movie,Series")
+    if not isinstance(catalog_items, list):
+        return None, "jellyfin_catalog_unavailable"
 
-    series_keys_by_id: dict[str, set[str]] = {
-        str(s["Id"]): identity_keys(s)
-        for s in series_items
-        if isinstance(s, dict) and s.get("Id")
-    }
-    jf_id_keys: dict[str, set[str]] = {
-        sid: set(keys)
-        for sid, keys in series_keys_by_id.items()
-    }
+    series_keys_by_id: dict[str, set[str]] = {}
+    jf_id_keys: dict[str, set[str]] = {}
+    for it in catalog_items:
+        if not isinstance(it, dict) or not it.get("Id"):
+            continue
+        jid = str(it["Id"]).strip()
+        ik = identity_keys(it)
+        if not jid:
+            continue
+        jf_id_keys.setdefault(jid, set()).update(ik)
+        if str(it.get("Type") or "").strip().lower() != "movie":
+            series_keys_by_id[jid] = ik
     excl = {u.strip().lower() for u in excluded_usernames}
     fav_keys: set[str] = set()
     fav_series_names: set[str] = set()

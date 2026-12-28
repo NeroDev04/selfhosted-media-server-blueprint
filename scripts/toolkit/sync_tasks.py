@@ -2364,15 +2364,19 @@ def _delete_zombie_sab_slots(
     refresh_zombie_context_fn: Optional[
         Callable[[], tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]]
     ] = None,
+    global_queue_paused: bool = False,
 ) -> bool:
-    """Remove clearly unlinked idle SAB queue entries (always del_files=False); returns False on JIT abort.
+    """Fail-closed read-only diagnostic for unlinked idle SAB queue slots (NEVER deletes queue items).
 
-    Only slots whose lowercased status is in ``ZOMBIE_ELIGIBLE_SAB_STATUSES`` (``queued``, ``paused``)
-    are eligible; active transfer, processing, unknown, and malformed statuses fail closed.
-    Note: SABnzbd ``mode=queue`` exposes no per-slot provenance flag, so manual unlinked ``queued``/``paused``
-    slots without a matching library/queue title or ``downloadId`` can only be distinguished by this allowlist,
-    unchanged JIT state (``fresh_st == status``), and the obfuscated 1-cycle grace period.
+    SABnzbd's read-only ``mode=queue`` API exposes no authoritative per-slot provenance field.
+    Missing ``*arr`` IDs, missing library/queue title matches, obfuscated names, age/grace,
+    category names, and ``queued``/``paused`` status alone are NOT proof that a slot is orphaned
+    (they cannot reliably distinguish a manually added or globally paused job from a zombie).
+    Therefore unlinked idle slots are always retained and reported only as deduplicated diagnostic
+    entries in ``result["unmatched_alerts"]``; ``seen_obfuscated_zombies``, ``guard``, and
+    ``refresh_zombie_context_fn`` are kept solely for API compatibility and never authorize deletion.
     """
+    _ = (seen_obfuscated_zombies, apply_actions, guard, refresh_zombie_context_fn)
     if not getattr(sab, "configured", False) or sab_slots is None:
         return True
     if not isinstance(sab_slots, list) or any(not isinstance(s, dict) for s in sab_slots):
@@ -2385,106 +2389,46 @@ def _delete_zombie_sab_slots(
             valid_titles.update(series_aliases(item))
     active_ids_norm = {str(x).strip().lower() for x in active_download_ids if str(x or "").strip()}
     nzo_counts: dict[str, int] = {}
-    valid_current_nzos: set[str] = set()
     for s in sab_slots:
         raw_nzo = s.get("nzo_id")
         if isinstance(raw_nzo, str) and raw_nzo.strip():
-            clean_nzo = raw_nzo.strip()
-            valid_current_nzos.add(clean_nzo)
-            key = clean_nzo.lower()
+            key = raw_nzo.strip().lower()
             nzo_counts[key] = nzo_counts.get(key, 0) + 1
 
-    # Keep dry-run completely traceless: never mutate caller's seen set unless applying.
-    seen = seen_obfuscated_zombies if (apply_actions and seen_obfuscated_zombies is not None) else set(seen_obfuscated_zombies or ())
-    if apply_actions:
-        seen.intersection_update(valid_current_nzos)
-
+    alerted_nzos: set[str] = set()
     for slot in sab_slots:
         parsed = _parse_sab_zombie_slot(slot)
         if parsed is None:
-            raw_nzo = slot.get("nzo_id")
-            if apply_actions and isinstance(raw_nzo, str) and raw_nzo.strip():
-                seen.discard(raw_nzo.strip())
             continue
         nzo, filename, status, storage_path = parsed
         if nzo_counts.get(nzo.lower(), 0) != 1:
-            if apply_actions:
-                seen.discard(nzo)
             continue
         if (
             nzo.lower() in active_ids_norm
             or status not in ZOMBIE_ELIGIBLE_SAB_STATUSES
             or is_sab_processing_status(status)
         ):
-            if apply_actions:
-                seen.discard(nzo)
             continue
         if storage_path and _is_integrity_blocked(storage_path):
-            if apply_actions:
-                seen.discard(nzo)
             continue
         if any(matches_title(t, filename) for t in valid_titles):
-            if apply_actions:
-                seen.discard(nzo)
             continue
         if active_titles and _matches_any_title(filename, active_titles):
-            if apply_actions:
-                seen.discard(nzo)
             continue
-        stem = os.path.splitext(filename)[0]
-        if RE_OBFUSCATED_NAME.match(stem) and nzo not in seen:
-            if apply_actions:
-                seen.add(nzo)
+        if nzo.lower() in alerted_nzos:
             continue
-        result["proposals"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
-        if apply_actions:
-            if not _check_cleanup_guard(guard, f"sab_zombie:{nzo}", result):
-                return False
-            if refresh_zombie_context_fn is not None:
-                fresh_slots, fresh_ids, fresh_titles = refresh_zombie_context_fn()
-                if (
-                    not isinstance(fresh_slots, list)
-                    or any(not isinstance(s, dict) for s in fresh_slots)
-                    or fresh_ids is None
-                    or fresh_titles is None
-                ):
-                    result["errors"].append(f"jit_queue_failed:sab_zombie:{nzo}")
-                    result["blocked"] = True
-                    result["ok"] = False
-                    return False
-                fresh_ids_norm = {str(x).strip().lower() for x in fresh_ids if str(x or "").strip()}
-                fresh_matches = [
-                    s for s in fresh_slots
-                    if isinstance(s.get("nzo_id"), str) and s["nzo_id"].strip().lower() == nzo.lower()
-                ]
-                if len(fresh_matches) != 1:
-                    seen.discard(nzo)
-                    continue
-                fresh_parsed = _parse_sab_zombie_slot(fresh_matches[0])
-                if fresh_parsed is None:
-                    seen.discard(nzo)
-                    continue
-                fresh_nzo, fresh_fn, fresh_st, fresh_storage = fresh_parsed
-                if (
-                    fresh_nzo != nzo
-                    or fresh_fn != filename
-                    or fresh_st != status
-                    or fresh_storage != storage_path
-                    or fresh_st not in ZOMBIE_ELIGIBLE_SAB_STATUSES
-                    or nzo.lower() in fresh_ids_norm
-                    or is_sab_processing_status(fresh_st)
-                    or (fresh_storage and _is_integrity_blocked(fresh_storage))
-                    or any(matches_title(t, fresh_fn) for t in valid_titles)
-                    or (fresh_titles and _matches_any_title(fresh_fn, fresh_titles))
-                ):
-                    seen.discard(nzo)
-                    continue
-            if sab.delete_queue_item(nzo, del_files=False):
-                seen.discard(nzo)
-                result["applied"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
-            else:
-                result["errors"].append(f"sab_zombie_delete_failed:{nzo}")
-                result["ok"] = False
+        alerted_nzos.add(nzo.lower())
+        result["unmatched_alerts"].append(
+            {
+                "kind": "sab_unlinked_slot",
+                "nzo_id": nzo,
+                "path": sanitize_text(filename),
+                "status": status,
+                "global_paused": bool(global_queue_paused),
+                "reason": "global_queue_paused" if global_queue_paused else "provenance_unavailable",
+                "action": "retained_manual_check",
+            }
+        )
     return True
 
 
@@ -2514,6 +2458,7 @@ def run_usenet_cleanup_task(
     refresh_zombie_context_fn: Optional[
         Callable[[], tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]]
     ] = None,
+    global_queue_paused: bool = False,
 ) -> dict[str, Any]:
     """Find stale orphaned completed/incomplete folders, prefixed temp files, and zombie SAB slots; fail-closed."""
     result: dict[str, Any] = {
@@ -2579,6 +2524,7 @@ def run_usenet_cleanup_task(
             active_titles=active_titles if zombie_active_titles is None else zombie_active_titles,
             guard=guard,
             refresh_zombie_context_fn=refresh_zombie_context_fn,
+            global_queue_paused=global_queue_paused,
         ):
             if result["errors"] and result["applied"]:
                 result["partial_failure"] = True

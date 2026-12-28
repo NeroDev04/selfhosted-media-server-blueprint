@@ -1,14 +1,18 @@
-"""Fail-closed 3-stage storage retention planner (proposal-only by default).
+"""Strict proposal-only 3-stage storage retention planner (never deletes or pauses).
 
 Design invariants:
+  - Always proposal-only (`dry_run=True`, `applied_deletions=[]`) regardless of
+    flags or arguments (`delete_fn` / `apply` are intentionally ignored so the
+    legacy planner can never bypass `sync_auto_retention.run_auto_retention_task()`).
   - Normal operation (stage 0) produces zero deletion proposals.
   - Protects tagged items (keep/favorite/protected/...), favorites (even in stage 3
     unless stage3_delete_favorites=True), active playback sessions, exclusions,
-    and items within minimum retention/inactivity windows.
+    in-progress items (stages 1–2), missing import/watch dates, and items within
+    minimum retention/inactivity windows.
   - Fails closed (blocked=True, zero proposals) if mount integrity fails OR any
     required API snapshot is missing/malformed.
-  - Never deletes files directly unless an explicit caller passes apply=True,
-    delete_enabled=True, and passes StorageGuard.jit_write_probe().
+  - All mutating automatic retention deletions and Stage-3 SABnzbd pause/resume
+    execute exclusively via `sync_auto_retention.run_auto_retention_task()`.
 """
 
 from __future__ import annotations
@@ -146,7 +150,12 @@ def plan_retention_actions(
     delete_fn: Optional[Callable[[RetentionCandidate], bool]] = None,
     apply: bool = False,
 ) -> RetentionPlan:
-    """Build (and only with explicit triple opt-in execute) a fail-closed retention plan."""
+    """Build a fail-closed, strictly proposal-only retention plan.
+
+    `delete_fn` and `apply` are retained solely for backwards-compatible call
+    signatures and are NEVER executed. All mutating retention actions (and
+    Stage-3 downloader pause/resume) run exclusively via `run_auto_retention_task()`.
+    """
     cur_now = now or datetime.datetime.now(UTC)
 
     # 1. Fail-closed mount guard check
@@ -250,13 +259,7 @@ def plan_retention_actions(
             break
 
     pause_dl = bytes_needed > 0 and selected_bytes < bytes_needed
-    can_delete = (
-        apply
-        and not settings.dry_run
-        and settings.retention_delete_enabled
-        and delete_fn is not None
-    )
-    plan = RetentionPlan(
+    return RetentionPlan(
         stage=stage,
         used_pct=round(used_pct, 2),
         target_pct=target_pct,
@@ -265,35 +268,9 @@ def plan_retention_actions(
         bytes_selected=selected_bytes,
         candidates=selected,
         pause_downloader=pause_dl,
-        dry_run=not can_delete,
+        applied_deletions=[],
+        dry_run=True,
     )
-
-    if not can_delete or not selected:
-        return plan
-
-    # JIT write+fsync probe right before any opted-in deletion
-    jit_ok, jit_errs = guard.jit_write_probe()
-    if not jit_ok:
-        plan.blocked = True
-        plan.block_reasons = [f"jit_guard: {e}" for e in jit_errs]
-        plan.dry_run = True
-        return plan
-
-    for cand in selected:
-        # Re-verify mount integrity and JIT write probe right before every single deletion
-        m_ok_jit, m_errs_jit = guard.verify_integrity()
-        if not m_ok_jit:
-            plan.blocked = True
-            plan.block_reasons.extend(f"predelete_mount_guard: {e}" for e in m_errs_jit)
-            break
-        j_ok_jit, j_errs_jit = guard.jit_write_probe()
-        if not j_ok_jit:
-            plan.blocked = True
-            plan.block_reasons.extend(f"predelete_jit_guard: {e}" for e in j_errs_jit)
-            break
-        if delete_fn(cand):
-            plan.applied_deletions.append(f"{cand.media_type}:{cand.item_id}:{cand.title}")
-    return plan
 
 
 def plan_season_retention_actions(

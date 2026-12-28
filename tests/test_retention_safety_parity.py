@@ -255,22 +255,22 @@ class TestRetentionAndSafetyParity(unittest.TestCase):
         self.assertTrue(is_item_protected({"id": "4", "added_at": "2026-01-01T00:00:00Z", "in_progress": True}, stage=2, now=now, settings=s, protected_keys=set(), active_keys=set())[0])
         self.assertFalse(is_item_protected({"id": "4", "added_at": "2026-01-01T00:00:00Z", "in_progress": True}, stage=3, now=now, settings=s, protected_keys=set(), active_keys=set())[0])
 
-        # Per-candidate JIT guard: fails before 2nd deletion -> stops immediately!
+        # Legacy planner is STRICTLY proposal-only in ALL settings (never invokes delete_fn!)
         items = [
             {"id": "10", "media_type": "movie", "title": "A", "size_bytes": 50, "added_at": "2026-01-01T00:00:00Z"},
             {"id": "11", "media_type": "movie", "title": "B", "size_bytes": 50, "added_at": "2026-01-02T00:00:00Z"},
         ]
-        # jit_write_probe: pre-loop=True, item1=True, item2=False
-        guard = _SequenceGuard(integrity_seq=[True, True, True], jit_seq=[True, True, False])
+        guard = _SequenceGuard(integrity_seq=[True], jit_seq=[True])
         deleted: list[str] = []
         plan = plan_retention_actions(
             items=items, active_sessions=[], exclusions=[], total_bytes=1000, used_bytes=920,
             current_stage=0, settings=s, guard=guard, now=now,
             delete_fn=lambda c: deleted.append(c.item_id) or True, apply=True,
         )
-        self.assertTrue(plan.blocked)
-        self.assertEqual(deleted, ["10"])
-        self.assertGreaterEqual(guard.j_calls, 3)
+        self.assertTrue(plan.dry_run)
+        self.assertEqual(plan.applied_deletions, [])
+        self.assertEqual(deleted, [])
+        self.assertEqual([c.item_id for c in plan.candidates], ["10", "11"])
 
         # Season planner fails closed on missing episode date OR in_progress in Stage 1/2
         eps = [

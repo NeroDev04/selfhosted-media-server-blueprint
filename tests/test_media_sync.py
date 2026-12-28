@@ -125,7 +125,9 @@ def _make_mock_handler(state: _MockStackState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, {"status": True})
             elif p == "/api/v1/request":
                 self._send_json(200, {"results": [{"id": 42, "status": 4}]})
-            elif p == "/api/exclusions":
+            elif p == "/api/rules":
+                self._send_json(200, [{"id": 1}])
+            elif p == "/api/rules/exclusion":
                 self._send_json(200, [])
             else:
                 self._send_json(404, {})
@@ -291,15 +293,17 @@ class MediaSyncSubsystemTests(unittest.TestCase):
             self.assertEqual(plan.protected_count, 3)
             self.assertTrue(plan.pause_downloader)
 
-            # Explicit triple opt-in allows deleting eligible item only (never protected/favorite)
+            # Legacy planner is strictly proposal-only in ALL settings (never executes delete_fn)
             s_opt = SyncSettings(dry_run=False, retention_delete_enabled=True, stage3_delete_favorites=False)
             plan_opt = plan_retention_actions(
                 items=items, active_sessions=sessions, exclusions=[], total_bytes=1000, used_bytes=980,
                 current_stage=0, settings=s_opt, guard=guard, now=now,
                 delete_fn=lambda c: deleted.append(c.item_id) or True, apply=True,
             )
-            self.assertFalse(plan_opt.dry_run)
-            self.assertEqual(deleted, ["4"])
+            self.assertTrue(plan_opt.dry_run)
+            self.assertEqual(plan_opt.applied_deletions, [])
+            self.assertEqual(deleted, [])
+            self.assertEqual([c.item_id for c in plan_opt.candidates], ["4"])
 
     def test_queue_throttle_tuning_diff_and_access_audit(self) -> None:
         self.assertEqual(compute_cpu_iowait((10, 0, 10, 80, 0), (20, 0, 20, 140, 20)), (20.0, 20.0))

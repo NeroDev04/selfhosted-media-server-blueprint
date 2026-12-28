@@ -23,7 +23,7 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 - **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **212/212** isolated unit/integration tests, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **217/217** isolated unit/integration tests, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 
@@ -116,9 +116,9 @@ Full module layout and source-level parity inventory: [ARCHITECTURE.md](ARCHITEC
 ## Previews & Screenshots
 
 > [!NOTE]
-> **Screenshot status (honest disclosure):** Web Control Panel PNG screenshots (`EN`/`DE`, `1280×800` & `390×844`, read-only & `--enable-apply`) are generated deterministically on **both native `amd64` and `arm64`** runners as 14-day CI artifacts by **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, pinned `playwright==1.66.1`, zero external requests, zero secrets). Below is a compact, synthetic Discord card preview rendered from the **real** Python embed payloads (`tests/render_card_previews.py`, local SVG placeholder only, `allowed_mentions: {"parse": []}`; default style `DISCORD_CARD_STYLE=modern`, optional plain `classic` — visual-only, never enables webhooks or posters); full 24-PNG Before/After and `modern`-vs.-`classic` comparisons are uploaded as the `discord-card-previews` CI artifact.
+> **Screenshot status (honest disclosure):** Web Control Panel PNG screenshots (`EN`/`DE`, `1280×800` & `390×844`, read-only & `--enable-apply`) are generated deterministically on **both native `amd64` and `arm64`** runners as 14-day CI artifacts by **[Visual Browser E2E](https://github.com/NeroDev04/selfhosted-media-server-blueprint/actions/workflows/e2e-visual-browser.yml)** (`tests/visual_browser_e2e.py`, pinned `playwright==1.66.1`, zero external requests, zero secrets). Below is a synthetic **composite cinema-hero banner** preview rendered from the **real** Python renderer (`scripts/toolkit/sync_banners.py` via `tests/render_banner_previews.py`, 100% original procedural poster/backdrop placeholders, `attachment://hero.png`, `allowed_mentions: {"parse": []}`). Optional pinned `pillow==13.0.0` (`MEDIA_SYNC_INSTALL_BANNERS=true` / `requirements-banners.txt`) is required only for `modern` PNG banners; `classic` and text-only modes remain pure stdlib-only. Full 24-PNG text-embed comparisons remain in the `discord-card-previews` CI artifact.
 
-![Synthetic Discord live, failed, unknown, and panorama card previews (EN)](docs/previews/discord-cards-en.png)
+![Synthetic Discord modern composite cinema-hero banner previews (EN)](docs/previews/discord-cards-en.png)
 
 To inspect or capture authentic, secret-free previews locally using synthetic fixtures:
 

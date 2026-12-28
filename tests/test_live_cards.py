@@ -30,12 +30,34 @@ class _MockDiscordState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.calls: list[tuple[str, str, dict]] = []
+        self.multipart_calls: list[tuple[str, str, dict, bytes]] = []
         self.redirect_hits: list[str] = []
         self.next_id = 100
         self.return_429_once = False
         self.return_404_on_patch = False
         self.return_503_once = False
         self.return_redirect_once = False
+        self.return_400_on_multipart_once = False
+
+
+def _parse_multipart_body(raw: bytes, ctype: str) -> tuple[dict, bytes]:
+    marker = "boundary="
+    if marker not in ctype:
+        return {}, b""
+    boundary = ctype.split(marker, 1)[1].split(";", 1)[0].strip().strip('"').encode("ascii")
+    payload: dict = {}
+    file_bytes = b""
+    for part in raw.split(b"--" + boundary):
+        if b"\r\n\r\n" not in part:
+            continue
+        hdr, body = part.split(b"\r\n\r\n", 1)
+        body = body.rstrip(b"\r\n")
+        hdr_s = hdr.decode("utf-8", errors="replace")
+        if 'name="payload_json"' in hdr_s:
+            payload = json.loads(body.decode("utf-8"))
+        elif 'name="files[0]"' in hdr_s:
+            file_bytes = body
+    return payload, file_bytes
 
 
 def _start_mock_discord(state: _MockDiscordState) -> tuple[ThreadingHTTPServer, str]:
@@ -43,11 +65,16 @@ def _start_mock_discord(state: _MockDiscordState) -> tuple[ThreadingHTTPServer, 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-        def _read_json(self) -> dict:
+        def _read_request_body(self) -> tuple[dict, bytes, bool]:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
-                return {}
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+                return {}, b"", False
+            raw = self.rfile.read(length)
+            ctype = str(self.headers.get("Content-Type") or "")
+            if "multipart/form-data" in ctype.lower():
+                pj, fb = _parse_multipart_body(raw, ctype)
+                return pj, fb, True
+            return json.loads(raw.decode("utf-8")), b"", False
 
         def _send_json(self, code: int, body: dict, headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(body).encode("utf-8")
@@ -66,7 +93,7 @@ def _start_mock_discord(state: _MockDiscordState) -> tuple[ThreadingHTTPServer, 
             self._send_json(200, {"ssrf": True})
 
         def do_POST(self) -> None:  # noqa: N802
-            payload = self._read_json()
+            payload, file_bytes, is_mp = self._read_request_body()
             if self.path.startswith("/ssrf-target"):
                 with state.lock:
                     state.redirect_hits.append(f"POST:{self.path}")
@@ -74,11 +101,17 @@ def _start_mock_discord(state: _MockDiscordState) -> tuple[ThreadingHTTPServer, 
                 return
             with state.lock:
                 state.calls.append(("POST", self.path, payload))
+                if is_mp:
+                    state.multipart_calls.append(("POST", self.path, payload, file_bytes))
                 if state.return_redirect_once:
                     state.return_redirect_once = False
                     self.send_response(302)
                     self.send_header("Location", "/ssrf-target")
                     self.end_headers()
+                    return
+                if is_mp and state.return_400_on_multipart_once:
+                    state.return_400_on_multipart_once = False
+                    self._send_json(400, {"message": "attachment rejected"})
                     return
                 if state.return_429_once:
                     state.return_429_once = False
@@ -93,9 +126,15 @@ def _start_mock_discord(state: _MockDiscordState) -> tuple[ThreadingHTTPServer, 
             self._send_json(200, {"id": mid})
 
         def do_PATCH(self) -> None:  # noqa: N802
-            payload = self._read_json()
+            payload, file_bytes, is_mp = self._read_request_body()
             with state.lock:
                 state.calls.append(("PATCH", self.path, payload))
+                if is_mp:
+                    state.multipart_calls.append(("PATCH", self.path, payload, file_bytes))
+                if is_mp and state.return_400_on_multipart_once:
+                    state.return_400_on_multipart_once = False
+                    self._send_json(400, {"message": "attachment rejected"})
+                    return
                 if state.return_404_on_patch:
                     state.return_404_on_patch = False
                     self._send_json(404, {"message": "unknown message"})
@@ -304,7 +343,7 @@ class TestLiveCards(unittest.TestCase):
         state = _MockDiscordState()
         srv, url = _start_mock_discord(state)
         try:
-            mgr = LiveCardManager(DiscordLiveTransport(url, allow_loopback_http=True), delete_on_complete=True, lang="de")
+            mgr = LiveCardManager(DiscordLiveTransport(url, allow_loopback_http=True), delete_on_complete=True, lang="de", banners_enabled=False)
             mgr.sync(slots_to_card_items({"slots": [{"nzo_id": "nf1", "filename": "Demo.Movie.2025.1080p", "percentage": "75", "status": "Downloading"}]}), now=10.0, apply_actions=True)
             r_fail = mgr.sync(
                 [],

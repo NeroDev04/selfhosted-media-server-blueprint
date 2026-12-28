@@ -30,6 +30,15 @@ import urllib.request
 
 from .http_client import sanitize_text
 from .media_titles import extract_canonical_title, normalize_title
+from .sync_banners import (
+    BANNER_FILENAME,
+    BANNER_MIME,
+    banner_static_fingerprint,
+    banners_available,
+    encode_multipart_payload,
+    fetch_safe_artwork_bytes,
+    render_media_banner,
+)
 from .sync_cards import (
     DEFAULT_DISCORD_CARD_STYLE,
     extract_quality_label,
@@ -404,9 +413,11 @@ def build_live_embed_payload(
     source: str = "media-sync",
     lang: str = "en",
     card_style: str = DEFAULT_DISCORD_CARD_STYLE,
+    has_banner: bool = False,
 ) -> dict[str, Any]:
     """Render a neutral, data-minimal, hierarchically structured Discord live card."""
     style = normalize_discord_card_style(card_style)
+    use_banner = bool(has_banner) and style == "modern"
     eff_lang = lang if lang in ("en", "de") else "en"
     pct = max(0.0, min(100.0, float(progress_pct)))
     stage_clean = sanitize_text(stage or "Downloading")[:48]
@@ -426,7 +437,33 @@ def build_live_embed_payload(
     hint_msg = _ACTION_HINTS.get(eff_lang, _ACTION_HINTS["en"]).get(stage_key, "")
     fields: list[dict[str, Any]] = []
 
-    if style == "modern":
+    if use_banner:
+        # Composite cinema banner carries poster, backdrop, eyebrow, title, quality pills, status dot & bar.
+        meta_parts: list[str] = []
+        if stage_key == "unknown":
+            meta_parts.append(f"**{pct_txt}** ({lbl_last})")
+        elif not (stage_key == "failed" and pct <= 0.0):
+            meta_parts.append(f"**{pct_txt}**")
+        if size_mb > 0:
+            meta_parts.append(format_size_mb(size_mb, lang=eff_lang))
+        if eta:
+            meta_parts.append(f"ETA {sanitize_text(eta)[:24]}")
+        desc_lines: list[str] = []
+        if meta_parts:
+            desc_lines.append("  ·  ".join(meta_parts))
+        if clean_detail:
+            desc_lines.append(f"> {clean_detail}")
+        if hint_msg:
+            fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
+
+        embed: dict[str, Any] = {
+            "color": palette.get(stage_key, palette["unknown"]),
+            "image": {"url": f"attachment://{BANNER_FILENAME}"},
+            "footer": {"text": footer_text[:100]},
+        }
+        if desc_lines:
+            embed["description"] = "\n".join(desc_lines)[:3800]
+    elif style == "modern":
         glyph = _STAGE_GLYPHS.get(stage_key, "●")
         eyebrows = _STAGE_EYEBROWS.get(eff_lang, _STAGE_EYEBROWS["en"])
         eyebrow = f"{glyph} {eyebrows.get(stage_key, 'LIVE')}"
@@ -490,7 +527,7 @@ def build_live_embed_payload(
 
     if fields:
         embed["fields"] = fields
-    safe_poster = validate_poster_url(
+    safe_poster = "" if use_banner else validate_poster_url(
         poster_url,
         allowed_hosts=allowed_poster_hosts,
         resolve_dns=resolve_poster_dns,
@@ -512,6 +549,7 @@ def build_panorama_embed_payload(
     source: str = "media-sync",
     lang: str = "en",
     card_style: str = DEFAULT_DISCORD_CARD_STYLE,
+    has_banner: bool = False,
     max_items: int = 8,
     poster_url: str = "",
     allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
@@ -520,6 +558,7 @@ def build_panorama_embed_payload(
 ) -> dict[str, Any]:
     """Render a compact multi-item Discord Panorama summary embed (read-only, data-minimal)."""
     style = normalize_discord_card_style(card_style)
+    use_banner = bool(has_banner) and style == "modern"
     palette = _STAGE_COLORS if style == "modern" else _CLASSIC_STAGE_COLORS
     bar_style = "slim" if style == "modern" else "block"
     sep = "  ·  " if style == "modern" else " · "
@@ -623,14 +662,17 @@ def build_panorama_embed_payload(
         description = "\n\n".join(blocks)
 
     embed: dict[str, Any] = {
-        "author": {"name": eyebrow[:256]},
-        "title": eff_title[:256],
         "description": description[:3800],
         "color": color,
         "footer": {"text": footer_text[:100]},
     }
+    if use_banner:
+        embed["image"] = {"url": f"attachment://{BANNER_FILENAME}"}
+    else:
+        embed["author"] = {"name": eyebrow[:256]}
+        embed["title"] = eff_title[:256]
 
-    safe_poster = validate_poster_url(
+    safe_poster = "" if use_banner else validate_poster_url(
         poster_url,
         allowed_hosts=allowed_poster_hosts,
         resolve_dns=resolve_poster_dns,
@@ -700,15 +742,20 @@ class DiscordLiveTransport:
         new_query = query if query else parsed.query
         return urllib.parse.urlunparse(parsed._replace(path=base_path, query=new_query))
 
-    def _request(self, method: str, url: str, payload: Optional[dict[str, Any]] = None) -> tuple[Optional[int], Any, str]:
+    def _request_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: Optional[bytes] = None,
+        content_type: str = "application/json",
+    ) -> tuple[Optional[int], Any, str]:
         if self._in_cooldown():
             return 429, None, "rate_limited"
         headers = {"User-Agent": f"{self.source}/1.0"}
-        data: Optional[bytes] = None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        if body is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 status = int(resp.status)
@@ -742,25 +789,101 @@ class DiscordLiveTransport:
             self._apply_error_backoff()
             return None, None, self._safe_err(type(exc).__name__)
 
-    def create_message(self, payload: dict[str, Any]) -> tuple[Optional[str], str]:
+    def _request(self, method: str, url: str, payload: Optional[dict[str, Any]] = None) -> tuple[Optional[int], Any, str]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        return self._request_raw(method, url, body=data, content_type="application/json")
+
+    def _send_with_optional_banner(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        image_bytes: Optional[bytes] = None,
+        image_alt: str = "",
+        keep_hero: bool = False,
+        clear_attachments: bool = False,
+    ) -> tuple[Optional[int], Any, str]:
+        embeds = payload.get("embeds")
+        if keep_hero and method == "PATCH" and isinstance(embeds, list) and embeds:
+            kept = {
+                **payload,
+                "embeds": [{**{k: v for k, v in embeds[0].items() if k != "thumbnail"}, "image": {"url": f"attachment://{BANNER_FILENAME}"}}],
+            }
+            return self._request(method, url, kept)
+        if image_bytes and isinstance(embeds, list) and embeds:
+            mp_payload = {
+                **payload,
+                "embeds": [{**{k: v for k, v in embeds[0].items() if k != "thumbnail"}, "image": {"url": f"attachment://{BANNER_FILENAME}"}}],
+                "attachments": [{"id": 0, "filename": BANNER_FILENAME, "description": sanitize_text(image_alt)[:1024]}],
+            }
+            body, ctype = encode_multipart_payload(
+                mp_payload,
+                filename=BANNER_FILENAME,
+                image_bytes=image_bytes,
+                mime=BANNER_MIME,
+            )
+            status, resp_body, err = self._request_raw(method, url, body=body, content_type=ctype)
+            if status not in (400, 413):
+                return status, resp_body, err
+            # Graceful single fallback to clean embed JSON if attachment is rejected.
+            fallback_emb = {k: v for k, v in embeds[0].items() if k != "image"}
+            fb_payload: dict[str, Any] = {**payload, "embeds": [fallback_emb]}
+            if method == "PATCH":
+                fb_payload["attachments"] = []
+            return self._request(method, url, fb_payload)
+        if clear_attachments and method == "PATCH":
+            payload = {**payload, "attachments": []}
+        return self._request(method, url, payload)
+
+    def create_message(
+        self,
+        payload: dict[str, Any],
+        *,
+        image_bytes: Optional[bytes] = None,
+        image_alt: str = "",
+    ) -> tuple[Optional[str], str]:
         valid, reason = self.is_valid()
         if not valid:
             return None, f"invalid_webhook:{reason}"
         url = self._url_with_query(query="wait=true")
-        status, body, err = self._request("POST", url, payload)
+        status, body, err = self._send_with_optional_banner(
+            "POST",
+            url,
+            payload,
+            image_bytes=image_bytes,
+            image_alt=image_alt,
+        )
         if status is not None and 200 <= status < 300 and isinstance(body, dict) and body.get("id"):
             return str(body["id"]), "created"
         if status is not None and 200 <= status < 300:
             return None, "created_no_id"
         return None, err
 
-    def edit_message(self, message_id: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    def edit_message(
+        self,
+        message_id: str,
+        payload: dict[str, Any],
+        *,
+        image_bytes: Optional[bytes] = None,
+        image_alt: str = "",
+        keep_hero: bool = False,
+        clear_attachments: bool = False,
+    ) -> tuple[bool, str]:
         valid, reason = self.is_valid()
         if not valid:
             return False, f"invalid_webhook:{reason}"
         safe_id = urllib.parse.quote(str(message_id), safe="")
         url = self._url_with_query(suffix=f"/messages/{safe_id}")
-        status, _, err = self._request("PATCH", url, payload)
+        status, _, err = self._send_with_optional_banner(
+            "PATCH",
+            url,
+            payload,
+            image_bytes=image_bytes,
+            image_alt=image_alt,
+            keep_hero=keep_hero,
+            clear_attachments=clear_attachments,
+        )
         if status is not None and 200 <= status < 300:
             return True, "edited"
         return False, err
@@ -813,7 +936,9 @@ def slots_to_card_items(
                 "size_mb": size_mb,
                 "eta": format_eta(slot.get("timeleft")),
                 "quality": extract_quality_label(raw_name),
+                "media_type": sanitize_text(slot.get("media_type") or "")[:16],
                 "poster_url": "" if minimize_data else str(slot.get("poster_url") or ""),
+                "backdrop_url": "" if minimize_data else str(slot.get("backdrop_url") or ""),
             }
         )
     return out
@@ -836,6 +961,8 @@ class LiveCardManager:
         source: str = "media-sync",
         lang: str = "en",
         card_style: str = DEFAULT_DISCORD_CARD_STYLE,
+        minimize_data: bool = True,
+        banners_enabled: Optional[bool] = None,
     ) -> None:
         self.transport = transport
         self.min_edit_sec = max(1.0, float(min_edit_sec))
@@ -848,7 +975,39 @@ class LiveCardManager:
         self.source = source
         self.lang = lang if lang in ("en", "de") else "en"
         self.card_style = normalize_discord_card_style(card_style)
+        self.minimize_data = bool(minimize_data)
+        want_banners = banners_available() if banners_enabled is None else bool(banners_enabled and banners_available())
+        self.banners_enabled = (self.card_style == "modern") and want_banners
         self._cards: dict[str, dict[str, Any]] = {}
+
+    def _resolve_artwork_bytes(self, item: dict[str, Any]) -> tuple[Optional[bytes], Optional[bytes]]:
+        poster_b = item.get("poster_bytes") if isinstance(item.get("poster_bytes"), (bytes, bytearray)) else None
+        backdrop_b = item.get("backdrop_bytes") if isinstance(item.get("backdrop_bytes"), (bytes, bytearray)) else None
+        p_out = bytes(poster_b) if poster_b else None
+        b_out = bytes(backdrop_b) if backdrop_b else None
+        if not self.minimize_data:
+            if p_out is None and item.get("poster_url"):
+                p_out = fetch_safe_artwork_bytes(
+                    str(item.get("poster_url") or ""),
+                    allowed_hosts=self.allowed_poster_hosts,
+                    resolve_dns=self.resolve_poster_dns,
+                    resolver_fn=self.poster_resolver_fn,
+                )
+            if b_out is None and item.get("backdrop_url"):
+                b_out = fetch_safe_artwork_bytes(
+                    str(item.get("backdrop_url") or ""),
+                    allowed_hosts=self.allowed_poster_hosts,
+                    resolve_dns=self.resolve_poster_dns,
+                    resolver_fn=self.poster_resolver_fn,
+                )
+        return p_out, b_out
+
+    def _banner_alt(self, title: str, stage: str, pct: float, quality: str) -> str:
+        st_disp = _localize_stage(stage, self.lang)
+        parts = [sanitize_text(title)[:80], st_disp, _format_pct(pct, self.lang)]
+        if quality:
+            parts.append(sanitize_text(quality)[:48])
+        return " — ".join(p for p in parts if p)[:1024]
 
     def load(self, data: Any) -> None:
         if isinstance(data, dict):
@@ -897,13 +1056,35 @@ class LiveCardManager:
             active_keys.add(key)
             stage = sanitize_text(item.get("stage") or "Downloading")
             item_pct = float(item.get("progress_pct") or 0.0)
+            item_title = str(item.get("title") or "Download")
+            item_quality = str(item.get("quality") or "")
+            item_mtype = str(item.get("media_type") or "")
+            poster_b: Optional[bytes] = None
+            backdrop_b: Optional[bytes] = None
+            b_fp = ""
+            use_banner = self.banners_enabled
+            if use_banner:
+                poster_b, backdrop_b = self._resolve_artwork_bytes(item) if apply_actions else (
+                    bytes(item["poster_bytes"]) if isinstance(item.get("poster_bytes"), (bytes, bytearray)) else None,
+                    bytes(item["backdrop_bytes"]) if isinstance(item.get("backdrop_bytes"), (bytes, bytearray)) else None,
+                )
+                b_fp = banner_static_fingerprint(
+                    title=item_title,
+                    stage=stage,
+                    progress_pct=item_pct,
+                    quality=item_quality,
+                    media_type=item_mtype,
+                    lang=self.lang,
+                    poster_bytes=poster_b,
+                    backdrop_bytes=backdrop_b,
+                )
             payload = build_live_embed_payload(
-                title=str(item.get("title") or "Download"),
+                title=item_title,
                 stage=stage,
                 progress_pct=item_pct,
                 size_mb=float(item.get("size_mb") or 0.0),
                 eta=str(item.get("eta") or ""),
-                quality=str(item.get("quality") or ""),
+                quality=item_quality,
                 detail=str(item.get("detail") or ""),
                 poster_url=str(item.get("poster_url") or ""),
                 allowed_poster_hosts=self.allowed_poster_hosts,
@@ -912,8 +1093,9 @@ class LiveCardManager:
                 source=self.source,
                 lang=self.lang,
                 card_style=self.card_style,
+                has_banner=use_banner,
             )
-            fp = _payload_fingerprint(payload)
+            fp = _payload_fingerprint({**payload, "_bfp": b_fp}) if use_banner else _payload_fingerprint(payload)
             entry = self._cards.get(key)
 
             if entry is None or not entry.get("message_id"):
@@ -923,15 +1105,55 @@ class LiveCardManager:
                 creates_this_cycle += 1
                 summary["actions"].append({"key": key, "op": "create", "stage": stage})
                 if apply_actions:
-                    msg_id, status = self.transport.create_message(payload)
+                    hero_png = (
+                        render_media_banner(
+                            title=item_title,
+                            stage=stage,
+                            progress_pct=item_pct,
+                            quality=item_quality,
+                            media_type=item_mtype,
+                            lang=self.lang,
+                            poster_bytes=poster_b,
+                            backdrop_bytes=backdrop_b,
+                        )
+                        if use_banner
+                        else None
+                    )
+                    if use_banner and hero_png is None:
+                        payload = build_live_embed_payload(
+                            title=item_title,
+                            stage=stage,
+                            progress_pct=item_pct,
+                            size_mb=float(item.get("size_mb") or 0.0),
+                            eta=str(item.get("eta") or ""),
+                            quality=item_quality,
+                            detail=str(item.get("detail") or ""),
+                            poster_url=str(item.get("poster_url") or ""),
+                            allowed_poster_hosts=self.allowed_poster_hosts,
+                            resolve_poster_dns=self.resolve_poster_dns,
+                            poster_resolver_fn=self.poster_resolver_fn,
+                            source=self.source,
+                            lang=self.lang,
+                            card_style=self.card_style,
+                            has_banner=False,
+                        )
+                    msg_id, status = self.transport.create_message(
+                        payload,
+                        image_bytes=hero_png,
+                        image_alt=self._banner_alt(item_title, stage, item_pct, item_quality) if hero_png else "",
+                    )
                     if msg_id:
                         self._cards[key] = {
                             "message_id": msg_id,
                             "fingerprint": fp,
+                            "banner_fp": b_fp if hero_png else "",
+                            "has_banner": bool(hero_png),
                             "stage": stage.lower(),
                             "last_pct": item_pct,
                             "updated_at": now,
-                            "title": sanitize_text(item.get("title") or "")[:120],
+                            "title": sanitize_text(item_title)[:120],
+                            "quality": sanitize_text(item_quality)[:64],
+                            "media_type": sanitize_text(item_mtype)[:16],
                         }
                     else:
                         summary["errors"].append(f"create:{key}:{status}")
@@ -950,9 +1172,58 @@ class LiveCardManager:
 
             summary["actions"].append({"key": key, "op": "edit", "stage": stage})
             if apply_actions:
-                ok, status = self.transport.edit_message(str(entry["message_id"]), payload)
+                keep_hero = bool(use_banner and entry.get("has_banner") and entry.get("banner_fp") == b_fp)
+                hero_png = None
+                if use_banner and not keep_hero:
+                    hero_png = render_media_banner(
+                        title=item_title,
+                        stage=stage,
+                        progress_pct=item_pct,
+                        quality=item_quality,
+                        media_type=item_mtype,
+                        lang=self.lang,
+                        poster_bytes=poster_b,
+                        backdrop_bytes=backdrop_b,
+                    )
+                if use_banner and not keep_hero and hero_png is None:
+                    payload = build_live_embed_payload(
+                        title=item_title,
+                        stage=stage,
+                        progress_pct=item_pct,
+                        size_mb=float(item.get("size_mb") or 0.0),
+                        eta=str(item.get("eta") or ""),
+                        quality=item_quality,
+                        detail=str(item.get("detail") or ""),
+                        poster_url=str(item.get("poster_url") or ""),
+                        allowed_poster_hosts=self.allowed_poster_hosts,
+                        resolve_poster_dns=self.resolve_poster_dns,
+                        poster_resolver_fn=self.poster_resolver_fn,
+                        source=self.source,
+                        lang=self.lang,
+                        card_style=self.card_style,
+                        has_banner=False,
+                    )
+                ok, status = self.transport.edit_message(
+                    str(entry["message_id"]),
+                    payload,
+                    image_bytes=hero_png,
+                    image_alt=self._banner_alt(item_title, stage, item_pct, item_quality) if hero_png else "",
+                    keep_hero=keep_hero,
+                    clear_attachments=(not use_banner and bool(entry.get("has_banner"))),
+                )
                 if ok:
-                    entry.update({"fingerprint": fp, "stage": stage.lower(), "last_pct": item_pct, "updated_at": now})
+                    entry.update(
+                        {
+                            "fingerprint": fp,
+                            "banner_fp": b_fp if (hero_png or keep_hero) else "",
+                            "has_banner": bool(hero_png or keep_hero),
+                            "stage": stage.lower(),
+                            "last_pct": item_pct,
+                            "updated_at": now,
+                            "quality": sanitize_text(item_quality)[:64],
+                            "media_type": sanitize_text(item_mtype)[:16],
+                        }
+                    )
                 elif status == "http_404":
                     entry.pop("message_id", None)
                     summary["errors"].append(f"edit:{key}:http_404_cleared")
@@ -993,23 +1264,59 @@ class LiveCardManager:
 
             if str(entry.get("stage") or "").lower() == term_key:
                 continue
+            term_title = str(entry.get("title") or key)
+            term_quality = str(entry.get("quality") or "")
+            term_mtype = str(entry.get("media_type") or "")
+            term_hero = (
+                render_media_banner(
+                    title=term_title,
+                    stage=term_stage,
+                    progress_pct=term_pct,
+                    quality=term_quality,
+                    media_type=term_mtype,
+                    lang=self.lang,
+                )
+                if (apply_actions and self.banners_enabled)
+                else None
+            )
             final_payload = build_live_embed_payload(
-                title=str(entry.get("title") or key),
+                title=term_title,
                 stage=term_stage,
                 progress_pct=term_pct,
                 detail=term_detail,
                 source=self.source,
                 lang=self.lang,
                 card_style=self.card_style,
+                has_banner=bool(term_hero),
             )
             op_name = "complete" if term_key == "completed" else term_key
             summary["actions"].append({"key": key, "op": op_name, "stage": term_stage})
             if apply_actions and msg_id:
-                ok, status = self.transport.edit_message(msg_id, final_payload)
+                ok, status = self.transport.edit_message(
+                    msg_id,
+                    final_payload,
+                    image_bytes=term_hero,
+                    image_alt=self._banner_alt(term_title, term_stage, term_pct, term_quality) if term_hero else "",
+                    clear_attachments=(not bool(term_hero) and bool(entry.get("has_banner"))),
+                )
                 if ok:
+                    term_bfp = (
+                        banner_static_fingerprint(
+                            title=term_title,
+                            stage=term_stage,
+                            progress_pct=term_pct,
+                            quality=term_quality,
+                            media_type=term_mtype,
+                            lang=self.lang,
+                        )
+                        if term_hero
+                        else ""
+                    )
                     entry.update(
                         {
-                            "fingerprint": _payload_fingerprint(final_payload),
+                            "fingerprint": _payload_fingerprint({**final_payload, "_bfp": term_bfp}) if term_hero else _payload_fingerprint(final_payload),
+                            "banner_fp": term_bfp,
+                            "has_banner": bool(term_hero),
                             "stage": term_key,
                             "last_pct": term_pct,
                             "updated_at": now,

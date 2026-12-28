@@ -1,0 +1,6 @@
+# Isolated optional dependency strictly for composite cinema-hero PNG banners
+# (DISCORD_CARD_STYLE=modern with MEDIA_SYNC_INSTALL_BANNERS=true).
+# Classic/text-only mode and the rest of the Blueprint runtime remain 100% Python stdlib-only.
+# Verified native cp312 wheels on PyPI for both amd64 (x86_64) and arm64 (aarch64)
+# across manylinux_2_27/2_28 and musllinux_1_2.
+pillow==13.0.0

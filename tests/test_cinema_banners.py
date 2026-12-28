@@ -144,8 +144,11 @@ class TestCinemaBanners(unittest.TestCase):
                 "stage": "Downloading",
                 "progress_pct": 64.0,
                 "size_mb": 2048.0,
+                "mbleft": 737.28,
+                "speed_kbs": 25088.0,
                 "eta": "0:12:30",
                 "quality": "1080p / HEVC",
+                "media_type": "movie",
                 "poster_bytes": poster,
                 "backdrop_bytes": backdrop,
             }
@@ -157,37 +160,49 @@ class TestCinemaBanners(unittest.TestCase):
             self.assertIn("wait=true", path)
             self.assertEqual(fb[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(pj["allowed_mentions"], {"parse": []})
-            self.assertEqual(pj["embeds"][0]["image"]["url"], f"attachment://{BANNER_FILENAME}")
-            self.assertNotIn("thumbnail", pj["embeds"][0])
-            self.assertNotIn("author", pj["embeds"][0])
-            # Dynamic stage, native slim progress bar, %, size, ETA stay in Discord Markdown!
-            self.assertIn("Download läuft", pj["embeds"][0]["description"])
-            self.assertIn("▰", pj["embeds"][0]["description"])
-            self.assertIn("64 %", pj["embeds"][0]["description"])
-            self.assertIn("2,00 GiB", pj["embeds"][0]["description"])
+            emb1 = pj["embeds"][0]
+            # Exact original order: author -> title -> description -> inline metrics -> bottom image -> footer
+            self.assertEqual(emb1["author"]["name"], "media-sync  ·  Download läuft")
+            self.assertEqual(emb1["title"], "Example Documentary (2025)")
+            self.assertEqual(emb1["image"]["url"], f"attachment://{BANNER_FILENAME}")
+            self.assertNotIn("thumbnail", emb1)
+            self.assertIn("Film  ·  1080p  ·  HEVC", emb1["description"])
+            self.assertIn("\n\n**64 %**\n", emb1["description"])
+            self.assertIn("▰" * 10 + "▱" * 6, emb1["description"])
+            self.assertNotIn("`", emb1["description"])
+            self.assertEqual(
+                [(f["name"], f["inline"]) for f in emb1["fields"]],
+                [("Download", True), ("Tempo", True), ("Restzeit", True)],
+            )
+            self.assertIn("1,28 / 2,00 GiB", emb1["fields"][0]["value"])
+            self.assertEqual(emb1["fields"][1]["value"], "24,5 MiB/s")
+            self.assertEqual(emb1["fields"][2]["value"], "0:12:30")
             self.assertEqual(pj["attachments"][0]["filename"], BANNER_FILENAME)
             self.assertIn("Example Documentary", pj["attachments"][0]["description"])
 
-            # Pure progress + ETA edit -> keep_hero JSON PATCH (ZERO PNG re-render / re-upload!)
-            item1_prog = {**item1, "progress_pct": 82.0, "eta": "0:06:15"}
+            # Pure progress + speed + ETA edit -> keep_hero JSON PATCH (ZERO PNG re-render / re-upload!)
+            item1_prog = {**item1, "progress_pct": 82.0, "mbleft": 368.64, "speed_kbs": 31744.0, "eta": "0:06:15"}
             with mock.patch("toolkit.sync_live_cards.render_media_banner") as render_spy:
                 r2 = mgr.sync([item1_prog], now=120.0, apply_actions=True)
                 self.assertEqual(render_spy.call_count, 0)
             self.assertEqual(r2["actions"][0]["op"], "edit")
             self.assertEqual(len(state.multipart_calls), 1)
             self.assertEqual(state.calls[-1][0], "PATCH")
-            self.assertEqual(state.calls[-1][2]["embeds"][0]["image"]["url"], f"attachment://{BANNER_FILENAME}")
-            self.assertIn("82 %", state.calls[-1][2]["embeds"][0]["description"])
-            self.assertIn("0:06:15", state.calls[-1][2]["embeds"][0]["description"])
+            emb2 = state.calls[-1][2]["embeds"][0]
+            self.assertEqual(emb2["image"]["url"], f"attachment://{BANNER_FILENAME}")
+            self.assertIn("**82 %**", emb2["description"])
+            self.assertIn("1,64 / 2,00 GiB", emb2["fields"][0]["value"])
+            self.assertEqual(emb2["fields"][1]["value"], "31,0 MiB/s")
+            self.assertEqual(emb2["fields"][2]["value"], "0:06:15")
 
             # Stage change Downloading -> Importing -> STILL keep_hero JSON PATCH (static banner unchanged!)
-            item1_imp = {**item1_prog, "stage": "Importing", "progress_pct": 100.0}
+            item1_imp = {**item1_prog, "stage": "Importing", "progress_pct": 100.0, "mbleft": 0.0, "speed_kbs": 0.0, "eta": ""}
             with mock.patch("toolkit.sync_live_cards.render_media_banner") as render_spy:
                 r3 = mgr.sync([item1_imp], now=135.0, apply_actions=True)
                 self.assertEqual(render_spy.call_count, 0)
             self.assertEqual(r3["actions"][0]["op"], "edit")
             self.assertEqual(len(state.multipart_calls), 1)
-            self.assertIn("Import läuft", state.calls[-1][2]["embeds"][0]["description"])
+            self.assertEqual(state.calls[-1][2]["embeds"][0]["author"]["name"], "media-sync  ·  Import läuft")
 
             # Static metadata change (quality 1080p -> 2160p) -> fresh multipart PATCH replaces hero.png!
             item1_4k = {**item1_imp, "quality": "2160p / HDR / HEVC"}
@@ -283,6 +298,15 @@ class TestCinemaBanners(unittest.TestCase):
         self.assertNotIn("title", pano)
         self.assertNotIn("author", pano)
         self.assertNotIn("thumbnail", pano)
+
+        # Original "Title · Staffel N" split parity + single dot-joined quality pill
+        from toolkit.sync_banners import _parse_title_and_subtitle, _quality_pills
+
+        self.assertEqual(
+            _parse_title_and_subtitle("Alpine Archive · Staffel 7", "tv", "de"),
+            ("tv", "Alpine Archive", "Staffel 7"),
+        )
+        self.assertEqual(_quality_pills("1080p / H.264"), ["1080p · H.264"])
 
         # has_banner=True in classic is ignored safely
         live_cls = build_live_embed_payload(title="X", stage="Downloading", progress_pct=50.0, card_style="classic", has_banner=True)["embeds"][0]

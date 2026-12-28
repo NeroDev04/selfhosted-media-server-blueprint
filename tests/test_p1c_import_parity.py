@@ -21,6 +21,8 @@ from toolkit.sync_config import SyncSettings  # noqa: E402
 from toolkit.sync_media_ops import ImportClaimTracker, has_fatal_import_rejection  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
     INTEGRITY_BLOCKED_MARKER,
+    _build_import_file_metadata,
+    _default_quality_for_hint,
     _is_integrity_blocked,
     _rejection_text,
     run_auto_import_task,
@@ -580,6 +582,62 @@ class TestP1CImportParity(unittest.TestCase):
             ok, reason = media_check.validate_video_file(sample_mkv, media_type="tv", expected_runtime_min=27, require_ffprobe=True)
             self.assertFalse(ok)
             self.assertIn("truncated_duration", reason)
+
+    def test_quality_fallback_prefers_filename_over_parent_and_guards_ambiguity(self) -> None:
+        # Filename resolution wins over conflicting parent folder
+        self.assertEqual(
+            _default_quality_for_hint("/dl/tv/Show.1080p.Pack/S00E00.2160p.WEB-DL.mkv")["quality"]["name"],
+            "WEBDL-2160p",
+        )
+        self.assertEqual(
+            _default_quality_for_hint("/dl/tv/Show.2160p.Pack/S01E01.1080p.BluRay.mkv")["quality"]["name"],
+            "Bluray-1080p",
+        )
+        # Parent path fallback applies only when filename has no resolution token
+        self.assertEqual(
+            _default_quality_for_hint("/dl/tv/Show.2160p.Pack/S01E02.mkv")["quality"]["name"],
+            "WEBDL-2160p",
+        )
+        self.assertEqual(
+            _default_quality_for_hint("/dl/tv/Show.4K.Pack/S01E02.mkv")["quality"]["name"],
+            "WEBDL-2160p",
+        )
+        self.assertEqual(
+            _default_quality_for_hint("/dl/tv/Show.1080p.Pack/S01E02.mkv")["quality"]["name"],
+            "Bluray-1080p",
+        )
+        # Unlabelled or ambiguous filename/parent returns {} (never guesses or falls back past ambiguity)
+        self.assertEqual(_default_quality_for_hint("/dl/tv/Show.Pack/S01E02.mkv"), {})
+        self.assertEqual(_default_quality_for_hint("/dl/tv/Show.1080p.2160p.Pack/S01E02.mkv"), {})
+        self.assertEqual(_default_quality_for_hint("/dl/tv/Show.1080p.Pack/S01E02.1080p.2160p.mkv"), {})
+        self.assertEqual(_default_quality_for_hint("/dl/tv/Show.Pack/S01E02.4kb.mkv"), {})
+
+        # Explicit API quality is always preserved verbatim
+        explicit_q = {"quality": {"id": 9, "name": "HDTV-720p", "source": "tv", "resolution": 720}}
+        built = _build_import_file_metadata(
+            {"path": "/dl/tv/Show.1080p.Pack/S00E00.2160p.WEB-DL.mkv", "quality": explicit_q, "languages": []},
+            hint="/dl/tv/Show.1080p.Pack/S00E00.2160p.WEB-DL.mkv",
+            folder_name="Show.1080p.Pack",
+        )
+        self.assertEqual(built["quality"], explicit_q)
+
+        # End-to-end orphan import payload emits WEBDL-2160p for S00E00.2160p inside 1080p folder
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "complete"
+            pack = base / "tv" / "Harbor.Show.1080p"
+            pack.mkdir(parents=True)
+            sp = pack / "Harbor.Show.S00E00.2160p.WEB-DL.mkv"
+            sp.write_bytes(b"v" * 1024)
+            cli = _ImportStub(
+                cands=[{"path": str(sp), "size": 200 * 1024**2, "rejections": []}],
+                episodes=[{"id": 900, "seasonNumber": 0, "episodeNumber": 0}],
+            )
+            res = run_orphan_alias_import_task(
+                app_name="sonarr", client=cli, library_items=[{"id": 1, "title": "Harbor Show"}],
+                active_titles=set(), downloads_dir=str(base), mount_ok=True, now=10**10, settle_sec=0.0, min_size_mb=1.0, apply_actions=True,
+            )
+            self.assertEqual(len(res["applied"]), 1)
+            self.assertEqual(cli.commands[0]["files"][0]["quality"]["quality"]["name"], "WEBDL-2160p")
 
 
 if __name__ == "__main__":

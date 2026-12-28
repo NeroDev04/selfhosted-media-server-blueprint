@@ -2327,6 +2327,28 @@ def _check_cleanup_guard(guard: Any, label: str, result: dict[str, Any]) -> bool
     return True
 
 
+ZOMBIE_ELIGIBLE_SAB_STATUSES: frozenset[str] = frozenset({"queued", "paused"})
+
+
+def _parse_sab_zombie_slot(slot: dict[str, Any]) -> Optional[tuple[str, str, str, str]]:
+    """Extract strictly typed (nzo_id, filename, status_lower, storage) or None if malformed."""
+    raw_nzo = slot.get("nzo_id")
+    raw_fn = slot.get("filename")
+    raw_st = slot.get("status")
+    raw_storage = slot.get("storage")
+    if not isinstance(raw_nzo, str) or not isinstance(raw_fn, str) or not isinstance(raw_st, str):
+        return None
+    if raw_storage is not None and not isinstance(raw_storage, str):
+        return None
+    nzo = raw_nzo.strip()
+    filename = raw_fn.strip()
+    status = raw_st.strip().lower()
+    storage_path = raw_storage.strip() if isinstance(raw_storage, str) else ""
+    if not nzo or not filename or not status:
+        return None
+    return nzo, filename, status, storage_path
+
+
 def _delete_zombie_sab_slots(
     *,
     sab: Any,
@@ -2343,7 +2365,14 @@ def _delete_zombie_sab_slots(
         Callable[[], tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]]
     ] = None,
 ) -> bool:
-    """Remove clearly unlinked SAB queue entries (always del_files=False); returns False on JIT abort."""
+    """Remove clearly unlinked idle SAB queue entries (always del_files=False); returns False on JIT abort.
+
+    Only slots whose lowercased status is in ``ZOMBIE_ELIGIBLE_SAB_STATUSES`` (``queued``, ``paused``)
+    are eligible; active transfer, processing, unknown, and malformed statuses fail closed.
+    Note: SABnzbd ``mode=queue`` exposes no per-slot provenance flag, so manual unlinked ``queued``/``paused``
+    slots without a matching library/queue title or ``downloadId`` can only be distinguished by this allowlist,
+    unchanged JIT state (``fresh_st == status``), and the obfuscated 1-cycle grace period.
+    """
     if not getattr(sab, "configured", False) or sab_slots is None:
         return True
     if not isinstance(sab_slots, list) or any(not isinstance(s, dict) for s in sab_slots):
@@ -2355,23 +2384,41 @@ def _delete_zombie_sab_slots(
         if isinstance(item, dict):
             valid_titles.update(series_aliases(item))
     active_ids_norm = {str(x).strip().lower() for x in active_download_ids if str(x or "").strip()}
+    nzo_counts: dict[str, int] = {}
+    valid_current_nzos: set[str] = set()
+    for s in sab_slots:
+        raw_nzo = s.get("nzo_id")
+        if isinstance(raw_nzo, str) and raw_nzo.strip():
+            clean_nzo = raw_nzo.strip()
+            valid_current_nzos.add(clean_nzo)
+            key = clean_nzo.lower()
+            nzo_counts[key] = nzo_counts.get(key, 0) + 1
+
     # Keep dry-run completely traceless: never mutate caller's seen set unless applying.
     seen = seen_obfuscated_zombies if (apply_actions and seen_obfuscated_zombies is not None) else set(seen_obfuscated_zombies or ())
     if apply_actions:
-        current_nzos = {str(s["nzo_id"]).strip() for s in sab_slots if str(s.get("nzo_id") or "").strip()}
-        seen.intersection_update(current_nzos)
+        seen.intersection_update(valid_current_nzos)
 
     for slot in sab_slots:
-        nzo = str(slot.get("nzo_id") or "").strip()
-        filename = str(slot.get("filename") or "").strip()
-        status = str(slot.get("status") or "").strip().lower()
-        if not nzo or not filename or not status:
+        parsed = _parse_sab_zombie_slot(slot)
+        if parsed is None:
+            raw_nzo = slot.get("nzo_id")
+            if apply_actions and isinstance(raw_nzo, str) and raw_nzo.strip():
+                seen.discard(raw_nzo.strip())
             continue
-        if nzo.lower() in active_ids_norm or is_sab_processing_status(status):
+        nzo, filename, status, storage_path = parsed
+        if nzo_counts.get(nzo.lower(), 0) != 1:
             if apply_actions:
                 seen.discard(nzo)
             continue
-        storage_path = str(slot.get("storage") or "").strip()
+        if (
+            nzo.lower() in active_ids_norm
+            or status not in ZOMBIE_ELIGIBLE_SAB_STATUSES
+            or is_sab_processing_status(status)
+        ):
+            if apply_actions:
+                seen.discard(nzo)
+            continue
         if storage_path and _is_integrity_blocked(storage_path):
             if apply_actions:
                 seen.discard(nzo)
@@ -2399,31 +2446,38 @@ def _delete_zombie_sab_slots(
                     not isinstance(fresh_slots, list)
                     or any(not isinstance(s, dict) for s in fresh_slots)
                     or fresh_ids is None
+                    or fresh_titles is None
                 ):
                     result["errors"].append(f"jit_queue_failed:sab_zombie:{nzo}")
                     result["blocked"] = True
                     result["ok"] = False
                     return False
                 fresh_ids_norm = {str(x).strip().lower() for x in fresh_ids if str(x or "").strip()}
-                fresh_slot = next(
-                    (s for s in fresh_slots if str(s.get("nzo_id") or "").strip() == nzo),
-                    None,
-                )
-                if fresh_slot is None:
+                fresh_matches = [
+                    s for s in fresh_slots
+                    if isinstance(s.get("nzo_id"), str) and s["nzo_id"].strip().lower() == nzo.lower()
+                ]
+                if len(fresh_matches) != 1:
+                    seen.discard(nzo)
                     continue
-                fresh_fn = str(fresh_slot.get("filename") or "").strip()
-                fresh_st = str(fresh_slot.get("status") or "").strip().lower()
-                fresh_storage = str(fresh_slot.get("storage") or "").strip()
+                fresh_parsed = _parse_sab_zombie_slot(fresh_matches[0])
+                if fresh_parsed is None:
+                    seen.discard(nzo)
+                    continue
+                fresh_nzo, fresh_fn, fresh_st, fresh_storage = fresh_parsed
                 if (
-                    not fresh_fn
-                    or not fresh_st
+                    fresh_nzo != nzo
                     or fresh_fn != filename
+                    or fresh_st != status
+                    or fresh_storage != storage_path
+                    or fresh_st not in ZOMBIE_ELIGIBLE_SAB_STATUSES
                     or nzo.lower() in fresh_ids_norm
                     or is_sab_processing_status(fresh_st)
                     or (fresh_storage and _is_integrity_blocked(fresh_storage))
                     or any(matches_title(t, fresh_fn) for t in valid_titles)
                     or (fresh_titles and _matches_any_title(fresh_fn, fresh_titles))
                 ):
+                    seen.discard(nzo)
                     continue
             if sab.delete_queue_item(nzo, del_files=False):
                 seen.discard(nzo)

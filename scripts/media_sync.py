@@ -283,6 +283,7 @@ class MediaSyncRuntime:
         self._force_import_in_flight: dict[str, dict[str, Any]] = {}
         self._force_import_first_seen: dict[str, float] = {}
         self._orphan_recent_imports: dict[str, float] = {}
+        self._seen_obfuscated_zombies: set[str] = set()
         self._backlog_fresh_state: dict[str, float] = {}
         self._backlog_discovery: dict[str, Any] = {
             "timestamp": None,
@@ -341,6 +342,8 @@ class MediaSyncRuntime:
             self._missing_tracker.load(raw["missing_items"])
         if isinstance(raw.get("unfound_alerted"), list):
             self._unfound_alerted = {str(x) for x in raw["unfound_alerted"]}
+        if isinstance(raw.get("seen_obfuscated_zombies"), list):
+            self._seen_obfuscated_zombies = {str(x).strip() for x in raw["seen_obfuscated_zombies"] if str(x or "").strip()}
         if isinstance(raw.get("backlog_fresh_state"), dict):
             self._backlog_fresh_state = {
                 str(k): float(v)
@@ -416,6 +419,7 @@ class MediaSyncRuntime:
             "deletion_plan_seen": self._deletion_plan_seen,
             "missing_items": self._missing_tracker.export(),
             "unfound_alerted": sorted(self._unfound_alerted),
+            "seen_obfuscated_zombies": sorted(self._seen_obfuscated_zombies),
             "backlog_fresh_state": dict(self._backlog_fresh_state),
             "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
@@ -1626,36 +1630,74 @@ class MediaSyncRuntime:
 
         if self.s.enable_usenet_cleanup and cleanup_due:
             try:
-                active_titles: Optional[set[str]] = set()
-                active_paths: set[str] = set()
-                queues_ok = True
-                if self.sab.configured:
-                    if sab_queue is None:
-                        queues_ok = False
-                    else:
-                        for slot in sab_queue.get("slots") or []:
-                            if not isinstance(slot, dict):
-                                continue
-                            if slot.get("filename"):
-                                active_titles.add(str(slot["filename"]))
-                            if slot.get("storage"):
-                                active_paths.add(str(slot["storage"]))
-                for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
-                    if not client.configured:
-                        continue
-                    recs = arr_queues.get(app_name)
-                    if recs is None:
-                        queues_ok = False
-                    else:
-                        for rec in recs:
-                            if not isinstance(rec, dict):
-                                continue
-                            if rec.get("title"):
-                                active_titles.add(str(rec["title"]))
-                            if rec.get("outputPath"):
-                                active_paths.add(str(rec["outputPath"]))
+                def _collect_cleanup_queues(
+                    sab_q: Optional[dict[str, Any]],
+                    a_queues: dict[str, Optional[list[dict[str, Any]]]],
+                ) -> tuple[bool, set[str], set[str], set[str], set[str], Optional[list[dict[str, Any]]]]:
+                    titles: set[str] = set()
+                    arr_titles: set[str] = set()
+                    paths: set[str] = set()
+                    dl_ids: set[str] = set()
+                    slots_out: Optional[list[dict[str, Any]]] = None
+                    ok = True
+                    if self.sab.configured:
+                        if not isinstance(sab_q, dict) or not isinstance(sab_q.get("slots"), list):
+                            ok = False
+                        elif any(not isinstance(s, dict) for s in sab_q["slots"]):
+                            ok = False
+                        else:
+                            slots_out = list(sab_q["slots"])
+                            for slot in slots_out:
+                                if slot.get("filename"):
+                                    titles.add(str(slot["filename"]))
+                                if slot.get("storage"):
+                                    paths.add(str(slot["storage"]))
+                    for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                        if not client.configured:
+                            continue
+                        recs = a_queues.get(app_name)
+                        if not isinstance(recs, list) or any(not isinstance(r, dict) for r in recs):
+                            ok = False
+                        else:
+                            for rec in recs:
+                                if rec.get("title"):
+                                    t = str(rec["title"])
+                                    titles.add(t)
+                                    arr_titles.add(t)
+                                if rec.get("outputPath"):
+                                    paths.add(str(rec["outputPath"]))
+                                if rec.get("downloadId"):
+                                    dl_ids.add(str(rec["downloadId"]).strip().lower())
+                    return ok, titles, arr_titles, paths, dl_ids, slots_out
+
+                def _refresh_cleanup_queues() -> tuple[bool, set[str], set[str], set[str], set[str], Optional[list[dict[str, Any]]]]:
+                    f_sab = self.sab.queue() if self.sab.configured else None
+                    f_arr: dict[str, Optional[list[dict[str, Any]]]] = {}
+                    for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                        if client.configured:
+                            f_arr[app_name] = client.queue()
+                    return _collect_cleanup_queues(f_sab, f_arr)
+
+                def _refresh_active_refs() -> tuple[Optional[set[str]], Optional[set[str]]]:
+                    f_ok, f_titles, _f_arr_titles, f_paths, _f_ids, _f_slots = _refresh_cleanup_queues()
+                    return (f_titles, f_paths) if f_ok else (None, None)
+
+                def _refresh_zombie_ctx() -> tuple[Optional[list[dict[str, Any]]], Optional[set[str]], Optional[set[str]]]:
+                    f_ok, _f_titles, f_arr_titles, _f_paths, f_ids, f_slots = _refresh_cleanup_queues()
+                    return (f_slots, f_ids, f_arr_titles) if (f_ok and f_slots is not None) else (None, None, None)
+
+                queues_ok, active_titles, arr_active_titles, active_paths, active_dl_ids, uc_sab_slots = _collect_cleanup_queues(sab_queue, arr_queues)
                 uc_movies = self.radarr.library("/api/v3/movie") if (queues_ok and self.radarr.configured) else None
                 uc_series = self.sonarr.library("/api/v3/series") if (queues_ok and self.sonarr.configured) else None
+                zombie_ready = bool(
+                    queues_ok
+                    and self.sab.configured
+                    and self.radarr.configured
+                    and self.sonarr.configured
+                    and isinstance(uc_sab_slots, list)
+                    and isinstance(uc_movies, list)
+                    and isinstance(uc_series, list)
+                )
                 summary["tasks"]["usenet_cleanup"] = run_usenet_cleanup_task(
                     downloads_dir=self.s.downloads_dir,
                     active_titles=active_titles if queues_ok else None,
@@ -1671,6 +1713,14 @@ class MediaSyncRuntime:
                     library_movies=uc_movies,
                     library_series=uc_series,
                     episodes_loader=self.sonarr.episodes if self.sonarr.configured else None,
+                    sab=self.sab if self.sab.configured else None,
+                    sab_slots=uc_sab_slots if zombie_ready else None,
+                    active_download_ids=active_dl_ids if zombie_ready else None,
+                    zombie_active_titles=arr_active_titles if zombie_ready else None,
+                    seen_obfuscated_zombies=self._seen_obfuscated_zombies,
+                    cleanup_zombie_slots=zombie_ready,
+                    refresh_active_refs_fn=_refresh_active_refs,
+                    refresh_zombie_context_fn=_refresh_zombie_ctx if zombie_ready else None,
                 )
             except Exception as exc:
                 summary["errors"].append(f"usenet_cleanup: {type(exc).__name__}")

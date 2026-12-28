@@ -176,10 +176,14 @@ class MediaSyncRuntime:
     def __init__(self, settings: SyncSettings, *, apply: bool = False) -> None:
         self.s = settings
         self.apply_mode = bool(apply and not settings.dry_run)
+        eff_lang = settings.lang if settings.lang in ("en", "de") else "en"
         self.store = JsonStore(mode=0o600)
+        self._pending_health_events: list[dict[str, Any]] = []
+        self._pending_health_errors: list[str] = []
         self.health = ServiceHealth(
             ("jellyfin", "radarr", "sonarr", "sabnzbd", "seerr", "maintainerr"),
             alert_threshold=settings.service_alert_fail_threshold,
+            on_alert=self._on_service_health_alert,
         )
         self.http = HttpClient(user_agent="media-sync-blueprint/1.0", health=self.health)
         self.jellyfin = JellyfinApiClient(settings.jellyfin_url, settings.jellyfin_key, http=self.http)
@@ -198,6 +202,7 @@ class MediaSyncRuntime:
             settings.notify_webhook_url,
             notify_format=settings.notify_format,
             source="media-sync",
+            lang=eff_lang,
             card_style=settings.discord_card_style,
         )
         self.cards = CardTracker(dedup_ttl_sec=settings.card_dedup_ttl_sec)
@@ -215,6 +220,7 @@ class MediaSyncRuntime:
             delete_on_complete=settings.live_cards_delete_on_complete,
             allowed_poster_hosts=settings.live_cards_poster_hosts,
             source="media-sync",
+            lang=eff_lang,
             card_style=settings.discord_card_style,
             minimize_data=settings.live_cards_minimize_data,
         )
@@ -228,6 +234,7 @@ class MediaSyncRuntime:
             max_creates_per_cycle=settings.live_cards_max_creates_per_cycle,
             allowed_poster_hosts=settings.live_cards_poster_hosts,
             source="media-sync",
+            lang=eff_lang,
             card_style=settings.discord_card_style,
             minimize_data=settings.live_cards_minimize_data,
             show_requester=settings.live_cards_show_requester,
@@ -341,6 +348,10 @@ class MediaSyncRuntime:
         return text
 
     def _drain_store_warnings(self, summary: dict[str, Any]) -> None:
+        while self._pending_health_events:
+            summary["events"].append(self._pending_health_events.pop(0))
+        while self._pending_health_errors:
+            summary["errors"].append(self._pending_health_errors.pop(0))
         if not self.store.warnings:
             return
         while self.store.warnings:
@@ -390,7 +401,42 @@ class MediaSyncRuntime:
         except OSError:
             pass
 
-    def _emit_card(
+    def _on_service_health_alert(self, service: str, recovered: bool, error_count: int) -> bool:
+        """Send opt-in, redacted service-health alerts without recursion or false sent-flags."""
+        if self.s.service_alert_fail_threshold <= 0:
+            return True
+        eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+        svc_clean = self._redact_log(service)
+        if recovered:
+            title = f"{svc_clean}: wieder erreichbar" if eff_lang == "de" else f"{svc_clean}: recovered"
+            lines = (
+                [f"Dienst: {svc_clean}", "Status: erreichbar"]
+                if eff_lang == "de"
+                else [f"Service: {svc_clean}", "Status: reachable"]
+            )
+            severity = "ok"
+            dedup_key = f"service_health:{svc_clean}:recovered"
+        else:
+            title = f"{svc_clean}: nicht erreichbar" if eff_lang == "de" else f"{svc_clean}: unreachable"
+            lines = (
+                [f"Dienst: {svc_clean}", f"Fehler in Folge: {int(error_count)}"]
+                if eff_lang == "de"
+                else [f"Service: {svc_clean}", f"Consecutive errors: {int(error_count)}"]
+            )
+            severity = "error"
+            dedup_key = f"service_health:{svc_clean}:down"
+        card = build_event_card("service_health", title, lines, severity=severity)
+        emitted, sent_ok = self._emit_card_checked(
+            dedup_key,
+            card,
+            now=time.time(),
+            dedup_ttl_override=60.0,
+        )
+        if emitted is not None:
+            self._pending_health_events.append(emitted)
+        return sent_ok
+
+    def _emit_card_checked(
         self,
         dedup_key: str,
         card: dict[str, Any],
@@ -399,18 +445,10 @@ class MediaSyncRuntime:
         banner_bytes: Optional[bytes] = None,
         banner_alt: str = "",
         dedup_ttl_override: Optional[float] = None,
-    ) -> Optional[dict[str, Any]]:
-        if dedup_ttl_override is not None:
-            prev_ttl = self.cards.dedup_ttl_sec
-            self.cards.dedup_ttl_sec = max(0.0, float(dedup_ttl_override))
-            try:
-                should = self.cards.should_emit(dedup_key, now=now)
-            finally:
-                self.cards.dedup_ttl_sec = prev_ttl
-        else:
-            should = self.cards.should_emit(dedup_key, now=now)
+    ) -> tuple[Optional[dict[str, Any]], bool]:
+        should = self.cards.should_emit(dedup_key, now=now, ttl_override=dedup_ttl_override)
         if not should:
-            return None
+            return None, True
         eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
         if self.apply_mode and self.notifier.enabled:
             payload = card_to_webhook_payload(
@@ -432,7 +470,7 @@ class MediaSyncRuntime:
                     severity=str(card.get("severity") or "info"),
                     lang=eff_lang,
                 )
-            self.notifier.send(
+            ok, reason = self.notifier.send(
                 payload.get("title", card["title"]),
                 card.get("lines", []),
                 severity=card["severity"],
@@ -440,7 +478,31 @@ class MediaSyncRuntime:
                 banner_bytes=eff_banner,
                 banner_alt=banner_alt or str(card.get("title") or "Status"),
             )
-        return card
+            if not ok:
+                self.cards.forget(dedup_key)
+                self._pending_health_errors.append(f"notify: {self._redact_log(reason)}")
+                return None, False
+        return card, True
+
+    def _emit_card(
+        self,
+        dedup_key: str,
+        card: dict[str, Any],
+        *,
+        now: float,
+        banner_bytes: Optional[bytes] = None,
+        banner_alt: str = "",
+        dedup_ttl_override: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        emitted, _sent_ok = self._emit_card_checked(
+            dedup_key,
+            card,
+            now=now,
+            banner_bytes=banner_bytes,
+            banner_alt=banner_alt,
+            dedup_ttl_override=dedup_ttl_override,
+        )
+        return emitted
 
     def run_cycle(self, *, force_all: bool = False, now_epoch: Optional[float] = None) -> dict[str, Any]:
         now = time.time() if now_epoch is None else now_epoch
@@ -494,13 +556,20 @@ class MediaSyncRuntime:
             for _dedup_k, sg_card in sg_res["cards"]:
                 summary["events"].append(sg_card)
                 if self.s.scan_guard_alerts_enabled and self.apply_mode and self.notifier.enabled:
+                    eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
                     payload = card_to_webhook_payload(
                         sg_card,
                         notify_format=self.s.notify_format,
                         source="media-sync",
+                        lang=eff_lang,
                         card_style=self.s.discord_card_style,
                     )
-                    self.notifier.send(payload.get("title", sg_card["title"]), sg_card.get("lines", []), severity=sg_card["severity"])
+                    self.notifier.send(
+                        payload.get("title", sg_card["title"]),
+                        sg_card.get("lines", []),
+                        severity=sg_card["severity"],
+                        lang=eff_lang,
+                    )
         summary["mount_ok"] = m_ok
         storage_blocked = bool(sg_blocked or not m_ok)
         if not m_ok:

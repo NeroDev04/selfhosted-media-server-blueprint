@@ -257,7 +257,7 @@ def fetch_safe_artwork_bytes(
     if not safe_url:
         return None
     req = urllib.request.Request(safe_url, headers={"User-Agent": "media-sync/1.0"}, method="GET")
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     cap = max(1024, min(int(max_bytes), MAX_ARTWORK_BYTES))
     try:
         with opener.open(req, timeout=max(0.5, min(float(timeout), 10.0))) as resp:

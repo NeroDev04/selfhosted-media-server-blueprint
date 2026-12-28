@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import json
+import math
 import random
 import re
 import threading
@@ -45,18 +48,28 @@ class ServiceHealth:
         self,
         services: tuple[str, ...],
         alert_threshold: int = 0,
-        on_alert: Optional[Callable[[str, bool, int], None]] = None,
+        on_alert: Optional[Callable[[str, bool, int], Optional[bool]]] = None,
         recovery_sec: float = 60.0,
+        max_alert_retries: int = 3,
+        alert_retry_cooldown_sec: float = 60.0,
+        time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._lock = threading.Lock()
+        self._local = threading.local()
         self.alert_threshold = max(0, int(alert_threshold))
         self.on_alert = on_alert
         self.recovery_sec = max(0.0, float(recovery_sec))
+        self.max_alert_retries = max(1, int(max_alert_retries))
+        self.alert_retry_cooldown_sec = max(0.0, float(alert_retry_cooldown_sec))
+        self._time = time_fn
         self._state: dict[str, dict[str, Any]] = {
             name: {
                 "consecutive_errors": 0,
                 "healthy": True,
                 "alerted": False,
+                "recovery_pending": False,
+                "alert_attempts": 0,
+                "alert_retry_at": 0.0,
                 "unhealthy_at": 0.0,
             }
             for name in services
@@ -65,30 +78,72 @@ class ServiceHealth:
     def record(self, service: Optional[str], success: bool) -> None:
         if not service or service not in self._state:
             return
+        if getattr(self._local, "in_alert", False):
+            return
+        now = self._time()
         alert_event: Optional[tuple[str, bool, int]] = None
         with self._lock:
             entry = self._state[service]
             if success:
-                if entry["alerted"]:
-                    alert_event = (service, True, 0)
-                    entry["alerted"] = False
+                if entry["alerted"] or entry["recovery_pending"]:
+                    if not entry["recovery_pending"]:
+                        entry["recovery_pending"] = True
+                        entry["alert_attempts"] = 0
+                        entry["alert_retry_at"] = 0.0
+                    if (
+                        self.alert_threshold > 0
+                        and entry["alert_attempts"] < self.max_alert_retries
+                        and now >= entry["alert_retry_at"]
+                    ):
+                        alert_event = (service, True, 0)
                 entry["consecutive_errors"] = 0
                 entry["healthy"] = True
                 entry["unhealthy_at"] = 0.0
             else:
+                if entry["recovery_pending"] and not entry["alerted"]:
+                    entry["recovery_pending"] = False
+                    entry["alert_attempts"] = 0
+                    entry["alert_retry_at"] = 0.0
                 entry["consecutive_errors"] += 1
                 errs = entry["consecutive_errors"]
                 if errs >= UNHEALTHY_AFTER_ERRORS:
                     entry["healthy"] = False
-                    entry["unhealthy_at"] = time.monotonic()
-                if self.alert_threshold > 0 and errs >= self.alert_threshold and not entry["alerted"]:
-                    entry["alerted"] = True
+                    entry["unhealthy_at"] = now
+                if (
+                    self.alert_threshold > 0
+                    and errs >= self.alert_threshold
+                    and not entry["alerted"]
+                    and entry["alert_attempts"] < self.max_alert_retries
+                    and now >= entry["alert_retry_at"]
+                ):
                     alert_event = (service, False, errs)
         if alert_event and self.on_alert is not None:
+            sent_ok = False
+            self._local.in_alert = True
             try:
-                self.on_alert(*alert_event)
+                res = self.on_alert(*alert_event)
+                # Legacy callbacks returning None are treated as delivered.
+                sent_ok = True if res is None else bool(res)
             except Exception:
-                pass
+                sent_ok = False
+            finally:
+                self._local.in_alert = False
+            svc_name, is_recovery, _errs = alert_event
+            with self._lock:
+                entry = self._state[svc_name]
+                if sent_ok:
+                    if is_recovery:
+                        entry["alerted"] = False
+                        entry["recovery_pending"] = False
+                    else:
+                        entry["alerted"] = True
+                        entry["recovery_pending"] = False
+                    entry["alert_attempts"] = 0
+                    entry["alert_retry_at"] = 0.0
+                else:
+                    entry["alert_attempts"] += 1
+                    backoff = self.alert_retry_cooldown_sec * (2 ** min(3, entry["alert_attempts"] - 1))
+                    entry["alert_retry_at"] = self._time() + backoff
 
     def is_healthy(self, service: Optional[str]) -> bool:
         if not service or service not in self._state:
@@ -97,7 +152,7 @@ class ServiceHealth:
             entry = self._state[service]
             if entry["healthy"]:
                 return True
-            if self.recovery_sec > 0.0 and (time.monotonic() - entry["unhealthy_at"]) >= self.recovery_sec:
+            if self.recovery_sec > 0.0 and (self._time() - entry["unhealthy_at"]) >= self.recovery_sec:
                 entry["healthy"] = True
                 entry["consecutive_errors"] = max(0, UNHEALTHY_AFTER_ERRORS - 1)
                 return True
@@ -117,6 +172,49 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _NO_REDIRECT_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
+
+
+def parse_retry_after(
+    raw_header: Any,
+    *,
+    default: float,
+    min_sec: float = 0.0,
+    max_sec: float = 15.0,
+    body_retry_after: Any = None,
+) -> float:
+    """Parse numeric or HTTP-date Retry-After header (and optional JSON body retry_after), clamped safely."""
+    candidates: list[float] = []
+    for raw in (raw_header, body_retry_after):
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            if math.isfinite(val):
+                candidates.append(val)
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            val = float(text)
+            if math.isfinite(val):
+                candidates.append(val)
+                continue
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            if math.isfinite(delta):
+                candidates.append(delta)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    chosen = max(candidates) if candidates else default
+    if not math.isfinite(chosen):
+        chosen = default
+    return max(min_sec, min(chosen, max_sec))
 
 
 def _classify_safe_http_error_detail(status: int, raw_body: bytes) -> str:
@@ -170,8 +268,8 @@ class HttpClient:
         max_retries: int = 2,
         backoff_base: float = 0.4,
         backoff_max: float = 4.0,
-        allow_redirects: bool = True,
-        disable_proxy: bool = False,
+        allow_redirects: bool = False,
+        disable_proxy: bool = True,
     ) -> tuple[Optional[int], Any, Optional[str]]:
         """Execute an HTTP request and return (status_code, parsed_json_or_none, sanitized_error)."""
         method_u = method.upper()
@@ -205,14 +303,11 @@ class HttpClient:
                 if retryable and attempt < max_retries:
                     delay = backoff(attempt)
                     ra = exc.headers.get("Retry-After") if exc.headers else None
-                    if ra:
-                        try:
-                            delay = max(0.0, min(float(ra), 15.0))
-                        except ValueError:
-                            pass
+                    delay = parse_retry_after(ra, default=delay, min_sec=0.0, max_sec=15.0)
                     self._sleep(delay)
                     continue
-                self.health.record(service, False)
+                if status != 404:
+                    self.health.record(service, False)
                 raw_err = b""
                 try:
                     raw_err = exc.read(4096)

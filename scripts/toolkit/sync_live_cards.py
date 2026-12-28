@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .http_client import sanitize_text
+from .http_client import parse_retry_after, sanitize_text
 from .media_titles import extract_canonical_title, normalize_title
 from .sync_banners import (
     BANNER_FILENAME,
@@ -752,7 +752,7 @@ class DiscordLiveTransport:
         self._time = time_fn
         self._cooldown_until = 0.0
         self._consecutive_errors = 0
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     def is_valid(self) -> tuple[bool, str]:
         return validate_webhook_url(
@@ -813,13 +813,22 @@ class DiscordLiveTransport:
                 self._apply_error_backoff()
                 return status, None, "redirect_rejected"
             if status == 429:
-                retry_after = 5.0
                 raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                if raw_ra:
-                    try:
-                        retry_after = max(1.0, min(float(raw_ra), RATE_LIMIT_MAX_COOLDOWN_SEC))
-                    except ValueError:
-                        pass
+                body_ra = None
+                try:
+                    raw_body = exc.read(4096).decode("utf-8", errors="ignore")
+                    parsed_body = json.loads(raw_body) if raw_body.strip() else None
+                    if isinstance(parsed_body, dict):
+                        body_ra = parsed_body.get("retry_after")
+                except Exception:
+                    body_ra = None
+                retry_after = parse_retry_after(
+                    raw_ra,
+                    default=5.0,
+                    min_sec=1.0,
+                    max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                    body_retry_after=body_ra,
+                )
                 self._cooldown_until = self._time() + retry_after
                 return 429, None, "http_429"
             if status >= 500:

@@ -79,10 +79,13 @@ from toolkit.sync_media_ops import (  # noqa: E402
     classify_queue_record,
     evaluate_failed_requests,
     is_delayed_queue_record,
+    parse_positive_id_str,
     queue_tracker_key,
     sab_status_map,
 )
 from toolkit.sync_queue import (  # noqa: E402
+    TIER_HEAVY,
+    TIER_MODERATE,
     TIER_UNLIMITED,
     audit_user_access,
     classify_jellyfin_sessions,
@@ -1473,6 +1476,7 @@ class MediaSyncRuntime:
         if self.s.enable_deletion_sync and consistency_due:
             try:
                 del_active_terms: Optional[set[str]] = None
+                del_active_queue_keys: set[str] = set()
                 terms_ok = True
                 collected_terms: set[str] = set()
                 if self.sab.configured:
@@ -1489,9 +1493,15 @@ class MediaSyncRuntime:
                     if q_recs is None:
                         terms_ok = False
                     else:
+                        id_field = "movieId" if app_name == "radarr" else "seriesId"
                         for rec in q_recs:
-                            if isinstance(rec, dict) and rec.get("title"):
+                            if not isinstance(rec, dict):
+                                continue
+                            if rec.get("title"):
                                 collected_terms.add(str(rec["title"]))
+                            qid = parse_positive_id_str(rec.get(id_field))
+                            if qid:
+                                del_active_queue_keys.add(f"arr_queue:{app_name}:{qid}")
                 if terms_ok:
                     del_active_terms = collected_terms
 
@@ -1534,9 +1544,15 @@ class MediaSyncRuntime:
                         live_q = _cl.queue()
                         if live_q is None:
                             return False, set(), set(), set()
+                        id_field = "movieId" if _an == "radarr" else "seriesId"
                         for rq in live_q:
-                            if isinstance(rq, dict) and rq.get("title"):
+                            if not isinstance(rq, dict):
+                                continue
+                            if rq.get("title"):
                                 pv_terms.add(str(rq["title"]))
+                            qid = parse_positive_id_str(rq.get(id_field))
+                            if qid:
+                                pv_active.add(f"arr_queue:{_an}:{qid}")
                     return True, pv_active, pv_favs, pv_terms
 
                 summary["tasks"]["deletion_sync"] = run_deletion_sync_task(
@@ -1554,6 +1570,7 @@ class MediaSyncRuntime:
                     favorite_keys=fav_keys,
                     require_favorites=self.jellyfin.configured,
                     active_terms=del_active_terms,
+                    active_queue_keys=del_active_queue_keys if terms_ok else None,
                     require_active_terms=(self.sab.configured or self.radarr.configured or self.sonarr.configured),
                     media_dir=self.s.media_dir,
                     guard=self.guard,

@@ -769,10 +769,12 @@ class JellyfinPipelineInspector:
         for ep in all_eps:
             if not isinstance(ep, dict):
                 continue
-            if season_num is not None and ep.get("ParentIndexNumber") != season_num:
+            pnum = ep.get("ParentIndexNumber")
+            if season_num is not None and (isinstance(pnum, bool) or pnum != season_num):
                 continue
-            if media_playable(ep, require_codec=True) and ep.get("IndexNumber") is not None:
-                verified.add(f"E{int(ep['IndexNumber']):02d}")
+            enum = ep.get("IndexNumber")
+            if media_playable(ep, require_codec=True) and isinstance(enum, int) and not isinstance(enum, bool) and enum >= 0:
+                verified.add(f"E{enum:02d}")
         return sorted(verified)
 
 

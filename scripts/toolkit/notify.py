@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .http_client import sanitize_text
+from .http_client import _NO_REDIRECT_NO_PROXY_OPENER, parse_retry_after, sanitize_text
 
 RATE_LIMIT_MAX_COOLDOWN_SEC = 60.0
 
@@ -139,20 +139,33 @@ class WebhookNotifier:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with _NO_REDIRECT_NO_PROXY_OPENER.open(req, timeout=self.timeout) as resp:
                     if 200 <= resp.status < 300:
                         return True, "sent"
+                    if 300 <= resp.status < 400:
+                        return False, "redirect_rejected"
                     if resp.status not in (400, 413):
                         return False, f"http_{resp.status}"
             except urllib.error.HTTPError as exc:
+                if 300 <= exc.code < 400:
+                    return False, "redirect_rejected"
                 if exc.code == 429:
-                    retry_after = 5.0
                     raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                    if raw_ra:
-                        try:
-                            retry_after = max(1.0, min(float(raw_ra), RATE_LIMIT_MAX_COOLDOWN_SEC))
-                        except ValueError:
-                            pass
+                    body_ra = None
+                    try:
+                        raw_body = exc.read(4096).decode("utf-8", errors="ignore")
+                        parsed_body = json.loads(raw_body) if raw_body.strip() else None
+                        if isinstance(parsed_body, dict):
+                            body_ra = parsed_body.get("retry_after")
+                    except Exception:
+                        body_ra = None
+                    retry_after = parse_retry_after(
+                        raw_ra,
+                        default=5.0,
+                        min_sec=1.0,
+                        max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                        body_retry_after=body_ra,
+                    )
                     with self._lock:
                         self._cooldown_until = time.monotonic() + retry_after
                     return False, "http_429"
@@ -168,19 +181,32 @@ class WebhookNotifier:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _NO_REDIRECT_NO_PROXY_OPENER.open(req, timeout=self.timeout) as resp:
                 if 200 <= resp.status < 300:
                     return True, "sent"
+                if 300 <= resp.status < 400:
+                    return False, "redirect_rejected"
                 return False, f"http_{resp.status}"
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                return False, "redirect_rejected"
             if exc.code == 429:
-                retry_after = 5.0
                 raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                if raw_ra:
-                    try:
-                        retry_after = max(1.0, min(float(raw_ra), RATE_LIMIT_MAX_COOLDOWN_SEC))
-                    except ValueError:
-                        pass
+                body_ra = None
+                try:
+                    raw_body = exc.read(4096).decode("utf-8", errors="ignore")
+                    parsed_body = json.loads(raw_body) if raw_body.strip() else None
+                    if isinstance(parsed_body, dict):
+                        body_ra = parsed_body.get("retry_after")
+                except Exception:
+                    body_ra = None
+                retry_after = parse_retry_after(
+                    raw_ra,
+                    default=5.0,
+                    min_sec=1.0,
+                    max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
+                    body_retry_after=body_ra,
+                )
                 with self._lock:
                     self._cooldown_until = time.monotonic() + retry_after
                 return False, "http_429"

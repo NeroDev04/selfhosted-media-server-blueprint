@@ -293,14 +293,24 @@ class CardTracker:
     def export(self) -> dict[str, float]:
         return dict(self._seen)
 
-    def should_emit(self, dedup_key: str, *, now: float | None = None) -> bool:
+    def should_emit(
+        self,
+        dedup_key: str,
+        *,
+        now: float | None = None,
+        ttl_override: float | None = None,
+    ) -> bool:
         ts = time.time() if now is None else now
         self._prune(ts)
+        eff_ttl = self.dedup_ttl_sec if ttl_override is None else max(0.0, float(ttl_override))
         prev = self._seen.get(dedup_key)
-        if prev is not None and (ts - prev) < self.dedup_ttl_sec:
+        if prev is not None and (ts - prev) < eff_ttl:
             return False
         self._seen[dedup_key] = ts
         return True
+
+    def forget(self, dedup_key: str) -> None:
+        self._seen.pop(dedup_key, None)
 
     def _prune(self, now: float) -> None:
         cutoff = now - max(self.dedup_ttl_sec, 60.0)

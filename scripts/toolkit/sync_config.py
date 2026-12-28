@@ -92,6 +92,7 @@ class SyncSettings:
     maintainerr_url: str = ""
     notify_webhook_url: str = ""
     notify_format: str = "generic"
+    lang: str = "en"
     discord_card_style: str = "modern"
     service_alert_fail_threshold: int = 0
 
@@ -252,6 +253,7 @@ class SyncSettings:
             maintainerr_url=env_str("MAINTAINERR_URL"),
             notify_webhook_url=env_str("NOTIFY_WEBHOOK_URL"),
             notify_format=env_str("NOTIFY_FORMAT", "generic").lower(),
+            lang=(env_str("MEDIA_SYNC_LANG") or env_str("NOTIFY_LANG") or "en").lower(),
             discord_card_style=(env_str("DISCORD_CARD_STYLE", "modern").lower() or "modern"),
             service_alert_fail_threshold=env_int("SERVICE_ALERT_FAIL_THRESHOLD", 0, min_val=0, max_val=100),
             data_dir=env_str("DATA_ROOT", "./runtime/data"),
@@ -387,6 +389,8 @@ class SyncSettings:
             errors.append("Polling intervals must satisfy 0 < POLL_INTERVAL_ACTIVE <= POLL_INTERVAL_IDLE.")
         if self.notify_format not in ("generic", "discord"):
             errors.append("NOTIFY_FORMAT must be 'generic' or 'discord'.")
+        if self.lang not in ("en", "de"):
+            errors.append("MEDIA_SYNC_LANG (or NOTIFY_LANG) must be 'en' or 'de'.")
         if self.discord_card_style not in ("modern", "classic"):
             errors.append("DISCORD_CARD_STYLE must be 'modern' or 'classic'.")
 

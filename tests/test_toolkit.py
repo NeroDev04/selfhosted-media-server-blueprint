@@ -161,7 +161,7 @@ class ToolkitTests(unittest.TestCase):
             captured.append(json.loads(req.data.decode("utf-8")))
             return _FakeResp()
 
-        with mock.patch("toolkit.notify.urllib.request.urlopen", side_effect=_fake_urlopen):
+        with mock.patch("toolkit.notify._NO_REDIRECT_NO_PROXY_OPENER.open", side_effect=_fake_urlopen):
             n_de = WebhookNotifier("https://discord.com/api/webhooks/1/tok", notify_format="discord", source="media-sync", lang="de")
             self.assertEqual(n_de.send("Störung", ["Dienst: radarr", "Hinweis: Lokal prüfen."], severity="error"), (True, "sent"))
             self.assertEqual(

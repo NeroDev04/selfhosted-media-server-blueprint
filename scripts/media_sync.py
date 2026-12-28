@@ -84,7 +84,7 @@ from toolkit.sync_queue import (  # noqa: E402
     read_proc_stat,
 )
 from toolkit.sync_auto_retention import expand_stream_keys, run_auto_retention_task  # noqa: E402
-from toolkit.sync_retention import plan_retention_actions, plan_season_retention_actions  # noqa: E402
+from toolkit.sync_retention import compute_storage_stage, plan_retention_actions, plan_season_retention_actions  # noqa: E402
 from toolkit.sync_season_quarantine import run_season_quarantine_task  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
     collect_all_favorite_keys,
@@ -654,13 +654,78 @@ class MediaSyncRuntime:
                     else:
                         collected.extend(ss)
                 combined_items = collected if data_ok else None
+            total_b, used_b = _disk_usage(self.s.media_dir)
             if self.maintainerr.configured:
-                exclusions = self.maintainerr.exclusions()
+                if hasattr(self.maintainerr, "rule_groups") and hasattr(self.maintainerr, "rule_exclusions"):
+                    rg_list = self.maintainerr.rule_groups()
+                    if not isinstance(rg_list, list):
+                        exclusions = None
+                    elif rg_list:
+                        exclusions = self.maintainerr.exclusions()
+                    else:
+                        # 0 rule groups on Maintainerr 3.34.0: avoid N+1 at Stage 0; at Stage >= 1
+                        # verify exclusions via Jellyfin IDs or fail closed (None) if unknown.
+                        tentative_stage = 0
+                        if total_b is not None and used_b is not None and total_b > 0 and used_b >= 0:
+                            used_pct = min(100.0, (used_b / float(total_b)) * 100.0)
+                            tentative_stage, _ = compute_storage_stage(used_pct, self._storage_stage, self.s)
+                        if tentative_stage <= 0:
+                            exclusions = []
+                        elif self.jellyfin.configured and hasattr(self.jellyfin, "items"):
+                            jf_cat = self.jellyfin.items(item_types="Movie,Series")
+                            if not isinstance(jf_cat, list):
+                                exclusions = None
+                            else:
+                                from toolkit.sync_media_ops import identity_keys as _id_keys
+
+                                by_key: dict[str, set[str]] = {}
+                                id_to_keys: dict[str, set[str]] = {}
+                                for jit in jf_cat:
+                                    if isinstance(jit, dict) and jit.get("Id"):
+                                        jid = str(jit["Id"]).strip()
+                                        jk = _id_keys(jit)
+                                        if jid and jk:
+                                            id_to_keys.setdefault(jid, set()).update(jk)
+                                            for k in jk:
+                                                by_key.setdefault(k, set()).add(jid)
+                                needed_ids: set[str] = set()
+                                lookup_ok = True
+                                for cit in (combined_items or []):
+                                    ck = _id_keys(cit)
+                                    hits = {jid for k in ck for jid in by_key.get(k, ())}
+                                    if not hits:
+                                        lookup_ok = False
+                                        break
+                                    needed_ids.update(hits)
+                                if not lookup_ok:
+                                    exclusions = None
+                                else:
+                                    raw_excl = self.maintainerr.exclusions(media_server_ids=needed_ids)
+                                    if raw_excl is None:
+                                        exclusions = None
+                                    else:
+                                        # Enrich ID-only global exclusions with matching provider/path keys for planner display
+                                        enriched: list[dict[str, Any]] = []
+                                        for ex in raw_excl:
+                                            e_copy = dict(ex)
+                                            ms_id = str(ex.get("mediaServerId") or "").strip()
+                                            for ek in id_to_keys.get(ms_id, ()):
+                                                if ek.startswith("provider:tmdb:") and not e_copy.get("tmdbId"):
+                                                    e_copy["tmdbId"] = ek.split(":", 2)[2]
+                                                elif ek.startswith("provider:tvdb:") and not e_copy.get("tvdbId"):
+                                                    e_copy["tvdbId"] = ek.split(":", 2)[2]
+                                                elif ek.startswith("path:") and not e_copy.get("path"):
+                                                    e_copy["path"] = ek.split(":", 1)[1]
+                                            enriched.append(e_copy)
+                                        exclusions = enriched
+                        else:
+                            exclusions = None
+                else:
+                    exclusions = self.maintainerr.exclusions()
             elif combined_items is not None:
                 exclusions = []
 
             if self.radarr.configured or self.sonarr.configured or not m_ok:
-                total_b, used_b = _disk_usage(self.s.media_dir)
                 # Strictly proposal-only legacy planner: NEVER deletes and NEVER pauses/resumes SABnzbd.
                 # All mutating retention deletions and Stage-3 SAB pause/resume live exclusively in
                 # run_auto_retention_task() behind explicit opt-in flags, all-user favorites, journal, and JIT guards.

@@ -34,6 +34,8 @@ class _FakeWorld:
 
         self.legacy_404_hits: list[str] = []
         self.paramless_excl_hits = 0
+        self.ms_excl_queries: list[str] = []
+        self.ms_excl_fail_ids: set[str] = set()
         self.maint_rule_groups = [{"id": 1, "isActive": True}, {"id": 2, "isActive": True}]
         self.maint_exclusions: list[dict] = []
         self.maint_collections: list[dict] = []
@@ -113,6 +115,10 @@ def _start_world_server(world: _FakeWorld, service: str) -> tuple[HTTPServer, st
                         self._json(200, out)
                     elif "mediaServerId" in qs:
                         ms = qs["mediaServerId"][0]
+                        world.ms_excl_queries.append(ms)
+                        if ms in world.ms_excl_fail_ids:
+                            self._json(500, {"error": "injected"})
+                            return
                         out = [e for e in world.maint_exclusions if e.get("mediaServerId") == ms or e.get("parent") == ms]
                         self._json(200, out)
                     else:
@@ -621,6 +627,135 @@ class TestMaintainerr3340ContractAndLegacyRetention(unittest.TestCase):
         self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
         self.assertEqual(len(self.world.radarr_deletes), 1)
         self.assertEqual(guard.j_calls, 3)
+
+    def test_maintainerr_zero_rule_groups_global_exclusions_and_no_n_plus_one(self) -> None:
+        from toolkit.sync_clients import ArrApiClient, JellyfinApiClient
+
+        old_dt = "2020-01-01T00:00:00Z"
+        young_dt = "2026-05-25T00:00:00Z"
+        f_excl = self._mk_movie(10, "Global Excluded", 104, date_added=old_dt)
+        f_disp = self._mk_movie(11, "Disposable Ok", 110, date_added=old_dt)
+        self._mk_movie(12, "Keep Tagged", 202, date_added=old_dt, tags=[1])
+        self._mk_movie(13, "Too Young", 303, date_added=young_dt)
+
+        self.world.jf_catalog = [
+            {"Id": "jf-104", "Type": "Movie", "Name": "Global Excluded", "ProviderIds": {"Tmdb": "104"}},
+            {"Id": "jf-110", "Type": "Movie", "Name": "Disposable Ok", "ProviderIds": {"Tmdb": "110"}},
+            {"Id": "jf-202", "Type": "Movie", "Name": "Keep Tagged", "ProviderIds": {"Tmdb": "202"}},
+            {"Id": "jf-303", "Type": "Movie", "Name": "Too Young", "ProviderIds": {"Tmdb": "303"}},
+        ]
+        # 0 rule groups + existing global exclusions (NO watch history, NO keep tag on movie 10!)
+        self.world.maint_rule_groups = []
+        self.world.maint_exclusions = [
+            {"id": 9, "mediaServerId": "jf-104", "ruleGroupId": None},
+            {"id": 10, "mediaServerId": "jf-202", "ruleGroupId": None},
+        ]
+        mc = MaintainerrClient(self.urls["maintainerr"])
+
+        # 1) Direct client contract: 0 groups + no IDs fails closed (None), NOT []!
+        self.assertIsNone(mc.exclusions())
+        self.assertEqual(self.world.paramless_excl_hits, 0)
+        self.assertEqual(mc.exclusions(media_server_ids=[]), [])
+        got = mc.exclusions(media_server_ids=["jf-104", "jf-104", "jf-110"])
+        self.assertEqual(len(got or []), 1)
+        self.assertEqual(got[0]["mediaServerId"], "jf-104")
+        self.assertEqual(self.world.ms_excl_queries, ["jf-104", "jf-110"])
+
+        # 2) Client error response on ?mediaServerId=... fails closed (None)
+        self.world.ms_excl_fail_ids.add("jf-104")
+        self.assertIsNone(mc.exclusions(media_server_ids=["jf-104"]))
+        self.world.ms_excl_fail_ids.clear()
+
+        # 3) Maintainerr Guard with 0 rule groups: skips already-excluded jf-202, adds jf-303 (young), 2nd run = 0 POSTs!
+        self.world.ms_excl_queries.clear()
+        jf_cli = JellyfinApiClient(self.urls["jellyfin"], self.world.jf_key)
+        rad_cli = ArrApiClient(self.urls["radarr"], self.world.arr_key, service="radarr")
+        son_cli = ArrApiClient(self.urls["sonarr"], self.world.arr_key, service="sonarr")
+        now_dt = datetime.datetime(2026, 6, 1, tzinfo=UTC)
+        g1 = run_maintainerr_guard_task(
+            maintainerr=mc, radarr=rad_cli, sonarr=son_cli, jellyfin=jf_cli,
+            protected_tags=frozenset({"keep"}), apply_actions=True, min_age_days=53, now=now_dt,
+        )
+        self.assertTrue(g1["ok"])
+        self.assertEqual([p["mediaId"] for p in self.world.maint_exclude_posts], ["jf-303"])
+        self.assertEqual(set(self.world.ms_excl_queries), {"jf-202", "jf-303"})  # skipped jf-104/jf-110 (no N+1!)
+
+        prev_posts = len(self.world.maint_exclude_posts)
+        g2 = run_maintainerr_guard_task(
+            maintainerr=mc, radarr=rad_cli, sonarr=son_cli, jellyfin=jf_cli,
+            protected_tags=frozenset({"keep"}), apply_actions=True, min_age_days=53, now=now_dt,
+        )
+        self.assertTrue(g2["ok"])
+        self.assertEqual(len(self.world.maint_exclude_posts), prev_posts)
+
+        # Error on ?mediaServerId fails closed (ok=False, 0 POSTs)
+        self.world.maint_exclusions = [e for e in self.world.maint_exclusions if e["mediaServerId"] != "jf-303"]
+        self.world.ms_excl_fail_ids.add("jf-303")
+        g_err = run_maintainerr_guard_task(
+            maintainerr=mc, radarr=rad_cli, sonarr=son_cli, jellyfin=jf_cli,
+            protected_tags=frozenset({"keep"}), apply_actions=True, min_age_days=53, now=now_dt,
+        )
+        self.assertFalse(g_err["ok"])
+        self.assertEqual(len(self.world.maint_exclude_posts), prev_posts)
+        self.world.ms_excl_fail_ids.clear()
+        # Restore jf-303 global exclusion so Stage-3 test verifies ONLY jf-110 is eligible
+        self.world.maint_exclusions.append({"id": 11, "mediaServerId": "jf-303", "ruleGroupId": None})
+
+        # 4) MediaSyncRuntime at 97% disk with 0 rule groups: error fails closed (0 deletes),
+        #    normal case protects jf-104 (even with zero watch history/tags!) and deletes ONLY jf-110;
+        #    unresolved Jellyfin ID fails closed (0 deletes)!
+        s_full = self._settings(
+            dry_run=False, retention_delete_enabled=True, enable_auto_retention=True,
+            auto_retention_confirm_irreversible=True, auto_retention_max_per_cycle=1,
+            storage_stage3_trigger_pct=95.0,
+        )
+        self.world.ms_excl_fail_ids.add("jf-104")
+        rt_err = media_sync.MediaSyncRuntime(s_full, apply=True)
+        with mock.patch("media_sync._disk_usage", return_value=(1000, 970)):
+            c_err = rt_err.run_cycle(force_all=True, now_epoch=1_800_000_000.0)
+        self.assertTrue(c_err["tasks"]["auto_retention"]["blocked"])
+        self.assertEqual(self.world.radarr_deletes, [])
+        self.assertEqual(self.world.sab_pauses, 0)
+        self.world.ms_excl_fail_ids.clear()
+
+        # Remove movie 10's Jellyfin catalog entry -> unresolved ID MUST fail closed (0 deletes of 10!)
+        saved_cat = list(self.world.jf_catalog)
+        self.world.jf_catalog = [x for x in saved_cat if x["Id"] != "jf-104"]
+        rt_unres = media_sync.MediaSyncRuntime(s_full, apply=True)
+        with mock.patch("media_sync._disk_usage", return_value=(1000, 970)):
+            c_unres = rt_unres.run_cycle(force_all=True, now_epoch=1_800_000_010.0)
+        self.assertTrue(f_excl.exists())
+        self.assertNotIn(10, [d[0] for d in self.world.radarr_deletes])
+        self.assertGreaterEqual(c_unres["tasks"]["auto_retention"]["stats"]["maintainerr_id_unresolved"], 1)
+        # Restore catalog and verify disposable movie 11 was deleted only once (not 10!), journaled!
+        self.assertEqual([d[0] for d in self.world.radarr_deletes], [11])
+        self.assertFalse(f_disp.exists())
+        self.assertEqual(len(rt_unres._auto_retention_journal), 1)
+        self.assertEqual(rt_unres._auto_retention_journal[0]["status"], "deleted")
+
+        # Restore catalog & verify movie 10 (globally excluded via jf-104) stays PROTECTED at 97% (Stage-3 pauses SAB!)
+        self.world.jf_catalog = saved_cat
+        self.world.ms_excl_queries.clear()
+        rt_prot = media_sync.MediaSyncRuntime(s_full, apply=True)
+        with mock.patch("media_sync._disk_usage", return_value=(1000, 970)):
+            c_prot = rt_prot.run_cycle(force_all=True, now_epoch=1_800_000_020.0)
+        self.assertTrue(f_excl.exists())
+        self.assertEqual([d[0] for d in self.world.radarr_deletes], [11])
+        self.assertEqual(c_prot["tasks"]["auto_retention"]["stats"]["maintainerr_excluded"], 2)
+        self.assertTrue(c_prot["tasks"]["auto_retention"]["pause_downloader"])
+        # Legacy planner at 97% also sees jf-104 global exclusion -> 0 eligible candidates (keep/young/excl all protected)
+        self.assertTrue(c_prot["retention"]["dry_run"])
+        self.assertEqual(c_prot["retention"]["candidate_count"], 0)
+        self.assertEqual(self.world.paramless_excl_hits, 0)
+        self.assertEqual(self.world.legacy_404_hits, [])
+
+        # 5) Normal rule-group mode uses ?rulegroupId=<id> with ZERO ?mediaServerId=<id> N+1 queries!
+        self.world.maint_rule_groups = [{"id": 1, "isActive": True}]
+        self.world.ms_excl_queries.clear()
+        excl_rg = mc.exclusions()
+        self.assertIsInstance(excl_rg, list)
+        self.assertEqual(self.world.ms_excl_queries, [])
+
 
 
 if __name__ == "__main__":

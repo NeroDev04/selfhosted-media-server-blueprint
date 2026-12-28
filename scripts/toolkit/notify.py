@@ -82,6 +82,8 @@ class WebhookNotifier:
         severity: str = "info",
         lang: str | None = None,
         card_style: str | None = None,
+        banner_bytes: bytes | None = None,
+        banner_alt: str = "",
     ) -> tuple[bool, str]:
         if not self.enabled:
             return False, "disabled"
@@ -102,6 +104,63 @@ class WebhookNotifier:
             lang=eff_lang,
             card_style=eff_style,
         )
+        use_banner = (
+            self.notify_format.lower() == "discord"
+            and eff_style == "modern"
+            and bool(banner_bytes)
+            and isinstance(payload.get("embeds"), list)
+            and bool(payload["embeds"])
+        )
+        if use_banner and banner_bytes is not None:
+            from .sync_banners import BANNER_FILENAME, BANNER_MIME, encode_multipart_payload
+
+            mp_payload = {
+                **payload,
+                "embeds": [
+                    {
+                        **{k: v for k, v in payload["embeds"][0].items() if k not in ("thumbnail", "author")},
+                        "image": {"url": f"attachment://{BANNER_FILENAME}"},
+                    }
+                ],
+                "attachments": [
+                    {"id": 0, "filename": BANNER_FILENAME, "description": sanitize_text(banner_alt or title)[:1024]}
+                ],
+            }
+            body, ctype = encode_multipart_payload(
+                mp_payload,
+                filename=BANNER_FILENAME,
+                image_bytes=banner_bytes,
+                mime=BANNER_MIME,
+            )
+            req = urllib.request.Request(
+                self.webhook_url,
+                data=body,
+                headers={"Content-Type": ctype, "User-Agent": f"{self.source}/1.0"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        return True, "sent"
+                    if resp.status not in (400, 413):
+                        return False, f"http_{resp.status}"
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    retry_after = 5.0
+                    raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                    if raw_ra:
+                        try:
+                            retry_after = max(1.0, min(float(raw_ra), RATE_LIMIT_MAX_COOLDOWN_SEC))
+                        except ValueError:
+                            pass
+                    with self._lock:
+                        self._cooldown_until = time.monotonic() + retry_after
+                    return False, "http_429"
+                if exc.code not in (400, 413):
+                    return False, f"http_{exc.code}"
+                # Fall back once to text-only JSON embed if Discord rejects attachment.
+            except Exception as exc:
+                return False, sanitize_text(type(exc).__name__)
         req = urllib.request.Request(
             self.webhook_url,
             data=json.dumps(payload).encode("utf-8"),

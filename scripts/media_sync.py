@@ -202,6 +202,7 @@ class MediaSyncRuntime:
             allowed_poster_hosts=settings.live_cards_poster_hosts,
             source="media-sync",
             card_style=settings.discord_card_style,
+            minimize_data=settings.live_cards_minimize_data,
         )
         self._access_snapshots: list[dict[str, Any]] = []
         self._access_plan_seen: dict[str, float] = {}
@@ -323,7 +324,24 @@ class MediaSyncRuntime:
                 source="media-sync",
                 card_style=self.s.discord_card_style,
             )
-            self.notifier.send(payload.get("title", card["title"]), card.get("lines", []), severity=card["severity"])
+            banner_png = None
+            if self.s.notify_format.lower() == "discord" and self.s.discord_card_style == "modern":
+                from toolkit.sync_banners import render_status_banner
+
+                lines = card.get("lines", [])
+                banner_png = render_status_banner(
+                    eyebrow=str(card.get("event_type") or "STATUS"),
+                    title=str(card.get("title") or "Event"),
+                    subtitle=str(lines[0]) if lines else "",
+                    severity=str(card.get("severity") or "info"),
+                )
+            self.notifier.send(
+                payload.get("title", card["title"]),
+                card.get("lines", []),
+                severity=card["severity"],
+                banner_bytes=banner_png,
+                banner_alt=str(card.get("title") or "Status"),
+            )
         return card
 
     def run_cycle(self, *, force_all: bool = False, now_epoch: Optional[float] = None) -> dict[str, Any]:

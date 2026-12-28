@@ -472,6 +472,201 @@ class FirstImportScanTests(unittest.TestCase):
         self.assertTrue(jf_real.trigger_refresh(throttle_sec=0.0))
         self.assertEqual(calls, [("POST", "http://127.0.0.1:8096/Library/Refresh")])
 
+    def test_compose_forwards_first_import_scan_env_and_runtime_disabled(self) -> None:
+        import os  # noqa: PLC0415
+        import subprocess  # noqa: PLC0415
+
+        def _compose_media_sync_env(extra_env_text: str) -> dict[str, str]:
+            with tempfile.TemporaryDirectory() as td:
+                env_file = Path(td) / ".env"
+                env_file.write_text(extra_env_text, encoding="utf-8")
+                proc_env = dict(os.environ)
+                proc_env.pop("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN", None)
+                cp = subprocess.run(
+                    [
+                        "docker",
+                        "compose",
+                        "-f",
+                        str(REPO_ROOT / "docker-compose.yml"),
+                        "--env-file",
+                        str(env_file),
+                        "--profile",
+                        "automation",
+                        "config",
+                        "--format",
+                        "json",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    env=proc_env,
+                    timeout=30,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stderr)
+                parsed = json.loads(cp.stdout)
+                raw_env = parsed["services"]["media-sync"]["environment"]
+                self.assertIsInstance(raw_env, dict)
+                return {str(k): "" if v is None else str(v) for k, v in raw_env.items()}
+
+        # Default (.env.example and unset) resolves to "true" and SyncSettings reads True.
+        env_default = _compose_media_sync_env((REPO_ROOT / ".env.example").read_text(encoding="utf-8"))
+        self.assertEqual(env_default.get("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN"), "true")
+        env_unset = _compose_media_sync_env("")
+        self.assertEqual(env_unset.get("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN"), "true")
+        with mock.patch.dict(os.environ, env_default, clear=True):
+            self.assertTrue(SyncSettings.from_env().enable_first_import_scan)
+
+        # Explicit false is forwarded through Compose and honored by SyncSettings + MediaSyncRuntime (0 scan POSTs).
+        env_disabled = _compose_media_sync_env("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN=false\n")
+        self.assertEqual(env_disabled.get("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN"), "false")
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            data_dir = t / "data"
+            media_dir = t / "media"
+            mov_file = media_dir / "movies" / "Demo (2025)" / "Demo (2025).mp4"
+            mov_file.parent.mkdir(parents=True)
+            mov_file.write_bytes(b"mp4-synth")
+            data_dir.mkdir()
+            (data_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            (media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            runtime_env = {
+                **env_disabled,
+                "MEDIA_SYNC_DRY_RUN": "false",
+                "DATA_ROOT": str(data_dir),
+                "MEDIA_DIR": str(media_dir),
+                "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false",
+                "MEDIA_SYNC_STATE_FILE": str(data_dir / "media_sync_state.json"),
+                "MEDIA_SYNC_HEARTBEAT_FILE": str(t / "hb"),
+                "JELLYFIN_URL": "http://127.0.0.1:8096",
+                "JELLYFIN_API_KEY": "synth_jf_key",
+                "RADARR_URL": "http://127.0.0.1:7878",
+                "RADARR_API_KEY": "synth_rad_key",
+            }
+            with mock.patch.dict(os.environ, runtime_env, clear=True):
+                s_disabled = SyncSettings.from_env()
+            self.assertFalse(s_disabled.enable_first_import_scan)
+
+            jf = _FakeJF([_movie_lib()], {"lib-m": 0})
+            rad = _FakeRadarr([_real_movie()])
+            rad.queue = lambda **_kw: []  # type: ignore[attr-defined]
+            rad.tags = lambda **_kw: {}  # type: ignore[attr-defined]
+            rt = media_sync.MediaSyncRuntime(s_disabled, apply=True)
+            rt.jellyfin = jf  # type: ignore[assignment]
+            rt.radarr = rad  # type: ignore[assignment]
+            with mock.patch.object(jf, "items", create=True, return_value=[]), mock.patch.object(
+                jf, "users", create=True, return_value=[]
+            ), mock.patch.object(jf, "sessions", create=True, return_value=[]), mock.patch.object(
+                jf, "health", create=True, return_value=True
+            ):
+                summary = rt.run_cycle(force_all=True, now_epoch=6000.0)
+            self.assertNotIn("first_import_scan", summary["tasks"])
+            self.assertEqual(jf.refresh_calls, 0)
+
+    def test_dry_run_never_creates_or_modifies_state_file_and_apply_persists_0600(self) -> None:
+        import hashlib  # noqa: PLC0415
+        import os  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            data_dir = t / "data"
+            media_dir = t / "media"
+            mov_file = media_dir / "movies" / "Demo (2025)" / "Demo (2025).mp4"
+            mov_file.parent.mkdir(parents=True)
+            mov_file.write_bytes(b"mp4-synth")
+            data_dir.mkdir()
+            (data_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            (media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            state_path = data_dir / "media_sync_state.json"
+
+            def _make_settings(*, dry_run: bool, enable_scan_guard: bool = False) -> SyncSettings:
+                return SyncSettings(
+                    jellyfin_url="http://127.0.0.1:8096",
+                    jellyfin_key="synth_key_dr",
+                    radarr_url="http://127.0.0.1:7878",
+                    radarr_key="synth_rad_dr",
+                    data_dir=str(data_dir),
+                    media_dir=str(media_dir),
+                    require_separate_device=False,
+                    state_file=str(state_path),
+                    heartbeat_file=str(t / "hb"),
+                    dry_run=dry_run,
+                    enable_first_import_scan=True,
+                    enable_scan_guard=enable_scan_guard,
+                )
+
+            def _attach_fakes(rt: media_sync.MediaSyncRuntime) -> _FakeJF:
+                jf = _FakeJF([_movie_lib()], {"lib-m": 0})
+                rad = _FakeRadarr([_real_movie()])
+                rad.queue = lambda **_kw: []  # type: ignore[attr-defined]
+                rad.tags = lambda **_kw: {}  # type: ignore[attr-defined]
+                rt.jellyfin = jf  # type: ignore[assignment]
+                rt.radarr = rad  # type: ignore[assignment]
+                return jf
+
+            # Missing state file across all dry-run flag combinations (including scan_guard persist_fn outage path)
+            for dry_run_flag, apply_arg, sg_flag in ((True, False, False), (True, True, False), (False, False, False), (True, False, True)):
+                if sg_flag:
+                    (media_dir / ".mount_ok").unlink()
+                rt = media_sync.MediaSyncRuntime(_make_settings(dry_run=dry_run_flag, enable_scan_guard=sg_flag), apply=apply_arg)
+                jf = _attach_fakes(rt)
+                with mock.patch.object(jf, "items", create=True, return_value=[]), mock.patch.object(
+                    jf, "users", create=True, return_value=[]
+                ), mock.patch.object(jf, "sessions", create=True, return_value=[]), mock.patch.object(
+                    jf, "health", create=True, return_value=True
+                ):
+                    rt.run_cycle(force_all=True, now_epoch=7000.0)
+                    self.assertFalse(rt._save_state(force=True))
+                self.assertFalse(state_path.exists(), f"dry-run created state file for {(dry_run_flag, apply_arg, sg_flag)}")
+                self.assertEqual(jf.refresh_calls, 0)
+                if sg_flag:
+                    (media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+
+            # Existing state file: bytes, SHA-256, mtime_ns and mode stay untouched in dry-run (including scan_guard outage)
+            initial = json.dumps({"cards_seen": {"k": 1}, "first_import_scan": default_first_import_scan_state()}).encode("utf-8")
+            state_path.write_bytes(initial)
+            os.chmod(state_path, 0o600)
+            os.utime(state_path, ns=(1700000000_000000000, 1700000000_000000000))
+            before_sha = hashlib.sha256(state_path.read_bytes()).hexdigest()
+            before_mtime = state_path.stat().st_mtime_ns
+
+            (media_dir / ".mount_ok").unlink()
+            for sg_flag in (False, True):
+                rt_existing = media_sync.MediaSyncRuntime(_make_settings(dry_run=True, enable_scan_guard=sg_flag), apply=False)
+                jf_existing = _attach_fakes(rt_existing)
+                with mock.patch.object(jf_existing, "items", create=True, return_value=[]), mock.patch.object(
+                    jf_existing, "users", create=True, return_value=[]
+                ), mock.patch.object(jf_existing, "sessions", create=True, return_value=[]), mock.patch.object(
+                    jf_existing, "health", create=True, return_value=True
+                ):
+                    rt_existing.run_cycle(force_all=True, now_epoch=7010.0)
+                    self.assertFalse(rt_existing._save_state(force=True))
+                self.assertEqual(hashlib.sha256(state_path.read_bytes()).hexdigest(), before_sha)
+                self.assertEqual(state_path.stat().st_mtime_ns, before_mtime)
+                self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+                self.assertEqual(jf_existing.refresh_calls, 0)
+            (media_dir / ".mount_ok").write_text("ok\n", encoding="utf-8")
+
+            # Apply mode still persists atomically with 0600 and preserves dedupe across restart
+            s_apply = _make_settings(dry_run=False, enable_scan_guard=False)
+            rt_apply1 = media_sync.MediaSyncRuntime(s_apply, apply=True)
+            jf_apply = _attach_fakes(rt_apply1)
+            with mock.patch.object(jf_apply, "items", create=True, return_value=[]), mock.patch.object(
+                jf_apply, "users", create=True, return_value=[]
+            ), mock.patch.object(jf_apply, "sessions", create=True, return_value=[]), mock.patch.object(
+                jf_apply, "health", create=True, return_value=True
+            ):
+                rt_apply1.run_cycle(force_all=True, now_epoch=7100.0)
+                self.assertEqual(jf_apply.refresh_calls, 1)
+                self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+                persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["first_import_scan"]["libraries"]["srv-1:lib-m"]["status"], "pending_verify")
+                self.assertNotEqual(hashlib.sha256(state_path.read_bytes()).hexdigest(), before_sha)
+
+                rt_apply2 = media_sync.MediaSyncRuntime(s_apply, apply=True)
+                rt_apply2.jellyfin = jf_apply  # type: ignore[assignment]
+                rt_apply2.radarr = rt_apply1.radarr  # type: ignore[assignment]
+                rt_apply2.run_cycle(force_all=True, now_epoch=7160.0)
+                self.assertEqual(jf_apply.refresh_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

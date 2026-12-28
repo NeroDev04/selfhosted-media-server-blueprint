@@ -321,6 +321,8 @@ class MediaSyncRuntime:
         return True
 
     def _save_state(self, *, force: bool = False) -> bool:
+        if not self.apply_mode:
+            return False
         if not self._state_dir_safe_to_write():
             return False
         data = {

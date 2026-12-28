@@ -369,7 +369,7 @@ class MediaSyncSubsystemTests(unittest.TestCase):
                 self.assertEqual(len(run2["events"]), 0)
                 self.assertTrue((data / "heartbeat").is_file())
                 self.assertNotIn(SYNTH_SECRET, json.dumps(run1))
-                self.assertNotIn(SYNTH_SECRET, (data / "state.json").read_text(encoding="utf-8"))
+                self.assertFalse((data / "state.json").exists())
 
                 # Failure isolation: Sonarr 500/503 does not crash cycle & blocks retention fail-closed
                 state.fail_sonarr = True

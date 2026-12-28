@@ -289,6 +289,7 @@ class ScanGuardTests(unittest.TestCase):
                 media_dir=str(media_d),
                 require_separate_device=False,
                 state_file=str(data_d / "media_sync_state.json"),
+                dry_run=False,
                 enable_scan_guard=True,
             )
             d_in = media_sync.MediaSyncRuntime(s_in_data, apply=True)

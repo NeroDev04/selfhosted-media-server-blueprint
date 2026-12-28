@@ -230,6 +230,7 @@ class SyncSettings:
     scan_guard_pause_jellyfin_task: bool = False
     scan_guard_alerts_enabled: bool = False
     scan_guard_confirm_identity_hash: str = ""
+    enable_first_import_scan: bool = True
 
     @classmethod
     def from_env(cls) -> SyncSettings:
@@ -372,6 +373,7 @@ class SyncSettings:
             scan_guard_pause_jellyfin_task=env_bool("MEDIA_SYNC_SCAN_GUARD_PAUSE_JELLYFIN_TASK", False),
             scan_guard_alerts_enabled=env_bool("MEDIA_SYNC_SCAN_GUARD_ALERTS_ENABLED", False),
             scan_guard_confirm_identity_hash=env_str("MEDIA_SYNC_SCAN_GUARD_CONFIRM_IDENTITY_HASH", ""),
+            enable_first_import_scan=env_bool("MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN", True),
         )
 
     def validate(self) -> list[str]:

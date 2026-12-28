@@ -936,6 +936,19 @@
       "requires_profiles": ["automation"]
     },
     {
+      "id": "enable_first_import_scan",
+      "env_key": "MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN",
+      "category": "automation",
+      "type": "bool",
+      "title": "One-Time First-Import Library Scan (Jellyfin 12)",
+      "description": "Triggers one coalesced POST /Library/Refresh after the first real imported movie/episode file lands in an empty, monitored local Jellyfin library so inotify watches are registered (safe dry-run respected; skips populated, monitor-off, and NFS/SMB libraries).",
+      "prerequisites": ["Profile `automation` enabled, Jellyfin API key, and Radarr/Sonarr configured."],
+      "impact": "Persists per-library state inside `media_sync_state.json` (0600) with bounded backoff; zero periodic full scans.",
+      "default": true,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
       "id": "retention_delete_enabled",
       "env_key": "MEDIA_SYNC_RETENTION_DELETE_ENABLED",
       "category": "storage_retention",

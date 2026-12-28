@@ -366,6 +366,7 @@ def _run_sonarr_episode_backlog_search(
     discovery_cache_ttl_sec: float = 300.0,
     discovery_retry_delay_sec: float = 60.0,
     now_mono: Optional[float] = None,
+    mono_fn: Optional[Callable[[], float]] = None,
     defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
@@ -380,7 +381,8 @@ def _run_sonarr_episode_backlog_search(
         "discovery_incomplete": False,
     }
     ep_fresh = fresh_state if fresh_state is not None else {}
-    cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+    clock_fn = mono_fn if mono_fn is not None else time.monotonic
+    cur_mono = float(clock_fn()) if now_mono is None else float(now_mono)
     ttl_sec = max(0.0, float(discovery_cache_ttl_sec))
     retry_delay_sec = max(0.0, float(discovery_retry_delay_sec))
     grace_sec = max(0.0, float(episode_grace_period_sec))
@@ -414,7 +416,10 @@ def _run_sonarr_episode_backlog_search(
                 discovery_completed = False
 
     if not cache_hit:
-        deadline = cur_mono + max(1.0, float(discovery_time_budget_sec))
+        # Anchor deadline on clock_fn independently of an injected cache timestamp so small
+        # synthetic now_mono values never trip against real uptime while real slow calls still time out.
+        budget_start = cur_mono if now_mono is None else float(clock_fn())
+        deadline = budget_start + max(1.0, float(discovery_time_budget_sec))
         consecutive_errors = 0
         new_eps: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
         new_files: dict[int, Optional[list[str]]] = {}
@@ -426,7 +431,7 @@ def _run_sonarr_episode_backlog_search(
             series_id = series.get("id")
             if series_id is None:
                 continue
-            if time.monotonic() >= deadline:
+            if float(clock_fn()) >= deadline:
                 discovery_completed = False
                 result["discovery_incomplete"] = True
                 break
@@ -654,6 +659,7 @@ def run_backlog_search_task(
     discovery_cache_ttl_sec: float = 300.0,
     discovery_retry_delay_sec: float = 60.0,
     now_mono: Optional[float] = None,
+    mono_fn: Optional[Callable[[], float]] = None,
     defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     """Propose or trigger cooldown-gated searches for monitored missing items."""
@@ -711,6 +717,7 @@ def run_backlog_search_task(
             discovery_cache_ttl_sec=discovery_cache_ttl_sec,
             discovery_retry_delay_sec=discovery_retry_delay_sec,
             now_mono=now_mono,
+            mono_fn=mono_fn,
             defer_alert_mark=defer_alert_mark,
         )
 

@@ -435,12 +435,36 @@ def run_access_sync_task(
                 return result
 
         ok = jellyfin.update_user_policy(uid, desired_policy)
-        if ok:
-            result["applied"].append({"user": uname, "user_id": uid, "changes": diff})
-        else:
+        if not ok:
             result["errors"].append(f"policy_update_failed:{sanitize_text(uname)}")
             result["partial_failure"] = bool(result["applied"])
             result["ok"] = False
+            continue
+        rb_user = _refetch_user(jellyfin, uid)
+        rb_name = str(rb_user.get("Name") or "").strip().lower() if isinstance(rb_user, dict) else ""
+        rb_pol = rb_user.get("Policy") if isinstance(rb_user, dict) else None
+        if not isinstance(rb_user, dict) or rb_name != uname.lower() or not isinstance(rb_pol, dict):
+            result["errors"].append(f"policy_readback_failed:{sanitize_text(uname)}")
+            result["partial_failure"] = bool(result["applied"])
+            result["ok"] = False
+            continue
+        mismatched = False
+        for key in diff:
+            exp_val = desired_policy.get(key)
+            got_val = rb_pol.get(key)
+            if key == "EnabledFolders":
+                if not isinstance(got_val, list) or sorted(str(x) for x in got_val) != sorted(str(x) for x in (exp_val or [])):
+                    mismatched = True
+                    break
+            elif got_val != exp_val:
+                mismatched = True
+                break
+        if mismatched:
+            result["errors"].append(f"policy_readback_mismatch:{sanitize_text(uname)}")
+            result["partial_failure"] = bool(result["applied"])
+            result["ok"] = False
+            continue
+        result["applied"].append({"user": uname, "user_id": uid, "changes": diff})
 
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True

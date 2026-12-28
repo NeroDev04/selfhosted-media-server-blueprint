@@ -473,13 +473,19 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
         self.assertFalse(self.stale_dl.exists())
         self.assertTrue(self.active_dl.exists())
 
-        # Second cycle within retry cooldown: zero duplicate heals/searches/retries/exclusions/tags
+        # Second cycle within the 60s Seerr retry cooldown: zero duplicate heals/searches/retries/exclusions/tags
         prev_q_del = len(self.world.radarr_deleted_queue)
         prev_retries = len(self.world.seerr_retried)
         prev_excl = len(self.world.maint_exclusions)
-        rt.run_cycle(force_all=True, now_epoch=500_060.0)
+        rt.run_cycle(force_all=True, now_epoch=500_050.0)
         self.assertEqual(len(self.world.radarr_deleted_queue), prev_q_del)
         self.assertEqual(len(self.world.seerr_retried), prev_retries)
+        self.assertEqual(len(self.world.maint_exclusions), prev_excl)
+
+        # At exactly +60s, Seerr request healing retries (60s cooldown), while queue/exclusions stay deduplicated.
+        rt.run_cycle(force_all=True, now_epoch=500_060.0)
+        self.assertEqual(len(self.world.radarr_deleted_queue), prev_q_del)
+        self.assertEqual(len(self.world.seerr_retried), prev_retries + 1)
         self.assertEqual(len(self.world.maint_exclusions), prev_excl)
 
     def test_api_error_and_missing_mount_fail_closed(self) -> None:

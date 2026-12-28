@@ -1450,6 +1450,7 @@ class MediaSyncRuntime:
                     favorite_tag=self.s.favorite_tag_name,
                     apply_actions=self.apply_mode,
                     remove_unfavorited=self.s.favorite_sync_remove_unfavorited,
+                    verify_readback=True,
                 )
             except Exception as exc:
                 summary["errors"].append(f"favorite_sync: {type(exc).__name__}")

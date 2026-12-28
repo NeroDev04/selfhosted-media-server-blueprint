@@ -255,6 +255,7 @@ class RetryCircuitBreaker:
         key: str,
         *,
         now: float | None = None,
+        cooldown_sec: float | None = None,
         lockout_sec: float | None = None,
     ) -> tuple[bool, str]:
         ts = time.time() if now is None else now
@@ -272,7 +273,8 @@ class RetryCircuitBreaker:
             if (ts - last) < window:
                 return False, "locked_out"
             return True, "lockout_reprobe"
-        if (ts - last) < self.cooldown_sec:
+        eff_cooldown = self.cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
+        if (ts - last) < eff_cooldown:
             return False, "cooldown"
         return True, "retry"
 

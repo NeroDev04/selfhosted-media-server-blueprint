@@ -144,14 +144,23 @@ def run_backlog_search_task(
     now: float,
     apply_actions: bool,
     max_per_cycle: int = 5,
+    quality_profiles: Optional[dict[int, str]] = None,
 ) -> dict[str, Any]:
     """Propose or trigger cooldown-gated searches for monitored missing items."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "lockout_alerts": [],
+        "blocked": False,
+    }
     if items is None:
         result["blocked"] = True
         result["reason"] = f"{app_name} library unavailable"
         return result
 
+    profiles = quality_profiles or {}
     for item in items:
         if len(result["proposals"]) >= max_per_cycle:
             break
@@ -170,8 +179,27 @@ def run_backlog_search_task(
             continue
         title = _safe_str(item.get("title") or f"item-{item_id}")
         key = f"backlog:{app_name}:{item_id}"
-        allowed, _ = breaker.should_attempt(key, now=now)
+        allowed, reason = breaker.should_attempt(key, now=now)
         if not allowed:
+            if reason == "locked_out":
+                entry = breaker.export().get(key) or {}
+                if not entry.get("lockout_alert_sent"):
+                    last_att = float(entry.get("last_attempt") or now)
+                    resume_ts = int(last_att + breaker.long_lockout_sec)
+                    pid = item.get("qualityProfileId")
+                    p_name = _safe_str(profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
+                    result["lockout_alerts"].append(
+                        {
+                            "service": app_name,
+                            "id": item_id,
+                            "title": title,
+                            "resume_ts": resume_ts,
+                            "profile_name": p_name,
+                            "tmdb_id": item.get("tmdbId"),
+                            "tvdb_id": item.get("tvdbId"),
+                        }
+                    )
+                    breaker.mark_lockout_alert_sent(key)
             continue
         cmd = (
             {"name": "MoviesSearch", "movieIds": [int(item_id)]}
@@ -718,9 +746,17 @@ def run_request_healing_task(
     breaker: RetryCircuitBreaker,
     now: float,
     apply_actions: bool,
+    show_requester: bool = False,
 ) -> dict[str, Any]:
     """Propose or apply retries on failed Seerr requests within retry budget."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "lockout_alerts": [],
+        "blocked": False,
+    }
     if requests is None:
         result["blocked"] = True
         result["reason"] = "seerr requests unavailable"
@@ -736,8 +772,23 @@ def run_request_healing_task(
         if rid is None:
             continue
         key = f"seerr_retry:{rid}"
-        allowed, _ = breaker.should_attempt(key, now=now)
+        allowed, reason = breaker.should_attempt(key, now=now)
         if not allowed:
+            if reason == "locked_out":
+                entry = breaker.export().get(key) or {}
+                if not entry.get("lockout_alert_sent"):
+                    by = req.get("requestedBy") if isinstance(req.get("requestedBy"), dict) else {}
+                    req_name = _safe_str(by.get("displayName") or by.get("username") or "") if show_requester else ""
+                    result["lockout_alerts"].append(
+                        {
+                            "service": "seerr",
+                            "request_id": rid,
+                            "media_type": _safe_str(req.get("type") or "media"),
+                            "retries": int(entry.get("retries") or breaker.max_retries),
+                            "requester_name": req_name,
+                        }
+                    )
+                    breaker.mark_lockout_alert_sent(key)
             continue
         result["proposals"].append({"service": "seerr", "request_id": rid, "action": "retry"})
         if apply_actions:
@@ -766,6 +817,7 @@ def run_usenet_cleanup_task(
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
+        "unmatched_alerts": [],
         "errors": [],
         "partial_failure": False,
         "blocked": False,
@@ -842,6 +894,7 @@ def run_unfound_movies_task(
     grace_sec: float,
     now: float,
     queued_movie_ids: Optional[set[int]] = None,
+    quality_profiles: Optional[dict[int, str]] = None,
 ) -> dict[str, Any]:
     """Read-only monitor emitting one-time alerts for released, unqueued monitored missing movies past grace period."""
     import datetime
@@ -852,6 +905,7 @@ def run_unfound_movies_task(
         result["reason"] = "radarr library unavailable"
         return result
 
+    profiles = quality_profiles or {}
     cur_now = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc)
     queued_ids = queued_movie_ids or set()
     live_missing: set[str] = set()
@@ -877,7 +931,17 @@ def run_unfound_movies_task(
         if mid in alerted_ids:
             continue
         title = _safe_str(movie.get("title") or f"movie-{mid}")
-        alert = {"service": "radarr", "id": movie["id"], "title": title, "age_hours": round(age_sec / 3600.0, 1)}
+        pid = movie.get("qualityProfileId")
+        p_name = _safe_str(profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
+        alert = {
+            "service": "radarr",
+            "id": movie["id"],
+            "title": title,
+            "year": movie.get("year"),
+            "tmdb_id": movie.get("tmdbId"),
+            "profile_name": p_name,
+            "age_hours": round(age_sec / 3600.0, 1),
+        }
         result["proposals"].append(alert)
         result["alerts"].append(alert)
         alerted_ids.add(mid)
@@ -907,6 +971,7 @@ def run_sab_queue_control_task(
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
+        "unmatched_alerts": [],
         "errors": [],
         "partial_failure": False,
         "blocked": False,
@@ -995,6 +1060,7 @@ def run_force_import_task(
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
+        "unmatched_alerts": [],
         "errors": [],
         "partial_failure": False,
         "blocked": False,
@@ -1133,6 +1199,7 @@ def run_orphan_alias_import_task(
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
+        "unmatched_alerts": [],
         "errors": [],
         "partial_failure": False,
         "blocked": False,
@@ -1184,6 +1251,29 @@ def run_orphan_alias_import_task(
             if isinstance(it, dict) and match_orphan_candidate(entry.name, [it], media_type=media_type) is not None
         ]
         if len(matches) != 1:
+            video_exts = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts")
+            has_video = False
+            try:
+                for root_p, _, files in os.walk(entry, followlinks=False):
+                    for fname in files:
+                        low = fname.lower()
+                        if low.endswith(video_exts) and "sample" not in low:
+                            fpath = Path(root_p) / fname
+                            if not fpath.is_symlink() and fpath.stat(follow_symlinks=False).st_size >= min_bytes:
+                                has_video = True
+                                break
+                    if has_video:
+                        break
+            except OSError:
+                has_video = False
+            if has_video:
+                result["unmatched_alerts"].append(
+                    {
+                        "service": app_name,
+                        "folder": sanitize_text(entry.name)[:120],
+                        "reason": "ambiguous_match" if len(matches) > 1 else "no_library_match",
+                    }
+                )
             continue
 
         cands = client.manual_import_candidates(str(entry))

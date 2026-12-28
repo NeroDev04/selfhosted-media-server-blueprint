@@ -333,33 +333,55 @@ class MediaSyncRuntime:
         except OSError:
             pass
 
-    def _emit_card(self, dedup_key: str, card: dict[str, Any], *, now: float) -> Optional[dict[str, Any]]:
-        if not self.cards.should_emit(dedup_key, now=now):
+    def _emit_card(
+        self,
+        dedup_key: str,
+        card: dict[str, Any],
+        *,
+        now: float,
+        banner_bytes: Optional[bytes] = None,
+        banner_alt: str = "",
+        dedup_ttl_override: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        if dedup_ttl_override is not None:
+            prev_ttl = self.cards.dedup_ttl_sec
+            self.cards.dedup_ttl_sec = max(0.0, float(dedup_ttl_override))
+            try:
+                should = self.cards.should_emit(dedup_key, now=now)
+            finally:
+                self.cards.dedup_ttl_sec = prev_ttl
+        else:
+            should = self.cards.should_emit(dedup_key, now=now)
+        if not should:
             return None
+        eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
         if self.apply_mode and self.notifier.enabled:
             payload = card_to_webhook_payload(
                 card,
                 notify_format=self.s.notify_format,
                 source="media-sync",
+                lang=eff_lang,
                 card_style=self.s.discord_card_style,
             )
-            banner_png = None
-            if self.s.notify_format.lower() == "discord" and self.s.discord_card_style == "modern":
+            eff_banner = banner_bytes
+            if eff_banner is None and self.s.notify_format.lower() == "discord" and self.s.discord_card_style == "modern":
                 from toolkit.sync_banners import render_status_banner
 
                 lines = card.get("lines", [])
-                banner_png = render_status_banner(
+                eff_banner = render_status_banner(
                     eyebrow=str(card.get("event_type") or "STATUS"),
                     title=str(card.get("title") or "Event"),
                     subtitle=str(lines[0]) if lines else "",
                     severity=str(card.get("severity") or "info"),
+                    lang=eff_lang,
                 )
             self.notifier.send(
                 payload.get("title", card["title"]),
                 card.get("lines", []),
                 severity=card["severity"],
-                banner_bytes=banner_png,
-                banner_alt=str(card.get("title") or "Status"),
+                lang=eff_lang,
+                banner_bytes=eff_banner,
+                banner_alt=banner_alt or str(card.get("title") or "Status"),
             )
         return card
 
@@ -756,7 +778,7 @@ class MediaSyncRuntime:
                                 for rec in q_recs:
                                     if isinstance(rec, dict) and rec.get("title"):
                                         ar_terms.add(str(rec["title"]))
-                        summary["tasks"]["auto_retention"] = run_auto_retention_task(
+                        ar_res = run_auto_retention_task(
                             radarr=self.radarr,
                             sonarr=self.sonarr,
                             jellyfin=self.jellyfin,
@@ -775,6 +797,80 @@ class MediaSyncRuntime:
                             apply_actions=self.apply_mode,
                             now_ts=now,
                         )
+                        summary["tasks"]["auto_retention"] = ar_res
+                        eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                        exh = ar_res.get("exhausted_alert")
+                        if isinstance(exh, dict):
+                            st_n = int(exh["stage"])
+                            used_p = float(exh["used_pct"])
+                            trig_p = float(exh["trigger_pct"])
+                            tgt_p = float(exh["target_pct"])
+                            if eff_lang == "de":
+                                ex_title = f"Stufe {st_n} · Keine löschbaren Medien verfügbar" if st_n < 3 else "Stufe 3 · Kritischer Speicherstand"
+                                ex_lines = [
+                                    f"Speicher zu {used_p:.1f} % belegt · Stufe {st_n} ({trig_p:g} % -> {tgt_p:g} %)".replace(".", ","),
+                                    "Alle verbleibenden Medien sind durch Schutz-Tags, Favoriten, Fristen oder aktive Streams geschützt.",
+                                ]
+                                if exh.get("sab_paused"):
+                                    ex_lines.append("SABnzbd wurde automatisch pausiert.")
+                                ex_eyebrow = "SPEICHERVERWALTUNG"
+                            else:
+                                ex_title = f"Stage {st_n} · No eligible media for cleanup" if st_n < 3 else "Stage 3 · Critical storage level"
+                                ex_lines = [
+                                    f"Storage {used_p:.1f}% used · Stage {st_n} ({trig_p:g}% -> {tgt_p:g}%)",
+                                    "All remaining items are protected by tags, favorites, grace periods, or active streams.",
+                                ]
+                                if exh.get("sab_paused"):
+                                    ex_lines.append("SABnzbd was paused automatically.")
+                                ex_eyebrow = "STORAGE"
+                            st_banner = None
+                            if self.s.notify_format.lower() == "discord" and self.s.discord_card_style == "modern":
+                                from toolkit.sync_banners import render_storage_banner
+
+                                st_banner = render_storage_banner(
+                                    used_pct=used_p,
+                                    stage=st_n,
+                                    stage1_trigger_pct=self.s.storage_stage1_trigger_pct,
+                                    stage2_trigger_pct=self.s.storage_stage2_trigger_pct,
+                                    stage3_trigger_pct=self.s.storage_stage3_trigger_pct,
+                                    subtitle=ex_lines[0],
+                                    lang=eff_lang,
+                                )
+                            ev = self._emit_card(
+                                f"storage_exhausted:s{st_n}",
+                                build_event_card(
+                                    ex_eyebrow,
+                                    ex_title,
+                                    ex_lines,
+                                    severity="error" if st_n >= 3 else ("warn" if st_n == 2 else "info"),
+                                ),
+                                now=now,
+                                banner_bytes=st_banner,
+                                banner_alt=f"{ex_eyebrow}: {ex_title}",
+                            )
+                            if ev:
+                                summary["events"].append(ev)
+                        for del_item in ar_res.get("deleted") or []:
+                            if not isinstance(del_item, dict):
+                                continue
+                            d_key = f"auto_del:{del_item.get('service')}:{del_item.get('kind')}:{del_item.get('id')}:{del_item.get('season_number')}"
+                            d_title = str(del_item.get("title") or "Media item")
+                            ev_d = self._emit_card(
+                                d_key,
+                                build_event_card(
+                                    "MEDIENLÖSCHUNG" if eff_lang == "de" else "MEDIA CLEANUP",
+                                    f"Bereinigt: {d_title}" if eff_lang == "de" else f"Cleaned up: {d_title}",
+                                    [
+                                        f"Typ: {del_item.get('kind')}",
+                                        f"Dienst: {del_item.get('service')}" if eff_lang == "de" else f"Service: {del_item.get('service')}",
+                                    ],
+                                    severity="info",
+                                ),
+                                now=now,
+                                dedup_ttl_override=60.0,
+                            )
+                            if ev_d:
+                                summary["events"].append(ev_d)
                     except Exception as exc:
                         summary["errors"].append(f"auto_retention: {type(exc).__name__}")
 
@@ -825,14 +921,50 @@ class MediaSyncRuntime:
                 if not client.configured:
                     continue
                 try:
-                    summary["tasks"][f"backlog_search_{app_name}"] = run_backlog_search_task(
+                    bl_profiles: dict[int, str] = {}
+                    if self.s.notify_webhook_url and hasattr(client, "quality_profiles"):
+                        bl_profiles = {
+                            int(p["id"]): str(p.get("name") or "")
+                            for p in (client.quality_profiles() or [])
+                            if isinstance(p, dict) and p.get("id") is not None and p.get("name")
+                        }
+                    bl_res = run_backlog_search_task(
                         app_name=app_name,
                         client=client,
                         items=client.library(ep),
                         breaker=self.breaker,
                         now=now,
                         apply_actions=self.apply_mode,
+                        quality_profiles=bl_profiles or None,
                     )
+                    summary["tasks"][f"backlog_search_{app_name}"] = bl_res
+                    eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                    for alert in bl_res.get("lockout_alerts") or []:
+                        resume_ts = int(alert["resume_ts"])
+                        eyebrow = ("SERIENSUCHE" if app_name == "sonarr" else "FILMSUCHE") if eff_lang == "de" else (
+                            "SERIES SEARCH" if app_name == "sonarr" else "MOVIE SEARCH"
+                        )
+                        lines = [
+                            (
+                                f"Suche pausiert · Nächste Prüfung frühestens <t:{resume_ts}:R>"
+                                if eff_lang == "de"
+                                else f"Search paused · next check <t:{resume_ts}:R>"
+                            ),
+                            (
+                                "Kein passendes Release gefunden. Pause schützt vor Indexer-Sperre."
+                                if eff_lang == "de"
+                                else "No matching release found. Pause avoids indexer lockout."
+                            ),
+                        ]
+                        if alert.get("profile_name"):
+                            lines.append(f"{'Profil' if eff_lang == 'de' else 'Profile'}: {alert['profile_name']}")
+                        ev = self._emit_card(
+                            f"backlog_lockout:{app_name}:{alert['id']}",
+                            build_event_card(eyebrow, str(alert["title"]), lines, severity="warn"),
+                            now=now,
+                        )
+                        if ev:
+                            summary["events"].append(ev)
                 except Exception as exc:
                     summary["errors"].append(f"backlog_search_{app_name}: {type(exc).__name__}")
 
@@ -935,13 +1067,47 @@ class MediaSyncRuntime:
 
         if self.s.enable_request_healing and self.seerr.configured:
             try:
-                summary["tasks"]["request_healing"] = run_request_healing_task(
+                rh_res = run_request_healing_task(
                     seerr=self.seerr,
                     requests=seerr_reqs,
                     breaker=self.breaker,
                     now=now,
                     apply_actions=self.apply_mode,
+                    show_requester=self.s.live_cards_show_requester,
                 )
+                summary["tasks"]["request_healing"] = rh_res
+                eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                for alert in rh_res.get("lockout_alerts") or []:
+                    lines = [
+                        (
+                            f"Wiederholungen erschöpft ({alert['retries']} Versuche)"
+                            if eff_lang == "de"
+                            else f"Retries exhausted ({alert['retries']} attempts)"
+                        ),
+                        f"{'Anfrage' if eff_lang == 'de' else 'Request'}: #{alert['request_id']} ({alert['media_type']})",
+                    ]
+                    if self.s.live_cards_show_requester and alert.get("requester_name"):
+                        lines.append(
+                            f"Angefragt von: {alert['requester_name']}"
+                            if eff_lang == "de"
+                            else f"Requested by: {alert['requester_name']}"
+                        )
+                    ev = self._emit_card(
+                        f"seerr_lockout:{alert['request_id']}",
+                        build_event_card(
+                            "ANFRAGE-FEHLER" if eff_lang == "de" else "REQUEST ERROR",
+                            (
+                                f"Anfrage-Fehler · #{alert['request_id']}"
+                                if eff_lang == "de"
+                                else f"Request failed · #{alert['request_id']}"
+                            ),
+                            lines,
+                            severity="error",
+                        ),
+                        now=now,
+                    )
+                    if ev:
+                        summary["events"].append(ev)
             except Exception as exc:
                 summary["errors"].append(f"request_healing: {type(exc).__name__}")
 
@@ -1042,21 +1208,57 @@ class MediaSyncRuntime:
                     int(r["movieId"]) for r in (arr_queues.get("radarr") or [])
                     if isinstance(r, dict) and r.get("movieId") is not None
                 }
+                radarr_movies = self.radarr.library("/api/v3/movie")
                 unfound_res = run_unfound_movies_task(
-                    movies=self.radarr.library("/api/v3/movie"),
+                    movies=radarr_movies,
                     alerted_ids=self._unfound_alerted,
                     grace_sec=self.s.unfound_grace_sec,
                     now=now,
                     queued_movie_ids=q_movie_ids,
                 )
                 summary["tasks"]["unfound_movies"] = unfound_res
-                for alert in unfound_res.get("alerts") or []:
+                unfound_alerts = unfound_res.get("alerts") or []
+                radarr_profiles: dict[int, str] = {}
+                if unfound_alerts and hasattr(self.radarr, "quality_profiles"):
+                    radarr_profiles = {
+                        int(p["id"]): str(p.get("name") or "")
+                        for p in (self.radarr.quality_profiles() or [])
+                        if isinstance(p, dict) and p.get("id") is not None and p.get("name")
+                    }
+                eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                for alert in unfound_alerts:
+                    mv_obj = next(
+                        (m for m in (radarr_movies or []) if isinstance(m, dict) and m.get("id") == alert["id"]),
+                        {},
+                    ) if radarr_profiles else {}
+                    pid = mv_obj.get("qualityProfileId") if isinstance(mv_obj, dict) else None
+                    p_name = radarr_profiles.get(int(pid), "") if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
+                    lines = [
+                        (
+                            "Suche läuft weiter (RSS und automatische Nachsuche bleiben aktiv)."
+                            if eff_lang == "de"
+                            else "Search continues (RSS and automatic backlog search remain active)."
+                        ),
+                        f"{'Alter' if eff_lang == 'de' else 'Age'}: {alert['age_hours']} h",
+                    ]
+                    if p_name:
+                        lines.append(f"{'Profil' if eff_lang == 'de' else 'Profile'}: {p_name}")
+                    if self.s.live_cards_show_requester and self.seerr.configured and hasattr(self.seerr, "requester_and_status"):
+                        ri = self.seerr.requester_and_status(alert["title"], tmdb_id=alert.get("tmdb_id"))
+                        if ri.get("name"):
+                            lines.append(
+                                f"Angefragt von: {ri['name']}" if eff_lang == "de" else f"Requested by: {ri['name']}"
+                            )
                     ev = self._emit_card(
                         f"unfound:radarr:{alert['id']}",
                         build_event_card(
-                            "unfound_movie",
-                            f"No release found: {alert['title']}",
-                            [f"Age: {alert['age_hours']} h", "Action: manual indexer/profile check"],
+                            "FILMSUCHE" if eff_lang == "de" else "MOVIE SEARCH",
+                            (
+                                f"Kein Release verfügbar · {alert['title']}"
+                                if eff_lang == "de"
+                                else f"No release found: {alert['title']}"
+                            ),
+                            lines,
                             severity="warn",
                         ),
                         now=now,
@@ -1169,7 +1371,7 @@ class MediaSyncRuntime:
                 if not client.configured:
                     continue
                 try:
-                    summary["tasks"][f"orphan_import_{app_name}"] = run_orphan_alias_import_task(
+                    oi_res = run_orphan_alias_import_task(
                         app_name=app_name,
                         client=client,
                         library_items=client.library(ep),
@@ -1181,6 +1383,29 @@ class MediaSyncRuntime:
                         min_size_mb=self.s.force_import_min_size_mb,
                         apply_actions=self.apply_mode,
                     )
+                    summary["tasks"][f"orphan_import_{app_name}"] = oi_res
+                    eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                    for u_alert in oi_res.get("unmatched_alerts") or []:
+                        label = str(u_alert["folder"]) if not self.s.live_cards_minimize_data else f"{app_name} orphan download"
+                        ev_u = self._emit_card(
+                            f"orphan_unmatched:{app_name}:{u_alert['folder']}",
+                            build_event_card(
+                                "IMPORT-PRÜFUNG" if eff_lang == "de" else "IMPORT CHECK",
+                                "Import prüfen" if eff_lang == "de" else "Check import",
+                                [
+                                    (
+                                        "Download abgeschlossen, aber kein eindeutiger Eintrag in der Warteschlange."
+                                        if eff_lang == "de"
+                                        else "Download completed with no unambiguous queue match."
+                                    ),
+                                    f"{'Ordner' if eff_lang == 'de' else 'Folder'}: {label}",
+                                ],
+                                severity="warn",
+                            ),
+                            now=now,
+                        )
+                        if ev_u:
+                            summary["events"].append(ev_u)
                 except Exception as exc:
                     summary["errors"].append(f"orphan_import_{app_name}: {type(exc).__name__}")
 

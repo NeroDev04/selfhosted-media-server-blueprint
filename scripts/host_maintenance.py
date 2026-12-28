@@ -297,7 +297,11 @@ def host_preflight(
         else:
             fetcher = get_json or (lambda u, h, t: HttpClient().get_json(u, headers=h, timeout=t, max_retries=0))
             try:
-                sessions = fetcher(f"{jf_url}/Sessions", {"X-Emby-Token": jf_key}, timeout)
+                sessions = fetcher(
+                    f"{jf_url}/Sessions",
+                    {"Authorization": f'MediaBrowser Token="{jf_key}"'},
+                    timeout,
+                )
                 if count_active_streams(sessions) > 0:
                     reasons.append("jellyfin playback active")
             except Exception as exc:

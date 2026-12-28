@@ -368,8 +368,13 @@ def main() -> int:
         _assert_no_secrets(app2_cp.stdout + app2_cp.stderr, all_secrets, "bootstrap apply #2")
         app2_json = json.loads(app2_cp.stdout)
         assert app2_json["ok"]
-        statuses = {a["status"] for a in app2_json["actions"]}
-        assert statuses == {"exists"}, f"Expected idempotent exists-only statuses, got {statuses}"
+        # On a fresh Jellyfin instance with 0 libraries created yet, read-only library_monitor
+        # inspection reports manual_step_required for missing movies/tvshows libraries; all
+        # wired links and presets must be strictly idempotent ("exists").
+        non_jf_statuses = {a["status"] for a in app2_json["actions"] if a["kind"] != "library_monitor"}
+        jf_manual = {a["target"] for a in app2_json["actions"] if a["kind"] == "library_monitor" and a["status"] == "manual_step_required"}
+        assert non_jf_statuses == {"exists"}, f"Expected idempotent exists-only statuses, got {app2_json['actions']}"
+        assert jf_manual == {"movies", "tvshows"}, f"Expected missing-library manual steps for movies/tvshows, got {app2_json['actions']}"
         assert _snapshot_arr_state("http://127.0.0.1:7878", radarr_key) == r_state1
         assert _snapshot_arr_state("http://127.0.0.1:8989", sonarr_key) == s_state1
         print("BOOTSTRAP_IDEMPOTENCY_OK (0 changes on 2nd apply)")
@@ -903,8 +908,19 @@ def main() -> int:
             qs_vf = urllib.parse.urlencode(
                 {"name": "Movies", "collectionType": "movies", "paths": "/data/media/movies", "refreshLibrary": "true"}
             )
-            st_vf, _ = _http_req("POST", f"http://127.0.0.1:8096/Library/VirtualFolders?{qs_vf}", headers=jf_auth_hdr)
+            st_vf, _ = _http_req(
+                "POST",
+                f"http://127.0.0.1:8096/Library/VirtualFolders?{qs_vf}",
+                headers=jf_auth_hdr,
+                payload={"LibraryOptions": {"EnableRealtimeMonitor": True}},
+            )
             assert st_vf in (200, 204), f"Failed creating Jellyfin Movies library: HTTP {st_vf}"
+            st_vf_get, body_vf_get = _http_req("GET", "http://127.0.0.1:8096/Library/VirtualFolders", headers=jf_auth_hdr)
+            assert st_vf_get == 200, f"GET /Library/VirtualFolders failed: HTTP {st_vf_get}"
+            vf_list = json.loads(body_vf_get)
+            mv_libs = [x for x in vf_list if isinstance(x, dict) and str(x.get("CollectionType") or "").lower() == "movies"]
+            assert mv_libs and (mv_libs[0].get("LibraryOptions") or {}).get("EnableRealtimeMonitor") is True, mv_libs
+            print("JELLYFIN_LIVE_REALTIME_MONITOR_ENABLED_OK")
             movies_found = []
             for _ in range(30):
                 st_m, body_m = _http_req(

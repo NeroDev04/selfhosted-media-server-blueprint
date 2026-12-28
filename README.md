@@ -23,7 +23,7 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 - **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **267/267** isolated unit/integration tests, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **271/271** isolated unit/integration tests, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 
@@ -68,7 +68,7 @@ docker compose config >/dev/null
 docker compose up -d
 ```
 
-See [QUICKSTART.md](QUICKSTART.md) for mount-canary setup and [FIRST_RUN.md](FIRST_RUN.md) for service wiring (`bootstrap_stack.py`), storage layout, reverse-proxy setup, and upgrades.
+See [QUICKSTART.md](QUICKSTART.md) for mount-canary setup and [FIRST_RUN.md](FIRST_RUN.md) for service wiring (`bootstrap_stack.py`), **Jellyfin real-time library monitoring** (`EnableRealtimeMonitor=true` for local drives vs. manual/12h scan fallback on NFS/SMB; read-only per-library status in `install.py --doctor` & bootstrap preview), storage layout, reverse-proxy setup, and upgrades.
 
 ## Prerequisites & Security Boundaries
 

@@ -124,6 +124,13 @@ UI_STRINGS_EN: dict[str, str] = {
     "doctor_services_title": "\nSelected project services (docker compose ps):",
     "doctor_oneshot_tag": "one-shot",
     "doctor_http_title": "\nLocal HTTP checks (loopback known services only):",
+    "doctor_jf_libs_title": "\nJellyfin library real-time monitoring (read-only):",
+    "doctor_jf_libs_no_key": "JELLYFIN_API_KEY not set — skipped library monitoring check.",
+    "doctor_jf_libs_unavailable": "Unable to read /Library/VirtualFolders (check API key and Jellyfin status).",
+    "doctor_jf_libs_missing": "No movies or tvshows library found yet.",
+    "doctor_jf_rt_on": "EnableRealtimeMonitor=true",
+    "doctor_jf_rt_off": "EnableRealtimeMonitor=false (local drives: enable; NFS/SMB: manual/12h fallback)",
+    "doctor_jf_rt_unknown": "EnableRealtimeMonitor=unknown",
     "doctor_issues_title": "\nIssues:",
     "doctor_next_steps_title": "\nSafe manual next steps:",
     "doctor_port_note": "\nNote: Own running services occupying their configured ports are expected and never reported as conflicts.",
@@ -319,6 +326,18 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"^Local HTTP (?:health )?check failed for ([^ ]+) \(([^)]+)\)\.$"),
         r"Lokaler HTTP-Check fehlgeschlagen für \1 (\2).",
+    ),
+    (
+        re.compile(r"^Jellyfin library '([^']+)' \(([^)]+)\) has EnableRealtimeMonitor=false — new imports stay hidden until the 12h scan \(even Media/Updated 204\)\. Enable for local drives; on NFS/SMB keep manual/12h fallback\.$"),
+        r"Jellyfin-Bibliothek '\1' (\2) hat EnableRealtimeMonitor=false — neue Importe bleiben bis zum 12h-Scan unsichtbar (auch bei Media/Updated 204). Für lokale Laufwerke aktivieren; bei NFS/SMB manuellen Scan/12h-Fallback beibehalten.",
+    ),
+    (
+        re.compile(r"^Jellyfin library '([^']+)' \(([^)]+)\) did not report EnableRealtimeMonitor status\.$"),
+        r"Jellyfin-Bibliothek '\1' (\2) hat keinen EnableRealtimeMonitor-Status gemeldet.",
+    ),
+    (
+        re.compile(r"^Unable to read Jellyfin libraries via GET /Library/VirtualFolders \(([^)]+)\); ensure Jellyfin uses Authorization: MediaBrowser Token authentication\.$"),
+        r"Jellyfin-Bibliotheken konnten via GET /Library/VirtualFolders nicht gelesen werden (\1); Authentifizierung via Authorization: MediaBrowser Token prüfen.",
     ),
     (
         re.compile(r"^Resume explicitly after review: (.+)$"),

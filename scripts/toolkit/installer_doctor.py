@@ -26,6 +26,7 @@ from typing import Any
 import healthcheck
 from toolkit import installer_core as ic
 from toolkit.scan_guard import summarize_scan_guard_for_doctor
+from toolkit.sync_clients import summarize_library_realtime_monitoring
 from toolkit.http_client import HttpClient, sanitize_text
 
 # Services defined with ``restart: "no"`` in docker-compose.yml.
@@ -495,6 +496,74 @@ def run_doctor(
     elif running_svcs:
         warnings.append(f"HTTP probes skipped because BIND_ADDRESS={bind_raw!r} is non-loopback.")
 
+    # Read-only Jellyfin library real-time monitoring inspection (zero mutations, no token echo)
+    jellyfin_libraries: dict[str, Any] = {
+        "status": "skipped",
+        "libraries": [],
+        "disabled_count": 0,
+        "unknown_count": 0,
+        "missing_movie_library": None,
+        "missing_tv_library": None,
+    }
+    jf_key = str(env_map.get("JELLYFIN_API_KEY") or "").strip()
+    if is_loopback and "jellyfin" in running_svcs and jf_url:
+        if not jf_key:
+            jellyfin_libraries["status"] = "skipped_no_key"
+        else:
+            vf_url = f"{jf_url}/Library/VirtualFolders"
+            jf_hdr = {"Authorization": f'MediaBrowser Token="{jf_key}"'}
+            vf_data: Any = None
+            vf_ok = False
+            vf_detail = ""
+            if hasattr(client, "request_raw"):
+                st_vf, _ct_vf, raw_vf, err_vf = client.request_raw(
+                    "GET", vf_url, headers=jf_hdr, timeout=timeout, allow_redirects=False, disable_proxy=True
+                )
+                if err_vf is None and st_vf == 200:
+                    try:
+                        parsed_vf = json.loads((raw_vf or "").strip())
+                        if isinstance(parsed_vf, list):
+                            vf_data = parsed_vf
+                            vf_ok = True
+                        else:
+                            vf_detail = "unexpected JSON type (expected list)"
+                    except json.JSONDecodeError:
+                        vf_detail = "invalid JSON response"
+                else:
+                    vf_detail = sanitize_text(err_vf) if err_vf is not None else f"HTTP {st_vf}"
+            else:
+                st_vf, body_vf, err_vf = client.request(
+                    "GET", vf_url, headers=jf_hdr, timeout=timeout, max_retries=0
+                )
+                if err_vf is None and st_vf == 200 and isinstance(body_vf, list):
+                    vf_data = body_vf
+                    vf_ok = True
+                else:
+                    vf_detail = sanitize_text(err_vf) if err_vf is not None else f"HTTP {st_vf}"
+            if vf_ok:
+                jellyfin_libraries = summarize_library_realtime_monitoring(vf_data)
+                if jellyfin_libraries["status"] == "missing":
+                    warnings.append("No Jellyfin movies or tvshows library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).")
+                else:
+                    if jellyfin_libraries.get("missing_movie_library"):
+                        warnings.append("No Jellyfin movies library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).")
+                    if jellyfin_libraries.get("missing_tv_library"):
+                        warnings.append("No Jellyfin tvshows library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).")
+                for lib in jellyfin_libraries["libraries"]:
+                    if lib["relevant"] and lib["enable_realtime_monitor"] is False:
+                        warnings.append(
+                            f"Jellyfin library '{lib['name']}' ({lib['collection_type']}) has EnableRealtimeMonitor=false — new imports stay hidden until the 12h scan (even Media/Updated 204). Enable for local drives; on NFS/SMB keep manual/12h fallback."
+                        )
+                    elif lib["relevant"] and lib["enable_realtime_monitor"] is None:
+                        warnings.append(
+                            f"Jellyfin library '{lib['name']}' ({lib['collection_type']}) did not report EnableRealtimeMonitor status."
+                        )
+            else:
+                jellyfin_libraries["status"] = "unavailable"
+                warnings.append(
+                    f"Unable to read Jellyfin libraries via GET /Library/VirtualFolders ({vf_detail}); ensure Jellyfin uses Authorization: MediaBrowser Token authentication."
+                )
+
     # Read-only inspection of persisted media-sync scan_guard state (no secrets, symlink-safe)
     scan_guard_summary: dict[str, Any] = {
         "active": False,
@@ -588,6 +657,7 @@ def run_doctor(
         "compose_command_display": " ".join(prefix_cmd),
         "recovery": recovery_summary,
         "scan_guard": scan_guard_summary,
+        "jellyfin_libraries": jellyfin_libraries,
         "prerequisites": prereqs,
         "healthcheck": hc_result,
         "secret_presence": secret_presence,

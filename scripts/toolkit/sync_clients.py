@@ -14,6 +14,71 @@ import urllib.parse
 from .http_client import HttpClient
 
 
+def summarize_library_realtime_monitoring(
+    folders: Optional[list[dict[str, Any]]],
+    *,
+    relevant_types: tuple[str, ...] = ("movies", "tvshows"),
+) -> dict[str, Any]:
+    """Summarize Jellyfin EnableRealtimeMonitor status per library without exposing paths or tokens."""
+    if folders is None:
+        return {
+            "status": "unavailable",
+            "libraries": [],
+            "disabled_count": 0,
+            "unknown_count": 0,
+            "missing_movie_library": None,
+            "missing_tv_library": None,
+        }
+    relevant_set = {t.lower() for t in relevant_types}
+    libraries: list[dict[str, Any]] = []
+    has_movie = False
+    has_tv = False
+    disabled_count = 0
+    unknown_count = 0
+    for item in folders:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or "").strip() or "(unnamed)"
+        ctype = str(item.get("CollectionType") or "").strip().lower()
+        opts = item.get("LibraryOptions")
+        raw_mon = opts.get("EnableRealtimeMonitor") if isinstance(opts, dict) else None
+        mon: Optional[bool] = raw_mon if isinstance(raw_mon, bool) else None
+        is_rel = ctype in relevant_set
+        if ctype == "movies":
+            has_movie = True
+        elif ctype == "tvshows":
+            has_tv = True
+        if is_rel:
+            if mon is False:
+                disabled_count += 1
+            elif mon is None:
+                unknown_count += 1
+        libraries.append(
+            {
+                "name": name,
+                "collection_type": ctype or "unknown",
+                "enable_realtime_monitor": mon,
+                "relevant": is_rel,
+            }
+        )
+    missing_movie = not has_movie
+    missing_tv = not has_tv
+    if not has_movie and not has_tv:
+        status = "missing"
+    elif disabled_count > 0 or unknown_count > 0:
+        status = "attention"
+    else:
+        status = "ok"
+    return {
+        "status": status,
+        "libraries": libraries,
+        "disabled_count": disabled_count,
+        "unknown_count": unknown_count,
+        "missing_movie_library": missing_movie,
+        "missing_tv_library": missing_tv,
+    }
+
+
 class _BaseClient:
     def __init__(self, base_url: str, api_key: str, *, service: str, http: Optional[HttpClient] = None) -> None:
         self.base_url = base_url.strip().rstrip("/")
@@ -160,6 +225,35 @@ class JellyfinApiClient(_BaseClient):
         if isinstance(data, dict) and isinstance(data.get("Items"), list):
             return data["Items"]
         return None
+
+    def virtual_folders(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        """Return configured Jellyfin libraries via GET /Library/VirtualFolders (fail-closed)."""
+        data = self._get("/Library/VirtualFolders", headers=self._headers(), timeout=timeout)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return None
+
+    def update_library_options(
+        self,
+        item_id: str,
+        library_options: dict[str, Any],
+        *,
+        timeout: float = 8.0,
+    ) -> bool:
+        """Update an existing library's LibraryOptions via POST /Library/VirtualFolders/LibraryOptions."""
+        clean_id = str(item_id or "").strip()
+        if not self.configured or not clean_id or not isinstance(library_options, dict):
+            return False
+        status, _, err = self.http.request(
+            "POST",
+            f"{self.base_url}/Library/VirtualFolders/LibraryOptions",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data={"Id": clean_id, "LibraryOptions": library_options},
+            timeout=timeout,
+            service=self.service,
+            max_retries=0,
+        )
+        return err is None and status is not None and 200 <= status < 300
 
     def system_info(self, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
         data = self._get("/System/Info", headers=self._headers(), timeout=timeout)

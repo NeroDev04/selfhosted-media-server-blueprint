@@ -49,8 +49,8 @@ class _FakeJF:
         _ = item_types
         return self.counts.get(parent_id)
 
-    def refresh_library(self, *, throttle_sec: float = 0.0) -> bool:
-        _ = throttle_sec
+    def trigger_refresh(self, item_id: str | int | None = None, *, throttle_sec: float = 0.0) -> bool:
+        _ = (item_id, throttle_sec)
         self.refresh_calls += 1
         return self.refresh_ok
 
@@ -446,6 +446,31 @@ class FirstImportScanTests(unittest.TestCase):
                 install_cli._print_doctor_report(rep, schema=schema, lang="de")
             self.assertIn("Jellyfin-Erstimport-Scan-Status", buf.getvalue())
             self.assertIn("Movies (movies): exhausted", buf.getvalue())
+
+    def test_real_client_contracts_match_first_import_scan(self) -> None:
+        from toolkit.sync_clients import ArrApiClient, JellyfinApiClient  # noqa: PLC0415
+
+        # Ensure every client method/signature used by sync_first_import_scan exists on real classes.
+        import inspect  # noqa: PLC0415
+
+        for method_name in ("system_info", "virtual_folders", "scheduled_tasks", "library_item_count", "trigger_refresh"):
+            self.assertTrue(callable(getattr(JellyfinApiClient, method_name, None)), method_name)
+        self.assertIn("throttle_sec", inspect.signature(JellyfinApiClient.trigger_refresh).parameters)
+        self.assertIn("item_types", inspect.signature(JellyfinApiClient.library_item_count).parameters)
+        for method_name in ("library", "episode_files"):
+            self.assertTrue(callable(getattr(ArrApiClient, method_name, None)), method_name)
+
+        # Verify JellyfinApiClient.trigger_refresh(throttle_sec=0.0) dispatches POST /Library/Refresh.
+        calls: list[tuple[str, str]] = []
+
+        class _MockHttp:
+            def request(self, method: str, url: str, **_kw: object) -> tuple[int, dict[str, object], None]:
+                calls.append((method, url))
+                return (204, {}, None)
+
+        jf_real = JellyfinApiClient("http://127.0.0.1:8096", "synth_key", http=_MockHttp())  # type: ignore[arg-type]
+        self.assertTrue(jf_real.trigger_refresh(throttle_sec=0.0))
+        self.assertEqual(calls, [("POST", "http://127.0.0.1:8096/Library/Refresh")])
 
 
 if __name__ == "__main__":

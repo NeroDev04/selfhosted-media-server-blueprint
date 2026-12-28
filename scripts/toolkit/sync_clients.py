@@ -639,11 +639,6 @@ class ArrApiClient(_BaseClient):
         data = self._get(f"/api/v3/episode/{int(episode_id)}", headers=self._headers(), timeout=timeout)
         return data if isinstance(data, dict) else None
 
-    def episode_files(self, series_id: int | str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
-        """Fetch imported episode files for one Sonarr series (fail-closed)."""
-        data = self._get(f"/api/v3/episodefile?seriesId={int(series_id)}", headers=self._headers(), timeout=timeout)
-        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else None
-
     def movie(self, movie_id: int | str, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
         data = self._get(f"/api/v3/movie/{int(movie_id)}", headers=self._headers(), timeout=timeout)
         return data if isinstance(data, dict) else None

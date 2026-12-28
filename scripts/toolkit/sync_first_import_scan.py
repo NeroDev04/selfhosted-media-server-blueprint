@@ -530,7 +530,7 @@ def run_first_import_scan_task(
 
     # Global coalescing: ONE POST /Library/Refresh for ALL eligible empty libraries in this cycle.
     batch_id = f"fis-{int(now_ts)}"
-    ok = bool(jellyfin.refresh_library(throttle_sec=0.0))
+    ok = bool(jellyfin.trigger_refresh(throttle_sec=0.0))
     if ok:
         work_state["last_global_refresh_at"] = now_ts
         work_state["last_global_batch_id"] = batch_id

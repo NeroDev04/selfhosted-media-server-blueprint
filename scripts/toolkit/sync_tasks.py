@@ -128,14 +128,40 @@ def _rejection_text(rejections: Any) -> str:
     return " | ".join(parts)
 
 
+_RE_QUALITY_RES_TOKEN = re.compile(r"(?<![a-z0-9])(1080p|2160p|4k|uhd)(?![a-z0-9])", re.IGNORECASE)
+
+
+def _detect_single_resolution(segment: str) -> Optional[str]:
+    """Return '1080p', '2160p', 'ambiguous', or None for a single path segment."""
+    if not segment:
+        return None
+    found: set[str] = set()
+    for match in _RE_QUALITY_RES_TOKEN.finditer(segment):
+        tok = match.group(1).lower()
+        found.add("1080p" if tok == "1080p" else "2160p")
+    if not found:
+        return None
+    if len(found) > 1:
+        return "ambiguous"
+    return next(iter(found))
+
+
 def _default_quality_for_hint(hint: str) -> dict[str, Any]:
-    low = (hint or "").lower()
-    if "1080p" in low:
+    """Infer fallback *arr quality from filename first, falling back to parent path only when absent."""
+    norm = str(hint or "").replace("\\", "/")
+    if "/" in norm:
+        parent, filename = norm.rsplit("/", 1)
+    else:
+        parent, filename = "", norm
+    res = _detect_single_resolution(filename)
+    if res is None:
+        res = _detect_single_resolution(parent)
+    if res == "1080p":
         return {
             "quality": {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080},
             "revision": {"version": 1, "real": 0, "isRepack": False},
         }
-    if any(tok in low for tok in ("2160p", "4k", "uhd")):
+    if res == "2160p":
         return {
             "quality": {"id": 18, "name": "WEBDL-2160p", "source": "web", "resolution": 2160},
             "revision": {"version": 1, "real": 0, "isRepack": False},

@@ -108,7 +108,7 @@ jobs:
       - name: Render Before/After Discord card PNGs from real Python payloads
         run: |
           python3 tests/render_card_previews.py \
-            --before-ref fc38fb4 \
+            --before-ref 8df685e \
             --out-dir discord-card-previews
 
       - name: Upload Before/After Discord card preview artifacts

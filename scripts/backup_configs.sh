@@ -95,16 +95,17 @@ send_failure_alert() {
     local detail="${2:-Backup failed}"
     local webhook="${NOTIFY_WEBHOOK_URL:-}"
     local fmt="${NOTIFY_FORMAT:-generic}"
+    local style="${DISCORD_CARD_STYLE:-modern}"
     if [ -z "$webhook" ]; then
         return 0
     fi
     PYTHONPATH="${SCRIPT_ROOT}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
-        python3 - "$webhook" "$fmt" "$exit_code" "$detail" << 'PYEOF' >/dev/null 2>&1 || true
+        python3 - "$webhook" "$fmt" "$style" "$exit_code" "$detail" << 'PYEOF' >/dev/null 2>&1 || true
 import sys
 from toolkit.notify import WebhookNotifier
 
-webhook, fmt, rc, detail = sys.argv[1:5]
-WebhookNotifier(webhook, notify_format=fmt, source="backup_configs").send(
+webhook, fmt, style, rc, detail = sys.argv[1:6]
+WebhookNotifier(webhook, notify_format=fmt, source="backup_configs", card_style=style).send(
     "Media Server Backup Failed",
     [f"Exit code: {rc}", detail],
     severity="error",

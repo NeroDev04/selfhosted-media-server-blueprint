@@ -480,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                 env.get("NOTIFY_WEBHOOK_URL", ""),
                 notify_format=env.get("NOTIFY_FORMAT", "generic"),
                 source="host_maintenance",
+                card_style=env.get("DISCORD_CARD_STYLE", "modern"),
             )
             if notifier.enabled:
                 notifier.send("Host Maintenance Reboot Triggered", result["notes"], severity="warn")

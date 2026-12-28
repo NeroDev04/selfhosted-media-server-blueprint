@@ -444,12 +444,21 @@ class TestLiveCards(unittest.TestCase):
         self.assertEqual(len(items), 3)
 
     def test_visual_embed_hierarchy_truncation_fields_and_block_bar(self) -> None:
-        from toolkit.sync_cards import build_event_card, card_to_webhook_payload, render_progress_bar, truncate_card_title
+        from toolkit.sync_cards import (
+            build_event_card,
+            card_to_webhook_payload,
+            format_size_mb,
+            render_progress_bar,
+            truncate_card_title,
+        )
         from toolkit.notify import build_payload
 
-        # ASCII default preserved for existing CLI/demo callers; block style opt-in
+        # ASCII default preserved; block and slim styles supported
         self.assertEqual(render_progress_bar(50.0), "######------")
         self.assertEqual(render_progress_bar(50.0, length=10, style="block"), "█████░░░░░")
+        self.assertEqual(render_progress_bar(50.0, length=12, style="slim"), "▰▰▰▰▰▰▱▱▱▱▱▱")
+        self.assertEqual(format_size_mb(2048.0), "2.00 GiB")
+        self.assertEqual(format_size_mb(2048.0, lang="de"), "2,00 GiB")
 
         long_t = "The Remarkably Extended Synthetic Documentary Series About Historical Cartography And Navigation (2025)"
         capped = truncate_card_title(long_t, max_len=64)
@@ -469,12 +478,11 @@ class TestLiveCards(unittest.TestCase):
         )
         emb = dl_en["embeds"][0]
         self.assertEqual(dl_en["allowed_mentions"], {"parse": []})
-        self.assertIn("DOWNLOADING", emb["author"]["name"])
-        self.assertIn("█", emb["description"])
-        self.assertIn("2.00 GiB", emb["description"])
+        self.assertEqual(emb["author"]["name"], "● LIVE")
+        self.assertIn("▰", emb["description"])
+        self.assertIn("2.00 GiB  ·  1080p / HEVC  ·  ETA 0:12:30", emb["description"])
         self.assertNotIn("thumbnail", emb)
-        field_names = [f["name"] for f in emb["fields"]]
-        self.assertEqual(field_names, ["Stage", "ETA", "Format"])
+        self.assertNotIn("fields", emb)
         self.assertEqual(emb["color"], 0x22C5DC)
 
         fail_de = build_live_embed_payload(
@@ -485,8 +493,9 @@ class TestLiveCards(unittest.TestCase):
             lang="de",
         )
         femb = fail_de["embeds"][0]
-        self.assertEqual(femb["color"], 0xEF4444)
-        self.assertIn("FEHLGESCHLAGEN", femb["author"]["name"])
+        self.assertEqual(femb["color"], 0xF05264)
+        self.assertEqual(femb["author"]["name"], "✕ PRÜFUNG NÖTIG")
+        self.assertNotIn("▱", femb["description"])
         self.assertIn("> Import fehlgeschlagen.", femb["description"])
         self.assertEqual([f["name"] for f in femb["fields"]], ["Hinweis"])
         self.assertFalse(femb["fields"][0]["inline"])
@@ -502,10 +511,137 @@ class TestLiveCards(unittest.TestCase):
         self.assertEqual(ev_d["allowed_mentions"], {"parse": []})
         self.assertNotIn("SHOULD_NOT_LEAK", json.dumps(ev_d))
         self.assertIn("WARNUNG", ev_d["embeds"][0]["author"]["name"])
+        self.assertEqual(ev_d["embeds"][0]["color"], 0xF89544)
         self.assertTrue(len(ev_d["embeds"][0].get("fields", [])) >= 2)
+        self.assertNotIn("Sample Film", ev_d["embeds"][0].get("description", ""))
         ntf_d = build_payload("Notice", ["Key: Value", "Check locally."], severity="error", notify_format="discord", lang="en")
-        self.assertEqual(ntf_d["embeds"][0]["color"], 0xEF4444)
+        self.assertEqual(ntf_d["embeds"][0]["color"], 0xF05264)
         self.assertIn("ACTION NEEDED", ntf_d["embeds"][0]["author"]["name"])
+        self.assertNotIn("Key: Value", ntf_d["embeds"][0].get("description", ""))
+
+    def test_mac_discord_regression_fixes_no_dup_de_comma_and_balanced_panorama(self) -> None:
+        from toolkit.notify import build_payload
+        from toolkit.sync_cards import normalize_discord_card_style
+        from toolkit.sync_live_cards import build_panorama_embed_payload, classify_terminal_card_state
+
+        # Style selector validation & safe defaults (never enables webhooks/live cards/posters)
+        self.assertEqual(SyncSettings().discord_card_style, "modern")
+        self.assertEqual(normalize_discord_card_style(None), "modern")
+        self.assertEqual(normalize_discord_card_style("CLASSIC"), "classic")
+        with self.assertRaises(ValueError):
+            normalize_discord_card_style("neon")
+        bad_cfg = SyncSettings(discord_card_style="neon")
+        self.assertTrue(any("DISCORD_CARD_STYLE" in e for e in bad_cfg.validate()))
+        cls_cfg = SyncSettings(discord_card_style="classic")
+        self.assertEqual(cls_cfg.validate(), [])
+        self.assertEqual(cls_cfg.notify_format, "generic")
+        self.assertFalse(cls_cfg.live_cards_enabled)
+        self.assertTrue(cls_cfg.live_cards_minimize_data)
+
+        # Verify ALL 6 Mac Discord fixes in BOTH 'modern' (default) and 'classic' (opt-in)
+        for style in ("modern", "classic"):
+            with self.subTest(card_style=style):
+                # 1. notify EN error with 3 KV lines & long values: zero description duplication, full-width rows
+                err = build_payload(
+                    "Radarr Import Failed",
+                    [
+                        "Service: radarr",
+                        "Reason: Import blocked due to unreadable mount target",
+                        "Action: Verify local container health and queue status",
+                    ],
+                    severity="error",
+                    notify_format="discord",
+                    lang="en",
+                    card_style=style,
+                )
+                e_emb = err["embeds"][0]
+                self.assertNotIn("description", e_emb)
+                self.assertEqual(len(e_emb["fields"]), 3)
+                self.assertTrue(all(not f["inline"] for f in e_emb["fields"]))
+                self.assertEqual(e_emb["color"], 0xF05264 if style == "modern" else 0xEF4444)
+
+                # 2. Live card repeats stage and percentage EXACTLY once; Unknown repeats EXACTLY once
+                dl = build_live_embed_payload(
+                    title="Doc (2025)",
+                    stage="Downloading",
+                    progress_pct=64.0,
+                    size_mb=2048.0,
+                    eta="0:12:30",
+                    quality="1080p / HEVC",
+                    lang="en",
+                    card_style=style,
+                )["embeds"][0]
+                dl_blob = json.dumps(dl)
+                self.assertEqual(dl_blob.lower().count("downloading"), 1)
+                self.assertEqual(dl_blob.count("64%"), 1)
+                self.assertIn("▰" if style == "modern" else "█", dl["description"])
+                if style == "modern":
+                    self.assertNotIn("fields", dl)
+                else:
+                    self.assertEqual([f["name"] for f in dl["fields"]], ["Stage", "ETA", "Format"])
+
+                unk = build_live_embed_payload(
+                    title="Study (2023)",
+                    stage="Unknown",
+                    progress_pct=64.0,
+                    detail="Queue API unavailable.",
+                    lang="en",
+                    card_style=style,
+                )["embeds"][0]
+                unk_blob = json.dumps(unk)
+                self.assertEqual(unk_blob.lower().count("unknown"), 1)
+                self.assertEqual(unk_blob.count("64%"), 1)
+                self.assertIn("Next Step", [f["name"] for f in unk["fields"]])
+
+                # 3. DE importing says "Import läuft" (never "Importiert") and uses DE decimal comma
+                imp_de = build_live_embed_payload(
+                    title="Alpine Archive S01E03",
+                    stage="Importing",
+                    progress_pct=100.0,
+                    size_mb=1480.0,
+                    quality="1080p / H.264",
+                    lang="de",
+                    card_style=style,
+                )["embeds"][0]
+                imp_blob = json.dumps(imp_de, ensure_ascii=False)
+                self.assertIn("Import läuft", imp_blob)
+                self.assertNotIn("importiert", imp_blob.lower())
+                self.assertIn("1,45 GiB", imp_de["description"])
+                self.assertEqual(imp_de["color"], 0xA78BFA if style == "modern" else 0xF97316)
+
+                # 4 & 5. Panorama 5 statuses use balanced single summary line (zero 3+2 fields) & DE decimal comma
+                pano_de = build_panorama_embed_payload(
+                    [
+                        {"title": "Doc One (2025)", "stage": "Downloading", "progress_pct": 64.0, "size_mb": 2048.0},
+                        {"title": "Series S01E02", "stage": "Importing", "progress_pct": 100.0, "size_mb": 1480.0},
+                        {"title": "Fail Item", "stage": "Failed", "progress_pct": 0.0},
+                        {"title": "Unknown Item", "stage": "Unknown", "progress_pct": 40.0},
+                        {"title": "Done Item", "stage": "Completed", "progress_pct": 100.0, "size_mb": 3240.0},
+                    ],
+                    lang="de",
+                    card_style=style,
+                )["embeds"][0]
+                self.assertNotIn("fields", pano_de)
+                sep = "  ·  " if style == "modern" else " · "
+                expected_sum = sep.join(
+                    ["**1** Aktiv", "**1** Import", "**1** Fertig", "**1** Fehler", "**1** Unbekannt"]
+                )
+                self.assertIn(expected_sum, pano_de["description"])
+                self.assertIn("2,00 GiB", pano_de["description"])
+                self.assertIn("1,45 GiB", pano_de["description"])
+                self.assertIn("3,16 GiB", pano_de["description"])
+                self.assertIn("Import läuft", pano_de["description"])
+                self.assertIn("▰" if style == "modern" else "█", pano_de["description"])
+
+        st, _, det = classify_terminal_card_state(
+            "sab:n1",
+            {"title": "Alpine Archive S01E03", "last_pct": 99.0},
+            sab_queue_available=True,
+            arr_queues={"radarr": [{"downloadId": "n1", "trackedDownloadState": "importing"}]},
+            lang="de",
+        )
+        self.assertEqual(st, "Importing")
+        self.assertNotIn("import läuft", det.lower())
 
     def test_panorama_embed_counts_severity_color_and_guards(self) -> None:
         from toolkit.sync_live_cards import build_panorama_embed_payload
@@ -528,19 +664,17 @@ class TestLiveCards(unittest.TestCase):
         self.assertEqual(pano_en["allowed_mentions"], {"parse": []})
         emb = pano_en["embeds"][0]
         self.assertNotIn("thumbnail", emb)
-        # Highest severity (failed) sets crimson accent bar
-        self.assertEqual(emb["color"], 0xEF4444)
-        self.assertIn("PANORAMA", emb["author"]["name"])
+        self.assertNotIn("fields", emb)
+        # Highest severity (failed) sets coral accent bar
+        self.assertEqual(emb["color"], 0xF05264)
+        self.assertEqual(emb["author"]["name"], "✕ PANORAMA")
         self.assertIn("… and 2 more items", emb["description"])
-        self.assertIn("█", emb["description"])
-        fmap = {f["name"]: f["value"] for f in emb["fields"]}
-        self.assertEqual(fmap["Failed"], "1")
-        self.assertEqual(fmap["Unknown"], "1")
-        self.assertEqual(fmap["Active"], "1")
+        self.assertIn("▰", emb["description"])
+        self.assertIn("**1** Active  ·  **1** Importing  ·  **1** Done  ·  **1** Failed  ·  **1** Unknown", emb["description"])
 
         pano_empty_de = build_panorama_embed_payload([], lang="de")
         self.assertIn("keine aktiven", pano_empty_de["embeds"][0]["description"].lower())
-        self.assertEqual(pano_empty_de["embeds"][0]["color"], 0x64748B)
+        self.assertEqual(pano_empty_de["embeds"][0]["color"], 0x8292A8)
 
 
 if __name__ == "__main__":

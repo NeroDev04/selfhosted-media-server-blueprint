@@ -14,7 +14,18 @@ RE_HEVC = re.compile(r"\b(HEVC|H265|H\.265|X265)\b", re.IGNORECASE)
 RE_H264 = re.compile(r"\b(H264|H\.264|X264|AVC)\b", re.IGNORECASE)
 
 
+DISCORD_CARD_STYLES: tuple[str, ...] = ("modern", "classic")
+DEFAULT_DISCORD_CARD_STYLE = "modern"
+
 DISCORD_SEVERITY_COLORS: dict[str, int] = {
+    "ok": 0x25C58C,
+    "info": 0x22C5DC,
+    "warn": 0xF89544,
+    "error": 0xF05264,
+    "unknown": 0x8292A8,
+}
+
+_CLASSIC_SEVERITY_COLORS: dict[str, int] = {
     "ok": 0x22C55E,
     "info": 0x22C5DC,
     "warn": 0xF59E0B,
@@ -39,10 +50,39 @@ _SEVERITY_EYEBROWS: dict[str, dict[str, str]] = {
     },
 }
 
+_CLASSIC_EYEBROWS: dict[str, dict[str, str]] = {
+    "en": {
+        "ok": "OK",
+        "info": "INFO",
+        "warn": "WARNING",
+        "error": "ERROR",
+        "unknown": "UNKNOWN",
+    },
+    "de": {
+        "ok": "OK",
+        "info": "INFO",
+        "warn": "WARNUNG",
+        "error": "FEHLER",
+        "unknown": "UNBEKANNT",
+    },
+}
+
+
+def normalize_discord_card_style(style: str | None) -> str:
+    """Validate and normalize Discord card style ('modern' default or 'classic')."""
+    if style is None or not str(style).strip():
+        return DEFAULT_DISCORD_CARD_STYLE
+    val = str(style).strip().lower()
+    if val not in DISCORD_CARD_STYLES:
+        raise ValueError(f"DISCORD_CARD_STYLE must be 'modern' or 'classic' (got {sanitize_text(val)[:32]!r}).")
+    return val
+
 
 def render_progress_bar(pct: float, *, length: int = 12, style: str = "ascii") -> str:
     clamped = max(0.0, min(100.0, float(pct)))
     filled = int(round(length * (clamped / 100.0)))
+    if style == "slim":
+        return f"{'▰' * filled}{'▱' * (length - filled)}"
     if style == "block":
         return f"{'█' * filled}{'░' * (length - filled)}"
     return f"{'#' * filled}{'-' * (length - filled)}"
@@ -66,10 +106,14 @@ def _format_discord_status_embed(
     severity: str,
     source: str,
     lang: str = "en",
+    card_style: str = DEFAULT_DISCORD_CARD_STYLE,
 ) -> dict[str, Any]:
     """Build a structured, accessible Discord embed shared by status/event cards."""
+    style = normalize_discord_card_style(card_style)
     sev = severity.lower() if severity.lower() in DISCORD_SEVERITY_COLORS else "info"
-    eyebrows = _SEVERITY_EYEBROWS.get(lang, _SEVERITY_EYEBROWS["en"])
+    palette = DISCORD_SEVERITY_COLORS if style == "modern" else _CLASSIC_SEVERITY_COLORS
+    eyebrow_src = _SEVERITY_EYEBROWS if style == "modern" else _CLASSIC_EYEBROWS
+    eyebrows = eyebrow_src.get(lang, eyebrow_src["en"])
     clean_lines = [sanitize_text(line) for line in lines if sanitize_text(line)]
 
     fields: list[dict[str, Any]] = []
@@ -79,34 +123,48 @@ def _format_discord_status_embed(
             k, v = line.split(":", 1)
             fk, fv = k.strip()[:48], v.strip()[:256]
             if fk and fv and len(fk) <= 28 and not fk.lower().startswith(("http", "https")):
-                fields.append({"name": fk, "value": fv, "inline": len(fv) <= 36})
+                is_short = len(fv) <= 24 and "://" not in fv and "\n" not in fv
+                fields.append({"name": fk, "value": fv, "inline": is_short})
                 continue
         narrative.append(line)
 
-    # Keep structured readability in description for clients/tests inspecting description only.
+    # Keep field grids balanced and avoid squeezing long values into 1/3 columns.
+    if fields and (len(fields) not in (2, 3, 6) or any(not f["inline"] for f in fields)):
+        for f in fields:
+            f["inline"] = False
+
+    # Never duplicate key/value fields inside description.
     if narrative:
-        desc_parts = [f"> {n}" if sev in ("warn", "error", "unknown") else n for n in narrative]
-        description = "\n".join(desc_parts)
+        if style == "modern" and sev in ("warn", "error", "unknown"):
+            description = "\n".join(f"> {n}" for n in narrative)
+        else:
+            description = "\n".join(narrative)
+    elif fields:
+        description = ""
     else:
         description = "\n".join(clean_lines)
 
     footer_label = "Status-Hinweis" if lang == "de" else "Status Notice"
+    sep = "  ·  " if style == "modern" else " · "
     embed: dict[str, Any] = {
         "author": {"name": eyebrows.get(sev, eyebrows["info"])},
         "title": truncate_card_title(title or "Event")[:256],
-        "description": description[:3800],
-        "color": DISCORD_SEVERITY_COLORS.get(sev, 0x8B95A5),
-        "footer": {"text": f"{sanitize_text(source)[:64]}  ·  {footer_label}"[:100]},
+        "color": palette.get(sev, palette["unknown"]),
+        "footer": {"text": f"{sanitize_text(source)[:64]}{sep}{footer_label}"[:100]},
     }
+    if description:
+        embed["description"] = description[:3800]
     if fields:
         embed["fields"] = fields
     return {"embeds": [embed], "allowed_mentions": {"parse": []}}
 
 
-def format_size_mb(size_mb: float) -> str:
+def format_size_mb(size_mb: float, lang: str = "en") -> str:
     if size_mb >= 1024.0:
-        return f"{size_mb / 1024.0:.2f} GiB"
-    return f"{max(0.0, size_mb):.1f} MiB"
+        out = f"{size_mb / 1024.0:.2f} GiB"
+    else:
+        out = f"{max(0.0, size_mb):.1f} MiB"
+    return out.replace(".", ",") if lang == "de" else out
 
 
 def extract_quality_label(title: str, *, quality_name: str = "", resolution: int = 0) -> str:
@@ -197,13 +255,21 @@ def card_to_webhook_payload(
     notify_format: str = "generic",
     source: str = "media-sync",
     lang: str = "en",
+    card_style: str = DEFAULT_DISCORD_CARD_STYLE,
 ) -> dict[str, Any]:
     """Format a card for generic JSON webhooks or opt-in Discord embeds."""
     severity = str(card.get("severity", "info")).lower()
     title = sanitize_text(card.get("title", "Event"))
     lines = [sanitize_text(line) for line in card.get("lines", [])]
     if notify_format.lower() == "discord":
-        return _format_discord_status_embed(title, lines, severity=severity, source=source, lang=lang)
+        return _format_discord_status_embed(
+            title,
+            lines,
+            severity=severity,
+            source=source,
+            lang=lang,
+            card_style=card_style,
+        )
     return {
         "source": source,
         "kind": str(card.get("kind", "event")),

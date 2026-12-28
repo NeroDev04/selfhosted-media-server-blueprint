@@ -444,6 +444,7 @@ def validate_config(config: dict[str, Any], schema: dict[str, Any]) -> dict[str,
     s3 = float(options.get("storage_stage3_trigger_pct", 95.0)) if isinstance(options.get("storage_stage3_trigger_pct"), (int, float)) else 95.0
     sync_probe = SyncSettings(
         notify_format=str(options.get("notify_format", "generic")),
+        discord_card_style=str(options.get("discord_card_style", "modern") or "modern").lower(),
         storage_stage1_trigger_pct=s1,
         storage_stage1_target_pct=max(0.5, s1 - 5.0),
         storage_stage2_trigger_pct=s2,

@@ -145,6 +145,39 @@ class ToolkitTests(unittest.TestCase):
         ok, reason = WebhookNotifier("").send("Test", ["msg"])
         self.assertEqual((ok, reason), (False, "disabled"))
 
+    def test_webhook_notifier_forwards_lang_to_build_payload(self) -> None:
+        captured: list[dict] = []
+
+        class _FakeResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_urlopen(req, timeout=10.0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        with mock.patch("toolkit.notify.urllib.request.urlopen", side_effect=_fake_urlopen):
+            n_de = WebhookNotifier("https://discord.com/api/webhooks/1/tok", notify_format="discord", source="media-sync", lang="de")
+            self.assertEqual(n_de.send("Störung", ["Dienst: radarr", "Hinweis: Lokal prüfen."], severity="error"), (True, "sent"))
+            self.assertEqual(
+                n_de.send("Notice", ["Service: radarr", "Action: Check locally."], severity="error", lang="en", card_style="classic"),
+                (True, "sent"),
+            )
+
+        self.assertEqual(len(captured), 2)
+        self.assertIn("PRÜFUNG NÖTIG", captured[0]["embeds"][0]["author"]["name"])
+        self.assertIn("Status-Hinweis", captured[0]["embeds"][0]["footer"]["text"])
+        self.assertEqual(captured[0]["embeds"][0]["color"], 0xF05264)
+        self.assertNotIn("description", captured[0]["embeds"][0])
+        self.assertEqual(captured[1]["embeds"][0]["author"]["name"], "ERROR")
+        self.assertEqual(captured[1]["embeds"][0]["color"], 0xEF4444)
+        self.assertIn("Status Notice", captured[1]["embeds"][0]["footer"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

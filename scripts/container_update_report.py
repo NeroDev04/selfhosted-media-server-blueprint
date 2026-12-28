@@ -500,13 +500,14 @@ def main(argv: list[str] | None = None) -> int:
     policy_path = args.policy or (project_dir / "host" / "maintenance" / "container-policy.example.json")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
     env_path = args.env_file or (project_dir / ".env")
-    env = {**load_env(env_path), **{k: v for k, v in os.environ.items() if k.startswith(("JELLYFIN_", "NOTIFY_", "DATA_", "MEDIA_"))}}
+    env = {**load_env(env_path), **{k: v for k, v in os.environ.items() if k.startswith(("JELLYFIN_", "NOTIFY_", "DISCORD_CARD_", "DATA_", "MEDIA_"))}}
 
     tz_name = str(policy.get("timezone") or env.get("TIMEZONE") or "UTC")
     notifier = WebhookNotifier(
         env.get("NOTIFY_WEBHOOK_URL", ""),
         notify_format=env.get("NOTIFY_FORMAT", "generic"),
         source="container_update_report",
+        card_style=env.get("DISCORD_CARD_STYLE", "modern"),
     )
 
     if args.weekly_digest:

@@ -217,6 +217,55 @@ def parse_retry_after(
     return max(min_sec, min(chosen, max_sec))
 
 
+def header_get_ci(headers: Any, name: str) -> Any:
+    """Case-insensitive header lookup across HTTPMessage, dict, or generic mappings."""
+    if headers is None:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        try:
+            for k, v in headers.items():
+                if str(k).lower() == target:
+                    return v
+        except Exception:
+            pass
+    if hasattr(headers, "get"):
+        try:
+            val = headers.get(name)
+            if val is not None:
+                return val
+            return headers.get(target)
+        except Exception:
+            return None
+    return None
+
+
+def extract_http_retry_after(
+    exc: Any,
+    *,
+    default: float = 5.0,
+    min_sec: float = 1.0,
+    max_sec: float = 60.0,
+) -> float:
+    """Extract clamped retry-after seconds from an HTTPError's headers (case-insensitive) and JSON body."""
+    raw_ra = header_get_ci(getattr(exc, "headers", None), "Retry-After")
+    body_ra = None
+    try:
+        raw_body = exc.read(4096).decode("utf-8", errors="ignore")
+        parsed_body = json.loads(raw_body) if raw_body.strip() else None
+        if isinstance(parsed_body, dict):
+            body_ra = parsed_body.get("retry_after")
+    except Exception:
+        body_ra = None
+    return parse_retry_after(
+        raw_ra,
+        default=default,
+        min_sec=min_sec,
+        max_sec=max_sec,
+        body_retry_after=body_ra,
+    )
+
+
 def _classify_safe_http_error_detail(status: int, raw_body: bytes) -> str:
     """Map up to 4 KiB of an HTTP error body to constant, secret-free validation causes.
 

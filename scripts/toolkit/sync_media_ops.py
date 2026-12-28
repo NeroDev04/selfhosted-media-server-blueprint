@@ -240,21 +240,51 @@ class RetryCircuitBreaker:
     def export(self) -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in self._state.items()}
 
-    def should_attempt(self, key: str, *, now: float | None = None) -> tuple[bool, str]:
+    def ensure_first_seen(self, key: str, *, now: float | None = None) -> float:
+        ts = time.time() if now is None else float(now)
+        entry = self._state.setdefault(
+            key,
+            {"first_seen": ts, "retries": 0, "last_attempt": 0.0, "lockout_alert_sent": False},
+        )
+        if not isinstance(entry.get("first_seen"), (int, float)) or isinstance(entry.get("first_seen"), bool):
+            entry["first_seen"] = ts
+        return float(entry["first_seen"])
+
+    def should_attempt(
+        self,
+        key: str,
+        *,
+        now: float | None = None,
+        lockout_sec: float | None = None,
+    ) -> tuple[bool, str]:
         ts = time.time() if now is None else now
         entry = self._state.get(key)
         if not entry:
             return True, "initial"
         retries = int(entry.get("retries", 0))
         last = float(entry.get("last_attempt", 0.0))
+        if retries == 0 and last == 0.0:
+            return True, "initial"
         if retries >= self.max_retries:
-            window = self.long_lockout_sec if entry.get("lockout_alert_sent") else self.lockout_sec
+            eff_lockout = self.lockout_sec if lockout_sec is None else max(0.0, float(lockout_sec))
+            eff_long = max(eff_lockout, self.long_lockout_sec)
+            window = eff_long if (entry.get("lockout_alert_sent") or entry.get("retry_notification")) else eff_lockout
             if (ts - last) < window:
                 return False, "locked_out"
             return True, "lockout_reprobe"
         if (ts - last) < self.cooldown_sec:
             return False, "cooldown"
         return True, "retry"
+
+    def can_emit_lockout_alert(self, key: str, *, now: float | None = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        entry = self._state.get(key)
+        if not entry or entry.get("lockout_alert_sent"):
+            return False
+        retry_at = entry.get("alert_retry_at")
+        if isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool) and ts < float(retry_at):
+            return False
+        return True
 
     def record_failure(self, key: str, *, now: float | None = None) -> dict[str, Any]:
         ts = time.time() if now is None else now
@@ -266,6 +296,25 @@ class RetryCircuitBreaker:
     def mark_lockout_alert_sent(self, key: str) -> None:
         if key in self._state:
             self._state[key]["lockout_alert_sent"] = True
+            self._state[key]["retry_notification"] = False
+            self._state[key].pop("alert_retry_at", None)
+
+    def mark_lockout_alert_pending(
+        self,
+        key: str,
+        *,
+        now: float | None = None,
+        retry_cooldown_sec: float = 60.0,
+    ) -> None:
+        if key not in self._state:
+            return
+        ts = time.time() if now is None else float(now)
+        self._state[key]["lockout_alert_sent"] = False
+        self._state[key]["retry_notification"] = True
+        if retry_cooldown_sec > 0.0:
+            self._state[key]["alert_retry_at"] = ts + float(retry_cooldown_sec)
+        else:
+            self._state[key].pop("alert_retry_at", None)
 
     def record_success(self, key: str) -> None:
         self._state.pop(key, None)

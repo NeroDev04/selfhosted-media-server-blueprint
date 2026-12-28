@@ -360,6 +360,13 @@ def _run_sonarr_episode_backlog_search(
     now_utc_dt: datetime.datetime,
     fresh_state: Optional[dict[str, float]],
     prune_resolved: bool,
+    episode_grace_period_sec: float = 1800.0,
+    lockout_sec: Optional[float] = None,
+    discovery_cache: Optional[dict[str, Any]] = None,
+    discovery_cache_ttl_sec: float = 300.0,
+    discovery_retry_delay_sec: float = 60.0,
+    now_mono: Optional[float] = None,
+    defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "enabled": True,
@@ -373,36 +380,111 @@ def _run_sonarr_episode_backlog_search(
         "discovery_incomplete": False,
     }
     ep_fresh = fresh_state if fresh_state is not None else {}
-    deadline = time.monotonic() + max(1.0, float(discovery_time_budget_sec))
-    consecutive_errors = 0
+    cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+    ttl_sec = max(0.0, float(discovery_cache_ttl_sec))
+    retry_delay_sec = max(0.0, float(discovery_retry_delay_sec))
+    grace_sec = max(0.0, float(episode_grace_period_sec))
+    eff_lockout = breaker.lockout_sec if lockout_sec is None else max(0.0, float(lockout_sec))
+    eff_long_lockout = max(eff_lockout, breaker.long_lockout_sec)
+
+    series_entries: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    cached_files: dict[int, Optional[list[str]]] = {}
     discovery_completed = True
+    cache_hit = False
+    if isinstance(discovery_cache, dict):
+        raw_ts = discovery_cache.get("timestamp")
+        raw_retry = discovery_cache.get("retry_after_mono")
+        raw_eps = discovery_cache.get("series_episodes")
+        raw_files = discovery_cache.get("series_files")
+        if isinstance(raw_files, dict):
+            cached_files = raw_files
+        else:
+            discovery_cache["series_files"] = cached_files
+        # timestamp == 0.0 is an explicit cache reset sentinel for tests/manual refresh.
+        if raw_ts is not None and float(raw_ts) != 0.0:
+            in_backoff = raw_retry is not None and cur_mono < float(raw_retry)
+            fresh_cache = (cur_mono - float(raw_ts)) <= ttl_sec and isinstance(raw_eps, dict) and bool(raw_eps)
+            if in_backoff and not (isinstance(raw_eps, dict) and raw_eps):
+                result["discovery_incomplete"] = True
+                result["ok"] = False
+                return result
+            if fresh_cache or in_backoff:
+                cache_hit = True
+                series_entries = list(raw_eps.values())  # type: ignore[union-attr]
+                discovery_completed = False
+
+    if not cache_hit:
+        deadline = cur_mono + max(1.0, float(discovery_time_budget_sec))
+        consecutive_errors = 0
+        new_eps: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+        new_files: dict[int, Optional[list[str]]] = {}
+        fast_failed = False
+
+        for series in items:
+            if not isinstance(series, dict) or not series.get("monitored", False):
+                continue
+            series_id = series.get("id")
+            if series_id is None:
+                continue
+            if time.monotonic() >= deadline:
+                discovery_completed = False
+                result["discovery_incomplete"] = True
+                break
+            sid_int = int(series_id)
+            episodes = client.episodes(sid_int) if hasattr(client, "episodes") else None
+            if episodes is None:
+                discovery_completed = False
+                result["discovery_incomplete"] = True
+                consecutive_errors += 1
+                result["errors"].append(f"episodes_unavailable:sonarr:{series_id}")
+                if consecutive_errors >= max(1, int(discovery_fast_fail_errors)):
+                    result["discovery_incomplete"] = True
+                    result["ok"] = False
+                    fast_failed = True
+                    break
+                continue
+            consecutive_errors = 0
+            new_eps[sid_int] = (series, episodes)
+            if mount_ok:
+                new_files[sid_int] = _series_folder_files(str(series.get("path") or ""))
+
+        if fast_failed:
+            if isinstance(discovery_cache, dict):
+                discovery_cache["timestamp"] = cur_mono - max(0.0, ttl_sec - retry_delay_sec)
+                discovery_cache["retry_after_mono"] = cur_mono + retry_delay_sec
+            return result
+
+        if isinstance(discovery_cache, dict):
+            discovery_cache["series_episodes"] = new_eps
+            discovery_cache["series_files"] = new_files
+            cached_files = new_files
+            if discovery_completed:
+                discovery_cache["timestamp"] = cur_mono
+                discovery_cache["retry_after_mono"] = 0.0
+            else:
+                discovery_cache["timestamp"] = cur_mono - max(0.0, ttl_sec - retry_delay_sec)
+                discovery_cache["retry_after_mono"] = cur_mono + retry_delay_sec
+        else:
+            cached_files = new_files
+        series_entries = list(new_eps.values())
+
     still_missing: set[str] = set()
     searches = 0
+    breaker_snapshot = breaker.export()
 
-    for series in items:
-        if not isinstance(series, dict) or not series.get("monitored", False):
-            continue
+    for series, episodes in series_entries:
         series_id = series.get("id")
         if series_id is None:
             continue
-        if time.monotonic() >= deadline:
-            discovery_completed = False
-            result["discovery_incomplete"] = True
-            break
-        episodes = client.episodes(int(series_id)) if hasattr(client, "episodes") else None
-        if episodes is None:
-            consecutive_errors += 1
-            result["errors"].append(f"episodes_unavailable:sonarr:{series_id}")
-            if consecutive_errors >= max(1, int(discovery_fast_fail_errors)):
-                discovery_completed = False
-                result["discovery_incomplete"] = True
-                result["ok"] = False
-                break
-            continue
-        consecutive_errors = 0
-
+        sid_int = int(series_id)
         title = _safe_str(series.get("title") or f"series-{series_id}")
-        s_files = _series_folder_files(str(series.get("path") or "")) if mount_ok else None
+        if not mount_ok:
+            s_files = None
+        elif sid_int in cached_files:
+            s_files = cached_files[sid_int]
+        else:
+            s_files = _series_folder_files(str(series.get("path") or ""))
+            cached_files[sid_int] = s_files
         pending_lockouts: list[tuple[int, str, str, dict[str, Any]]] = []
 
         for ep in episodes:
@@ -439,6 +521,7 @@ def _run_sonarr_episode_backlog_search(
                 still_missing.add(ep_key)
                 continue
             if s_files and any(ep_boundary_re.search(fn) for fn in s_files):
+                ep["hasFile"] = True
                 breaker.record_success(ep_key)
                 ep_fresh.pop(ep_key, None)
                 continue
@@ -466,12 +549,20 @@ def _run_sonarr_episode_backlog_search(
                         result["ok"] = False
                 continue
 
-            allowed, reason = breaker.should_attempt(ep_key, now=now)
+            if apply_actions:
+                first_seen = breaker.ensure_first_seen(ep_key, now=now)
+            else:
+                existing_entry = breaker_snapshot.get(ep_key) or {}
+                raw_fs = existing_entry.get("first_seen")
+                first_seen = float(raw_fs) if isinstance(raw_fs, (int, float)) and not isinstance(raw_fs, bool) else now
+            if grace_sec > 0.0 and max(0.0, now - first_seen) < grace_sec:
+                continue
+
+            allowed, reason = breaker.should_attempt(ep_key, now=now, lockout_sec=eff_lockout)
             if not allowed:
-                if reason == "locked_out":
+                if reason == "locked_out" and breaker.can_emit_lockout_alert(ep_key, now=now):
                     entry = breaker.export().get(ep_key) or {}
-                    if not entry.get("lockout_alert_sent"):
-                        pending_lockouts.append((int(ep_id), ep_key, ep_tag, entry))
+                    pending_lockouts.append((int(ep_id), ep_key, ep_tag, entry))
                 continue
             if searches >= max_per_cycle:
                 continue
@@ -482,8 +573,8 @@ def _run_sonarr_episode_backlog_search(
             searches += 1
             if apply_actions:
                 ok = client.post_command(cmd)
-                breaker.record_failure(ep_key, now=now)
                 if ok:
+                    breaker.record_failure(ep_key, now=now)
                     result["applied"].append({"service": "sonarr", "id": ep_id, "title": f"{title} {ep_tag}"})
                 else:
                     result["errors"].append(f"episode_search_failed:sonarr:{ep_id}")
@@ -501,7 +592,7 @@ def _run_sonarr_episode_backlog_search(
                 verified_lockouts.append((ep_id, ep_key, ep_tag, entry))
             if verified_lockouts:
                 earliest = min(float(e.get("last_attempt") or now) for _i, _k, _t, e in verified_lockouts)
-                resume_ts = int(earliest + breaker.long_lockout_sec)
+                resume_ts = int(earliest + eff_long_lockout)
                 pid = series.get("qualityProfileId")
                 p_name = _safe_str(quality_profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
                 tags = [t for _i, _k, t, _e in verified_lockouts]
@@ -512,14 +603,16 @@ def _run_sonarr_episode_backlog_search(
                         "id": series_id,
                         "episode_ids": [i for i, _k, _t, _e in verified_lockouts],
                         "episode_tags": tags,
+                        "breaker_keys": [k for _i, k, _t, _e in verified_lockouts],
                         "title": alert_title,
                         "resume_ts": resume_ts,
                         "profile_name": p_name,
                         "tvdb_id": series.get("tvdbId"),
                     }
                 )
-                for _i, ep_key, _t, _e in verified_lockouts:
-                    breaker.mark_lockout_alert_sent(ep_key)
+                if not defer_alert_mark:
+                    for _i, ep_key, _t, _e in verified_lockouts:
+                        breaker.mark_lockout_alert_sent(ep_key)
 
     if prune_resolved and discovery_completed:
         for key in list(breaker.export()):
@@ -554,6 +647,14 @@ def run_backlog_search_task(
     now_utc_dt: Optional[datetime.datetime] = None,
     fresh_state: Optional[dict[str, float]] = None,
     prune_resolved: bool = True,
+    require_queue: bool = False,
+    episode_grace_period_sec: float = 1800.0,
+    lockout_sec: Optional[float] = None,
+    discovery_cache: Optional[dict[str, Any]] = None,
+    discovery_cache_ttl_sec: float = 300.0,
+    discovery_retry_delay_sec: float = 60.0,
+    now_mono: Optional[float] = None,
+    defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     """Propose or trigger cooldown-gated searches for monitored missing items."""
     if items is None:
@@ -565,6 +666,19 @@ def run_backlog_search_task(
             "lockout_alerts": [],
             "blocked": True,
             "reason": f"{app_name} library unavailable",
+        }
+    if require_queue and (
+        (app_name == "sonarr" and episode_level and queued_episode_ids is None)
+        or (app_name == "radarr" and queued_movie_ids is None)
+    ):
+        return {
+            "enabled": True,
+            "dry_run": not apply_actions,
+            "proposals": [],
+            "applied": [],
+            "lockout_alerts": [],
+            "blocked": True,
+            "reason": f"{app_name} queue unavailable",
         }
 
     profiles = quality_profiles or {}
@@ -591,14 +705,25 @@ def run_backlog_search_task(
             now_utc_dt=cur_dt,
             fresh_state=fresh_state,
             prune_resolved=prune_resolved,
+            episode_grace_period_sec=episode_grace_period_sec,
+            lockout_sec=lockout_sec,
+            discovery_cache=discovery_cache,
+            discovery_cache_ttl_sec=discovery_cache_ttl_sec,
+            discovery_retry_delay_sec=discovery_retry_delay_sec,
+            now_mono=now_mono,
+            defer_alert_mark=defer_alert_mark,
         )
 
+    eff_lockout = breaker.lockout_sec if lockout_sec is None else max(0.0, float(lockout_sec))
+    eff_long_lockout = max(eff_lockout, breaker.long_lockout_sec)
     result: dict[str, Any] = {
         "enabled": True,
+        "ok": True,
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
         "lockout_alerts": [],
+        "errors": [],
         "blocked": False,
     }
     queued_movies = queued_movie_ids or set()
@@ -622,26 +747,27 @@ def run_backlog_search_task(
             continue
         title = _safe_str(item.get("title") or f"item-{item_id}")
         key = f"backlog:{app_name}:{item_id}"
-        allowed, reason = breaker.should_attempt(key, now=now)
+        allowed, reason = breaker.should_attempt(key, now=now, lockout_sec=eff_lockout)
         if not allowed:
-            if reason == "locked_out":
+            if reason == "locked_out" and breaker.can_emit_lockout_alert(key, now=now):
                 entry = breaker.export().get(key) or {}
-                if not entry.get("lockout_alert_sent"):
-                    last_att = float(entry.get("last_attempt") or now)
-                    resume_ts = int(last_att + breaker.long_lockout_sec)
-                    pid = item.get("qualityProfileId")
-                    p_name = _safe_str(profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
-                    result["lockout_alerts"].append(
-                        {
-                            "service": app_name,
-                            "id": item_id,
-                            "title": title,
-                            "resume_ts": resume_ts,
-                            "profile_name": p_name,
-                            "tmdb_id": item.get("tmdbId"),
-                            "tvdb_id": item.get("tvdbId"),
-                        }
-                    )
+                last_att = float(entry.get("last_attempt") or now)
+                resume_ts = int(last_att + eff_long_lockout)
+                pid = item.get("qualityProfileId")
+                p_name = _safe_str(profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
+                result["lockout_alerts"].append(
+                    {
+                        "service": app_name,
+                        "id": item_id,
+                        "breaker_keys": [key],
+                        "title": title,
+                        "resume_ts": resume_ts,
+                        "profile_name": p_name,
+                        "tmdb_id": item.get("tmdbId"),
+                        "tvdb_id": item.get("tvdbId"),
+                    }
+                )
+                if not defer_alert_mark:
                     breaker.mark_lockout_alert_sent(key)
             continue
         cmd = (
@@ -652,9 +778,12 @@ def run_backlog_search_task(
         result["proposals"].append({"service": app_name, "id": item_id, "title": title, "command": cmd["name"]})
         if apply_actions:
             ok = client.post_command(cmd)
-            breaker.record_failure(key, now=now)
             if ok:
+                breaker.record_failure(key, now=now)
                 result["applied"].append({"service": app_name, "id": item_id, "title": title})
+            else:
+                result["errors"].append(f"search_failed:{app_name}:{item_id}")
+                result["ok"] = False
     return result
 
 
@@ -1884,6 +2013,7 @@ def run_request_healing_task(
     show_requester: bool = False,
     ancient_sec: float = 3 * 86400.0,
     requests_complete: bool = False,
+    defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     """Propose or apply retries on failed Seerr requests within retry budget."""
     result: dict[str, Any] = {
@@ -1923,20 +2053,21 @@ def run_request_healing_task(
 
         allowed, reason = breaker.should_attempt(key, now=now)
         if not allowed:
-            if reason == "locked_out" and not is_ancient:
+            if reason == "locked_out" and not is_ancient and breaker.can_emit_lockout_alert(key, now=now):
                 entry = breaker.export().get(key) or {}
-                if not entry.get("lockout_alert_sent"):
-                    by = req.get("requestedBy") if isinstance(req.get("requestedBy"), dict) else {}
-                    req_name = _safe_str(by.get("displayName") or by.get("username") or "") if show_requester else ""
-                    result["lockout_alerts"].append(
-                        {
-                            "service": "seerr",
-                            "request_id": rid,
-                            "media_type": _safe_str(req.get("type") or "media"),
-                            "retries": int(entry.get("retries") or breaker.max_retries),
-                            "requester_name": req_name,
-                        }
-                    )
+                by = req.get("requestedBy") if isinstance(req.get("requestedBy"), dict) else {}
+                req_name = _safe_str(by.get("displayName") or by.get("username") or "") if show_requester else ""
+                result["lockout_alerts"].append(
+                    {
+                        "service": "seerr",
+                        "request_id": rid,
+                        "breaker_keys": [key],
+                        "media_type": _safe_str(req.get("type") or "media"),
+                        "retries": int(entry.get("retries") or breaker.max_retries),
+                        "requester_name": req_name,
+                    }
+                )
+                if not defer_alert_mark:
                     breaker.mark_lockout_alert_sent(key)
             continue
         if is_ancient:
@@ -2220,6 +2351,8 @@ def run_unfound_movies_task(
     now: float,
     queued_movie_ids: Optional[set[int]] = None,
     quality_profiles: Optional[dict[int, str]] = None,
+    require_queue: bool = False,
+    defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     """Read-only monitor emitting one-time alerts for released, unqueued monitored missing movies past grace period."""
     import datetime
@@ -2228,6 +2361,10 @@ def run_unfound_movies_task(
     if movies is None:
         result["blocked"] = True
         result["reason"] = "radarr library unavailable"
+        return result
+    if require_queue and queued_movie_ids is None:
+        result["blocked"] = True
+        result["reason"] = "radarr queue unavailable"
         return result
 
     profiles = quality_profiles or {}
@@ -2269,7 +2406,8 @@ def run_unfound_movies_task(
         }
         result["proposals"].append(alert)
         result["alerts"].append(alert)
-        alerted_ids.add(mid)
+        if not defer_alert_mark:
+            alerted_ids.add(mid)
 
     # Clear resolved/removed movie IDs so re-added movies can alert again later
     for old_id in list(alerted_ids):

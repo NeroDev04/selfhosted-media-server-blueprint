@@ -123,6 +123,8 @@ class SyncSettings:
     queue_cadence_sec: float = 15.0
     consistency_cadence_sec: float = 120.0
     retention_cadence_sec: float = 300.0
+    backlog_cadence_sec: float = 180.0
+    cleanup_cadence_sec: float = 600.0
     card_dedup_ttl_sec: float = 600.0
 
     # Retry circuit breaker
@@ -173,6 +175,7 @@ class SyncSettings:
     incomplete_dir: str = ""
     incomplete_max_age_hours: float = 24.0
     backlog_search_cooldown_sec: float = 6 * 3600.0
+    backlog_episode_grace_sec: float = 1800.0
     favorite_tag_name: str = "favorite"
 
     # Extended parity modules (ALL disabled / read-only by default!)
@@ -278,6 +281,8 @@ class SyncSettings:
             queue_cadence_sec=env_float("MEDIA_SYNC_QUEUE_CADENCE_SEC", 15.0),
             consistency_cadence_sec=env_float("MEDIA_SYNC_CONSISTENCY_CADENCE_SEC", 120.0),
             retention_cadence_sec=env_float("MEDIA_SYNC_RETENTION_CADENCE_SEC", 300.0),
+            backlog_cadence_sec=env_float("MEDIA_SYNC_BACKLOG_CADENCE_SEC", 180.0),
+            cleanup_cadence_sec=env_float("MEDIA_SYNC_CLEANUP_CADENCE_SEC", 600.0),
             card_dedup_ttl_sec=env_float("MEDIA_SYNC_CARD_DEDUP_TTL_SEC", 600.0),
             retry_max_attempts=env_int("MEDIA_SYNC_RETRY_MAX_ATTEMPTS", 3, min_val=1, max_val=20),
             retry_cooldown_sec=env_float("MEDIA_SYNC_RETRY_COOLDOWN_SEC", 600.0),
@@ -318,6 +323,7 @@ class SyncSettings:
             incomplete_dir=env_str("MEDIA_SYNC_INCOMPLETE_DIR", ""),
             incomplete_max_age_hours=env_float("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS", 24.0),
             backlog_search_cooldown_sec=env_float("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC", 6 * 3600.0),
+            backlog_episode_grace_sec=env_float("MEDIA_SYNC_BACKLOG_EPISODE_GRACE_SEC", 1800.0),
             favorite_tag_name=env_str("MEDIA_SYNC_FAVORITE_TAG", "favorite").lower(),
             live_cards_enabled=env_bool("MEDIA_SYNC_LIVE_CARDS_ENABLED", False),
             live_cards_mode=(env_str("MEDIA_SYNC_LIVE_CARDS_MODE", "simple").lower() or "simple"),
@@ -416,6 +422,18 @@ class SyncSettings:
             errors.append("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS must be >= 1.0.")
         if self.backlog_search_cooldown_sec < 60.0:
             errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be >= 60.0.")
+        import math
+
+        for env_name, val in (
+            ("MEDIA_SYNC_QUEUE_CADENCE_SEC", self.queue_cadence_sec),
+            ("MEDIA_SYNC_CONSISTENCY_CADENCE_SEC", self.consistency_cadence_sec),
+            ("MEDIA_SYNC_RETENTION_CADENCE_SEC", self.retention_cadence_sec),
+            ("MEDIA_SYNC_BACKLOG_CADENCE_SEC", self.backlog_cadence_sec),
+            ("MEDIA_SYNC_CLEANUP_CADENCE_SEC", self.cleanup_cadence_sec),
+            ("MEDIA_SYNC_BACKLOG_EPISODE_GRACE_SEC", self.backlog_episode_grace_sec),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                errors.append(f"{env_name} must be a finite number >= 0.0.")
         if self.live_cards_mode not in ("simple", "pipeline"):
             errors.append("MEDIA_SYNC_LIVE_CARDS_MODE must be 'simple' or 'pipeline'.")
         if self.live_cards_public_url:

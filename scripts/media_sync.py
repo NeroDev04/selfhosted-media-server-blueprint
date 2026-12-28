@@ -24,6 +24,7 @@ import argparse
 import fcntl
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -110,15 +111,32 @@ from toolkit.sync_tasks import (  # noqa: E402
 class _Cadence:
     """Monotonic cadence gate so periodic tasks never drift on wall-clock jumps."""
 
-    def __init__(self, interval_sec: float) -> None:
+    def __init__(self, interval_sec: float, *, now: Optional[float] = None) -> None:
         self.interval_sec = max(0.0, float(interval_sec))
-        self._last = -1e9
+        self._last = -1e9 if now is None else float(now)
 
     def due(self, now_mono: float) -> bool:
         if (now_mono - self._last) >= self.interval_sec:
             self._last = now_mono
             return True
         return False
+
+
+def _queue_int_ids(records: Any, field: str) -> Optional[set[int]]:
+    if not isinstance(records, list):
+        return None
+    out: set[int] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        raw = rec.get(field)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            out.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _disk_usage(path: str) -> tuple[Optional[int], Optional[int]]:
@@ -257,13 +275,21 @@ class MediaSyncRuntime:
             min_sec=settings.deletion_missing_min_sec,
         )
         self._unfound_alerted: set[str] = set()
+        self._unfound_retry_at: dict[str, float] = {}
         self._sab_tuning_backup: dict[str, Any] = {}
+        self._sab_tuning_done: bool = False
         self._first_seen_queue: dict[str, float] = {}
         self._import_claims = ImportClaimTracker(ttl_sec=180.0)
         self._force_import_in_flight: dict[str, dict[str, Any]] = {}
         self._force_import_first_seen: dict[str, float] = {}
         self._orphan_recent_imports: dict[str, float] = {}
         self._backlog_fresh_state: dict[str, float] = {}
+        self._backlog_discovery: dict[str, Any] = {
+            "timestamp": None,
+            "retry_after_mono": 0.0,
+            "series_episodes": {},
+            "series_files": {},
+        }
         self._prev_cpu = read_proc_stat()
         self._throttle_tier = TIER_UNLIMITED
         self._throttle_applied_limit: Optional[str] = None
@@ -273,8 +299,11 @@ class MediaSyncRuntime:
         self._storage_stage = 0
         self._scan_guard_state: dict[str, Any] = default_scan_guard_state()
         self._first_import_scan_state: dict[str, Any] = default_first_import_scan_state()
+        self._queue_cadence = _Cadence(settings.queue_cadence_sec)
         self._consistency_cadence = _Cadence(settings.consistency_cadence_sec)
         self._retention_cadence = _Cadence(settings.retention_cadence_sec)
+        self._backlog_cadence = _Cadence(settings.backlog_cadence_sec)
+        self._cleanup_cadence = _Cadence(settings.cleanup_cadence_sec)
         self._load_state()
 
     def _load_state(self) -> None:
@@ -312,6 +341,12 @@ class MediaSyncRuntime:
             self._missing_tracker.load(raw["missing_items"])
         if isinstance(raw.get("unfound_alerted"), list):
             self._unfound_alerted = {str(x) for x in raw["unfound_alerted"]}
+        if isinstance(raw.get("backlog_fresh_state"), dict):
+            self._backlog_fresh_state = {
+                str(k): float(v)
+                for k, v in raw["backlog_fresh_state"].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            }
         if isinstance(raw.get("sab_tuning_backup"), dict):
             self._sab_tuning_backup = dict(raw["sab_tuning_backup"])
         self._storage_stage = int(raw.get("storage_stage", 0) or 0)
@@ -381,6 +416,7 @@ class MediaSyncRuntime:
             "deletion_plan_seen": self._deletion_plan_seen,
             "missing_items": self._missing_tracker.export(),
             "unfound_alerted": sorted(self._unfound_alerted),
+            "backlog_fresh_state": dict(self._backlog_fresh_state),
             "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
             "throttle_tier": self._throttle_tier,
@@ -770,8 +806,15 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"seerr: {type(exc).__name__}")
 
+        # Evaluate monotonic task cadences once per cycle (startup always due).
+        queue_due = force_all or self._queue_cadence.due(now_mono)
+        consistency_due = force_all or self._consistency_cadence.due(now_mono)
+        retention_due = force_all or self._retention_cadence.due(now_mono)
+        backlog_due = force_all or self._backlog_cadence.due(now_mono)
+        cleanup_due = force_all or self._cleanup_cadence.due(now_mono)
+
         # 5. Consistency & access audits (periodic, read-only)
-        if force_all or self._consistency_cadence.due(now_mono):
+        if consistency_due:
             if self.jellyfin.configured:
                 try:
                     jf_items = self.jellyfin.items()
@@ -851,7 +894,7 @@ class MediaSyncRuntime:
                 "blocked": True,
                 "reason": blk_reason,
             }
-        elif force_all or self._retention_cadence.due(now_mono):
+        elif retention_due:
             combined_items: Optional[list[dict[str, Any]]] = None
             exclusions: Optional[list[dict[str, Any]]] = None
             if self.radarr.configured or self.sonarr.configured:
@@ -1234,7 +1277,7 @@ class MediaSyncRuntime:
             self._drain_store_warnings(summary)
             return summary
 
-        if self.s.enable_auto_import:
+        if self.s.enable_auto_import and queue_due:
             for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
                 if not client.configured:
                     continue
@@ -1271,8 +1314,9 @@ class MediaSyncRuntime:
                 except Exception as exc:
                     summary["errors"].append(f"queue_healing_{app_name}: {type(exc).__name__}")
 
-        if self.s.enable_backlog_search:
+        if self.s.enable_backlog_search and backlog_due:
             sab_hist_names: list[str] = []
+            sab_q_ok = (not self.sab.configured) or isinstance(sab_queue, dict)
             if self.sab.configured and isinstance(sab_queue, dict):
                 sab_hist_names.extend(
                     str(s.get("filename") or "") for s in (sab_queue.get("slots") or []) if isinstance(s, dict)
@@ -1287,6 +1331,30 @@ class MediaSyncRuntime:
                 if not client.configured:
                     continue
                 try:
+                    if app_name == "sonarr" and not sab_q_ok:
+                        summary["tasks"]["backlog_search_sonarr"] = {
+                            "enabled": True,
+                            "dry_run": not self.apply_mode,
+                            "proposals": [],
+                            "applied": [],
+                            "lockout_alerts": [],
+                            "blocked": True,
+                            "reason": "sabnzbd queue unavailable",
+                        }
+                        continue
+                    q_ep_ids = _queue_int_ids(arr_queues.get("sonarr"), "episodeId") if app_name == "sonarr" else None
+                    q_mv_ids = _queue_int_ids(arr_queues.get("radarr"), "movieId") if app_name == "radarr" else None
+                    if (app_name == "sonarr" and q_ep_ids is None) or (app_name == "radarr" and q_mv_ids is None):
+                        summary["tasks"][f"backlog_search_{app_name}"] = {
+                            "enabled": True,
+                            "dry_run": not self.apply_mode,
+                            "proposals": [],
+                            "applied": [],
+                            "lockout_alerts": [],
+                            "blocked": True,
+                            "reason": f"{app_name} queue unavailable",
+                        }
+                        continue
                     bl_profiles: dict[int, str] = {}
                     if self.s.notify_webhook_url and hasattr(client, "quality_profiles"):
                         bl_profiles = {
@@ -1294,22 +1362,6 @@ class MediaSyncRuntime:
                             for p in (client.quality_profiles() or [])
                             if isinstance(p, dict) and p.get("id") is not None and p.get("name")
                         }
-                    q_ep_ids = (
-                        {
-                            int(r["episodeId"]) for r in (arr_queues.get("sonarr") or [])
-                            if isinstance(r, dict) and r.get("episodeId") is not None
-                        }
-                        if app_name == "sonarr"
-                        else None
-                    )
-                    q_mv_ids = (
-                        {
-                            int(r["movieId"]) for r in (arr_queues.get("radarr") or [])
-                            if isinstance(r, dict) and r.get("movieId") is not None
-                        }
-                        if app_name == "radarr"
-                        else None
-                    )
                     bl_res = run_backlog_search_task(
                         app_name=app_name,
                         client=client,
@@ -1325,6 +1377,13 @@ class MediaSyncRuntime:
                         sab_filenames=sab_hist_names if app_name == "sonarr" else None,
                         mount_ok=m_ok,
                         fresh_state=self._backlog_fresh_state,
+                        prune_resolved=self.apply_mode,
+                        require_queue=True,
+                        episode_grace_period_sec=self.s.backlog_episode_grace_sec,
+                        lockout_sec=self.s.backlog_search_cooldown_sec,
+                        discovery_cache=self._backlog_discovery if app_name == "sonarr" else None,
+                        now_mono=now_mono,
+                        defer_alert_mark=True,
                     )
                     summary["tasks"][f"backlog_search_{app_name}"] = bl_res
                     eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -1352,17 +1411,26 @@ class MediaSyncRuntime:
                             )
                         if alert.get("profile_name"):
                             lines.append(f"{'Profil' if eff_lang == 'de' else 'Profile'}: {alert['profile_name']}")
-                        ev = self._emit_card(
+                        ev, sent_ok = self._emit_card_checked(
                             f"backlog_lockout:{app_name}:{alert['id']}",
                             build_event_card(eyebrow, str(alert["title"]), lines, severity="warn"),
                             now=now,
+                            dedup_ttl_override=60.0,
                         )
+                        bkeys = list(alert.get("breaker_keys") or [])
+                        if self.apply_mode:
+                            if ev is not None and sent_ok:
+                                for bk in bkeys:
+                                    self.breaker.mark_lockout_alert_sent(str(bk))
+                            elif not sent_ok:
+                                for bk in bkeys:
+                                    self.breaker.mark_lockout_alert_pending(str(bk), now=now, retry_cooldown_sec=60.0)
                         if ev:
                             summary["events"].append(ev)
                 except Exception as exc:
                     summary["errors"].append(f"backlog_search_{app_name}: {type(exc).__name__}")
 
-        if self.s.enable_favorite_sync:
+        if self.s.enable_favorite_sync and retention_due:
             try:
                 summary["tasks"]["favorite_sync"] = run_favorite_sync_task(
                     jellyfin=self.jellyfin,
@@ -1376,7 +1444,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"favorite_sync: {type(exc).__name__}")
 
-        if self.s.enable_maintainerr_guard:
+        if self.s.enable_maintainerr_guard and retention_due:
             try:
                 summary["tasks"]["maintainerr_guard"] = run_maintainerr_guard_task(
                     maintainerr=self.maintainerr,
@@ -1391,7 +1459,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"maintainerr_guard: {type(exc).__name__}")
 
-        if self.s.enable_deletion_sync:
+        if self.s.enable_deletion_sync and consistency_due:
             try:
                 del_active_terms: Optional[set[str]] = None
                 terms_ok = True
@@ -1492,7 +1560,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"deletion_sync: {type(exc).__name__}")
 
-        if self.s.enable_request_healing and self.seerr.configured:
+        if self.s.enable_request_healing and self.seerr.configured and queue_due:
             try:
                 failed_reqs = self.seerr.failed_requests(take=20) if hasattr(self.seerr, "failed_requests") else None
                 rh_reqs = failed_reqs if failed_reqs is not None else seerr_reqs
@@ -1504,6 +1572,7 @@ class MediaSyncRuntime:
                     apply_actions=self.apply_mode,
                     show_requester=self.s.live_cards_show_requester,
                     requests_complete=(failed_reqs is not None and len(failed_reqs) < 20),
+                    defer_alert_mark=True,
                 )
                 summary["tasks"]["request_healing"] = rh_res
                 eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -1522,7 +1591,7 @@ class MediaSyncRuntime:
                             if eff_lang == "de"
                             else f"Requested by: {alert['requester_name']}"
                         )
-                    ev = self._emit_card(
+                    ev, sent_ok = self._emit_card_checked(
                         f"seerr_lockout:{alert['request_id']}",
                         build_event_card(
                             "ANFRAGE-FEHLER" if eff_lang == "de" else "REQUEST ERROR",
@@ -1535,13 +1604,22 @@ class MediaSyncRuntime:
                             severity="error",
                         ),
                         now=now,
+                        dedup_ttl_override=60.0,
                     )
+                    if self.apply_mode:
+                        bkeys = list(alert.get("breaker_keys") or [f"seerr_retry:{alert['request_id']}"])
+                        if ev is not None and sent_ok:
+                            for bk in bkeys:
+                                self.breaker.mark_lockout_alert_sent(str(bk))
+                        elif not sent_ok:
+                            for bk in bkeys:
+                                self.breaker.mark_lockout_alert_pending(str(bk), now=now, retry_cooldown_sec=60.0)
                     if ev:
                         summary["events"].append(ev)
             except Exception as exc:
                 summary["errors"].append(f"request_healing: {type(exc).__name__}")
 
-        if self.s.enable_usenet_cleanup:
+        if self.s.enable_usenet_cleanup and cleanup_due:
             try:
                 active_titles: Optional[set[str]] = set()
                 active_paths: set[str] = set()
@@ -1631,7 +1709,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"live_cards: {type(exc).__name__}")
 
-        if self.s.enable_access_sync:
+        if self.s.enable_access_sync and cleanup_due:
             try:
                 summary["tasks"]["access_sync"] = run_access_sync_task(
                     jellyfin=self.jellyfin,
@@ -1649,19 +1727,19 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"access_sync: {type(exc).__name__}")
 
-        if self.s.enable_unfound_movies and self.radarr.configured:
+        if self.s.enable_unfound_movies and self.radarr.configured and backlog_due:
             try:
-                q_movie_ids = {
-                    int(r["movieId"]) for r in (arr_queues.get("radarr") or [])
-                    if isinstance(r, dict) and r.get("movieId") is not None
-                }
-                radarr_movies = self.radarr.library("/api/v3/movie")
+                q_movie_ids = _queue_int_ids(arr_queues.get("radarr"), "movieId")
+                radarr_movies = self.radarr.library("/api/v3/movie") if q_movie_ids is not None else None
+                target_alerted = self._unfound_alerted if self.apply_mode else set(self._unfound_alerted)
                 unfound_res = run_unfound_movies_task(
                     movies=radarr_movies,
-                    alerted_ids=self._unfound_alerted,
+                    alerted_ids=target_alerted,
                     grace_sec=self.s.unfound_grace_sec,
                     now=now,
                     queued_movie_ids=q_movie_ids,
+                    require_queue=True,
+                    defer_alert_mark=True,
                 )
                 summary["tasks"]["unfound_movies"] = unfound_res
                 unfound_alerts = unfound_res.get("alerts") or []
@@ -1674,6 +1752,9 @@ class MediaSyncRuntime:
                     }
                 eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
                 for alert in unfound_alerts:
+                    mid = str(alert["id"])
+                    if now < self._unfound_retry_at.get(mid, 0.0):
+                        continue
                     mv_obj = next(
                         (m for m in (radarr_movies or []) if isinstance(m, dict) and m.get("id") == alert["id"]),
                         {},
@@ -1696,8 +1777,8 @@ class MediaSyncRuntime:
                             lines.append(
                                 f"Angefragt von: {ri['name']}" if eff_lang == "de" else f"Requested by: {ri['name']}"
                             )
-                    ev = self._emit_card(
-                        f"unfound:radarr:{alert['id']}",
+                    ev, sent_ok = self._emit_card_checked(
+                        f"unfound:radarr:{mid}",
                         build_event_card(
                             "FILMSUCHE" if eff_lang == "de" else "MOVIE SEARCH",
                             (
@@ -1709,7 +1790,14 @@ class MediaSyncRuntime:
                             severity="warn",
                         ),
                         now=now,
+                        dedup_ttl_override=60.0,
                     )
+                    if self.apply_mode:
+                        if ev is not None and sent_ok:
+                            self._unfound_alerted.add(mid)
+                            self._unfound_retry_at.pop(mid, None)
+                        elif not sent_ok:
+                            self._unfound_retry_at[mid] = now + 60.0
                     if ev:
                         summary["events"].append(ev)
             except Exception as exc:
@@ -1754,7 +1842,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"sab_queue_control: {type(exc).__name__}")
 
-        if self.s.enable_force_import:
+        if self.s.enable_force_import and queue_due:
             for app_name, client in (("radarr", self.radarr), ("sonarr", self.sonarr)):
                 if not client.configured:
                     continue
@@ -1779,18 +1867,21 @@ class MediaSyncRuntime:
                 except Exception as exc:
                     summary["errors"].append(f"force_import_{app_name}: {type(exc).__name__}")
 
-        if self.s.enable_sab_tuning_apply and self.sab.configured:
+        if self.s.enable_sab_tuning_apply and self.sab.configured and (force_all or not self._sab_tuning_done):
             try:
-                summary["tasks"]["sab_tuning_apply"] = run_sab_tuning_apply_task(
+                st_res = run_sab_tuning_apply_task(
                     sab=self.sab,
                     misc_cfg=sab_misc_cfg,
                     backup_store=self._sab_tuning_backup,
                     apply_actions=self.apply_mode,
                 )
+                summary["tasks"]["sab_tuning_apply"] = st_res
+                if self.apply_mode and not st_res.get("blocked") and st_res.get("ok", True):
+                    self._sab_tuning_done = True
             except Exception as exc:
                 summary["errors"].append(f"sab_tuning_apply: {type(exc).__name__}")
 
-        if self.s.enable_collection_sync:
+        if self.s.enable_collection_sync and cleanup_due:
             try:
                 summary["tasks"]["collection_sync"] = run_collection_sync_task(
                     jellyfin=self.jellyfin,
@@ -1807,7 +1898,7 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"collection_sync: {type(exc).__name__}")
 
-        if self.s.enable_orphan_import:
+        if self.s.enable_orphan_import and consistency_due:
             orphan_active: Optional[set[str]] = set()
             orphan_active_paths: set[str] = set()
             orphan_active_dl_ids: set[str] = set()

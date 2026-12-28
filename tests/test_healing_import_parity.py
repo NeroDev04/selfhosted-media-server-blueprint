@@ -476,6 +476,7 @@ class TestHealingAndImportParity(unittest.TestCase):
                 episode_level=True, max_per_cycle=4, queued_episode_ids={103},
                 sab_filenames=["Harbor.Show.S01E04.1080p.WEB-DL"],
                 mount_ok=True, now_utc_dt=now_dt, fresh_state=fresh_state,
+                episode_grace_period_sec=0.0,
             )
             # Only ep 102 (fresh silent probe) and ep 106 (normal backlog) searched via EpisodeSearch!
             self.assertEqual(
@@ -751,6 +752,7 @@ class TestHealingAndImportParity(unittest.TestCase):
                     state_file=str(data / "state.json"), heartbeat_file=str(data / "hb"),
                     dry_run=False, fatal_grace_sec=0.0,
                     enable_queue_healing=True, enable_backlog_search=True,
+                    backlog_episode_grace_sec=0.0,
                     enable_sab_queue_control=True, enable_force_import=True,
                     enable_orphan_import=True, enable_usenet_cleanup=True,
                 )

@@ -282,7 +282,7 @@ def _search_resume_ts(retry_state: Optional[dict[str, Any]], ep_id: Any, *, fall
     """Resolve earliest retry timestamp for an episode from Blueprint retry_state."""
     if not isinstance(retry_state, dict) or ep_id is None:
         return 0.0
-    for key in (f"backlog:sonarr:{ep_id}", str(ep_id)):
+    for key in (f"backlog:sonarr:ep:{ep_id}", f"backlog:sonarr:{ep_id}", str(ep_id)):
         entry = retry_state.get(key)
         if not isinstance(entry, dict):
             continue
@@ -292,7 +292,7 @@ def _search_resume_ts(retry_state: Optional[dict[str, Any]], ep_id: Any, *, fall
         retries = int(entry.get("retries") or 0)
         last_attempt = _number(entry.get("last_attempt")) or 0.0
         if retries >= 3 and last_attempt > 0.0:
-            window = 24 * 3600.0 if entry.get("lockout_alert_sent") else fallback_lockout_sec
+            window = 24 * 3600.0 if (entry.get("lockout_alert_sent") or entry.get("retry_notification")) else fallback_lockout_sec
             return last_attempt + window
     return 0.0
 

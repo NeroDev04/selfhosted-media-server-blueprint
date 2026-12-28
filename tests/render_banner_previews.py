@@ -107,22 +107,19 @@ def _make_synthetic_poster(seed: int = 0) -> bytes:
 def _draw_caption_with_bars(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font) -> None:
     """Render native Discord caption lines, drawing crisp mini rectangles for ▰/▱ glyphs."""
     cx = x
-    parts = [p for p in text.split(" ") if p != ""]
-    for i, raw_tok in enumerate(parts):
-        if set(raw_tok) <= {"▰", "▱"} and raw_tok:
-            for ch in raw_tok:
-                col = (56, 189, 248, 255) if ch == "▰" else (78, 80, 88, 255)
-                draw.rounded_rectangle((cx, y + 5, cx + 10, y + 13), radius=2, fill=col)
-                cx += 12
-            cx += 6
-        else:
-            s = raw_tok + (" " if i < len(parts) - 1 else "")
-            draw.text((cx, y), s, fill=(219, 222, 225, 255), font=font, anchor="lt")
-            cx += int(font.getlength(s))
+    if set(text) <= {"▰", "▱"} and text:
+        for ch in text:
+            col = (56, 189, 248, 255) if ch == "▰" else (78, 80, 88, 255)
+            draw.rounded_rectangle((cx, y + 4, cx + 11, y + 12), radius=2, fill=col)
+            cx += 13
+        return
+    draw.text((cx, y), text, fill=(219, 222, 225, 255), font=font, anchor="lt")
 
 
-def _embed_card(banner_png: bytes, color_int: int, caption: str, footer: str, hint: str = "") -> Image.Image:
-    """Wrap a rendered hero PNG inside an authentic dark Discord embed frame."""
+def _embed_card(banner_png: bytes, embed: dict[str, Any]) -> Image.Image:
+    """Wrap a rendered hero PNG in authentic Discord embed order:
+    author -> blue title -> description -> inline/full fields -> bottom hero image -> footer.
+    """
     pad = 16
     b_im = Image.open(BytesIO(banner_png)).convert("RGBA")
     max_bw = 620
@@ -130,40 +127,78 @@ def _embed_card(banner_png: bytes, color_int: int, caption: str, footer: str, hi
     bw, bh = max_bw, int(round(b_im.height * scale))
     b_scaled = b_im.resize((bw, bh), Image.Resampling.LANCZOS)
 
-    f_cap = _ui_font(15, False)
-    f_hint_k = _ui_font(13, True)
-    f_hint_v = _ui_font(14, False)
+    f_auth = _ui_font(13, True)
+    f_title = _ui_font(18, True)
+    f_cap = _ui_font(14, False)
+    f_fk = _ui_font(13, True)
+    f_fv = _ui_font(14, False)
     f_foot = _ui_font(13, False)
 
-    lines = [ln.replace("**", "").replace("`", "") for ln in caption.splitlines() if ln.strip()]
-    extra_h = 0
-    if lines:
-        extra_h += 22 * len(lines) + 8
-    if hint:
-        extra_h += 48
-    extra_h += 30  # footer
+    author = (embed.get("author") or {}).get("name") or ""
+    title = embed.get("title") or ""
+    desc = embed.get("description") or ""
+    fields = embed.get("fields") or []
+    footer = (embed.get("footer") or {}).get("text") or ""
+
+    # Compute exact stacked height
+    h_acc = pad
+    if author:
+        h_acc += 22
+    if title:
+        h_acc += 28
+    desc_rows: list[tuple[str, int]] = []
+    if desc:
+        for para_idx, para in enumerate(desc.split("\n\n")):
+            if para_idx > 0:
+                desc_rows.append(("", 10))
+            for ln in para.splitlines():
+                desc_rows.append((ln.replace("**", "").replace("`", ""), 20))
+        h_acc += sum(step for _, step in desc_rows) + 10
+
+    inline_fields = [f for f in fields if f.get("inline")]
+    full_fields = [f for f in fields if not f.get("inline")]
+    if inline_fields:
+        h_acc += 46
+    for _ in full_fields:
+        h_acc += 46
+    h_acc += bh + 12  # bottom hero banner
+    h_acc += 28 + pad  # footer
 
     cw = bw + pad * 2 + 4
-    ch = bh + pad * 2 + extra_h
-    card = Image.new("RGBA", (cw, ch), (43, 45, 49, 255))
+    card = Image.new("RGBA", (cw, h_acc), (43, 45, 49, 255))
     draw = ImageDraw.Draw(card)
-    # Left semantic accent bar
+    color_int = int(embed.get("color", 0x8292A8))
     accent = (color_int >> 16 & 255, color_int >> 8 & 255, color_int & 255, 255)
-    draw.rectangle((0, 0, 5, ch), fill=accent)
+    draw.rectangle((0, 0, 5, h_acc), fill=accent)
 
-    card.alpha_composite(b_scaled, (pad + 4, pad))
-    cy = pad + bh + 10
-    for ln in lines:
-        _draw_caption_with_bars(draw, pad + 4, cy, ln, f_cap)
+    cy = pad
+    if author:
+        draw.text((pad + 4, cy), author, fill=(242, 243, 245, 255), font=f_auth, anchor="lt")
         cy += 22
-    if lines:
-        cy += 8
-    if hint:
-        draw.text((pad + 4, cy), hint.split(":", 1)[0], fill=(181, 186, 193, 255), font=f_hint_k, anchor="lt")
-        draw.text((pad + 4, cy + 18), hint.split(":", 1)[1].strip(), fill=(226, 232, 240, 255), font=f_hint_v, anchor="lt")
-        cy += 48
-    draw.line((pad + 4, cy, cw - pad, cy), fill=(64, 68, 75, 255), width=1)
-    draw.text((pad + 4, cy + 8), footer, fill=(148, 155, 164, 255), font=f_foot, anchor="lt")
+    if title:
+        draw.text((pad + 4, cy), title, fill=(0, 168, 252, 255), font=f_title, anchor="lt")
+        cy += 28
+    for txt, step in desc_rows:
+        if txt:
+            _draw_caption_with_bars(draw, pad + 4, cy, txt, f_cap)
+        cy += step
+    if desc_rows:
+        cy += 10
+    if inline_fields:
+        col_w = bw // max(1, min(3, len(inline_fields)))
+        for idx, f in enumerate(inline_fields[:3]):
+            fx = pad + 4 + idx * col_w
+            draw.text((fx, cy), str(f["name"]), fill=(181, 186, 193, 255), font=f_fk, anchor="lt")
+            draw.text((fx, cy + 18), str(f["value"]), fill=(226, 232, 240, 255), font=f_fv, anchor="lt")
+        cy += 46
+    for f in full_fields:
+        draw.text((pad + 4, cy), str(f["name"]), fill=(181, 186, 193, 255), font=f_fk, anchor="lt")
+        draw.text((pad + 4, cy + 18), str(f["value"]), fill=(226, 232, 240, 255), font=f_fv, anchor="lt")
+        cy += 46
+
+    card.alpha_composite(b_scaled, (pad + 4, cy))
+    cy += bh + 12
+    draw.text((pad + 4, cy + 4), footer, fill=(148, 155, 164, 255), font=f_foot, anchor="lt")
     return card
 
 
@@ -180,29 +215,64 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
                 poster_bytes=poster_a,
                 backdrop_bytes=backdrop_a,
             ),
-            "meta": build_live_embed_payload(title="Example Documentary (2025)", stage="Downloading", progress_pct=64.0, size_mb=2048.0, eta="0:12:30", lang=lang, card_style="modern", has_banner=True)["embeds"][0],
+            "meta": build_live_embed_payload(
+                title="Example Documentary (2025)",
+                stage="Downloading",
+                progress_pct=64.0,
+                size_mb=2048.0,
+                mbleft=737.28,
+                speed_kbs=25088.0,
+                eta="0:12:30",
+                quality="1080p / HEVC",
+                media_type="movie",
+                lang=lang,
+                card_style="modern",
+                has_banner=True,
+            )["embeds"][0],
         },
         {
-            "label": "Serie S01E03 · Import läuft (Poster & Backdrop)" if is_de else "Series S01E03 · Importing (poster & backdrop)",
+            "label": "Serie · Staffel 7 · Import läuft (Poster & Backdrop)" if is_de else "Series · Season 7 · Importing (poster & backdrop)",
             "png": render_media_banner(
-                title="Alpine Archive S01E03",
+                title="Alpine Archive · Staffel 7" if is_de else "Alpine Archive · Season 7",
                 quality="1080p / H.264",
                 media_type="tv",
                 lang=lang,
                 poster_bytes=poster_b,
                 backdrop_bytes=backdrop_b,
             ),
-            "meta": build_live_embed_payload(title="Alpine Archive S01E03", stage="Importing", progress_pct=100.0, size_mb=1480.0, lang=lang, card_style="modern", has_banner=True)["embeds"][0],
+            "meta": build_live_embed_payload(
+                title="Alpine Archive · Staffel 7" if is_de else "Alpine Archive · Season 7",
+                stage="Importing",
+                progress_pct=100.0,
+                size_mb=1480.0,
+                mbleft=0.0,
+                quality="1080p / H.264",
+                media_type="tv",
+                lang=lang,
+                card_style="modern",
+                has_banner=True,
+            )["embeds"][0],
         },
         {
-            "label": "Langer Titel · Ohne Artwork (Ambient-Fallback)" if is_de else "Long title · No artwork (ambient fallback)",
+            "label": "Abgeschlossen · Ohne Artwork (Ambient-Fallback)" if is_de else "Completed · No artwork (ambient fallback)",
             "png": render_media_banner(
-                title="The Remarkably Extended Synthetic Documentary Series About Historical Cartography And Oceanic Navigation (2025)",
+                title="The Remarkably Extended Synthetic Documentary Series About Historical Cartography (2025)",
                 quality="2160p / Dolby Vision / HEVC",
                 media_type="movie",
                 lang=lang,
             ),
-            "meta": build_live_embed_payload(title="x", stage="Completed", progress_pct=100.0, size_mb=4620.0, lang=lang, card_style="modern", has_banner=True)["embeds"][0],
+            "meta": build_live_embed_payload(
+                title="The Remarkably Extended Synthetic Documentary (2025)",
+                stage="Completed",
+                progress_pct=100.0,
+                size_mb=4620.0,
+                quality="2160p / Dolby Vision / HEVC",
+                media_type="movie",
+                detail="Im Medienserver verfügbar." if is_de else "Available in media server.",
+                lang=lang,
+                card_style="modern",
+                has_banner=True,
+            )["embeds"][0],
         },
         {
             "label": "Fehler · Import blockiert (Fallback-Banner)" if is_de else "Failed · Import blocked (fallback banner)",
@@ -212,7 +282,17 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
                 media_type="movie",
                 lang=lang,
             ),
-            "meta": build_live_embed_payload(title="Signal Drift (2025)", stage="Failed", progress_pct=0.0, lang=lang, card_style="modern", has_banner=True)["embeds"][0],
+            "meta": build_live_embed_payload(
+                title="Signal Drift (2025)",
+                stage="Failed",
+                progress_pct=0.0,
+                quality="1080p / HEVC",
+                media_type="movie",
+                detail="Import fehlgeschlagen oder blockiert." if is_de else "Import failed or blocked.",
+                lang=lang,
+                card_style="modern",
+                has_banner=True,
+            )["embeds"][0],
         },
         {
             "label": "Unbekannt · API nicht erreichbar" if is_de else "Unknown · API unavailable",
@@ -221,7 +301,16 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
                 media_type="movie",
                 lang=lang,
             ),
-            "meta": build_live_embed_payload(title="Northern Lights Study (2023)", stage="Unknown", progress_pct=64.0, lang=lang, card_style="modern", has_banner=True)["embeds"][0],
+            "meta": build_live_embed_payload(
+                title="Northern Lights Study (2023)",
+                stage="Unknown",
+                progress_pct=64.0,
+                media_type="movie",
+                detail="Warteschlangen-API nicht erreichbar." if is_de else "Queue API unavailable.",
+                lang=lang,
+                card_style="modern",
+                has_banner=True,
+            )["embeds"][0],
         },
         {
             "label": "Status-/System-Banner (Fehler)" if is_de else "Status / System banner (error)",
@@ -232,19 +321,21 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
                 severity="error",
                 lang=lang,
             ),
-            "meta": {"color": 0xF05264, "description": "", "footer": {"text": f"media-sync  ·  {'Status-Hinweis' if is_de else 'Status Notice'}"}},
+            "meta": {
+                "title": "Radarr-Import fehlgeschlagen" if is_de else "Radarr Import Failed",
+                "description": (
+                    "**Suche oder Import blockiert**\nBitte lokalen Container-Status prüfen."
+                    if is_de
+                    else "**Import blocked**\nPlease verify local container health."
+                ),
+                "color": 0xF05264,
+                "footer": {"text": f"media-sync  ·  {'Status-Hinweis' if is_de else 'Status Notice'}"},
+            },
         },
     ]
 
     # Showcase 2x3 grid (compact docs/previews/discord-cards-{en,de}.png)
-    cards = []
-    for c in cases:
-        m = c["meta"]
-        cap = m.get("description") or ""
-        hint = ""
-        if m.get("fields"):
-            hint = f"{m['fields'][0]['name']}: {m['fields'][0]['value']}"
-        cards.append((c["label"], _embed_card(c["png"], int(m["color"]), cap, m["footer"]["text"], hint=hint)))
+    cards = [(c["label"], _embed_card(c["png"], c["meta"])) for c in cases]
 
     cols, pad_x, pad_y, gap_x, gap_y = 2, 26, 24, 22, 22
     cw = max(im.width for _, im in cards)

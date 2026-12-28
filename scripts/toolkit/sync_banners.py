@@ -51,8 +51,8 @@ _RE_SEASON_EP = re.compile(r"\bS(\d{1,2})\s*E(\d{1,3})\b", re.IGNORECASE)
 _RE_SEASON_ONLY = re.compile(r"\b(?:Season|Staffel)\s+(\d{1,2})\b", re.IGNORECASE)
 
 _CATEGORY_LABELS: dict[str, dict[str, str]] = {
-    "en": {"movie": "MOVIE", "tv": "SERIES", "media": "MEDIA"},
-    "de": {"movie": "FILM", "tv": "SERIE", "media": "MEDIUM"},
+    "en": {"movie": "MEDIA SYNC  ·  MOVIE", "tv": "MEDIA SYNC  ·  SERIES", "media": "MEDIA SYNC  ·  MEDIA"},
+    "de": {"movie": "MEDIA SYNC  ·  FILM", "tv": "MEDIA SYNC  ·  SERIE", "media": "MEDIA SYNC  ·  MEDIUM"},
 }
 
 _STATUS_PILL_LABELS: dict[str, dict[str, str]] = {
@@ -160,6 +160,13 @@ def _parse_title_and_subtitle(title: str, media_type: str, lang: str) -> tuple[s
         cat = "movie"
     else:
         cat = "media"
+
+    # Match original `panorama.py` split for "Title · Staffel N" / "Title · Season N".
+    for sep_tok in (" · Staffel ", " · Season "):
+        if sep_tok in raw:
+            main_part, _, rest = raw.partition(sep_tok)
+            lbl = "Staffel" if "Staffel" in sep_tok else "Season"
+            return "tv", main_part.strip() or raw, f"{lbl} {rest.strip()}"
 
     m_se = _RE_SEASON_EP.search(raw)
     if m_se:
@@ -530,8 +537,12 @@ def _draw_pill(
 def _quality_pills(quality: str) -> list[str]:
     if not quality:
         return []
-    parts = [_clean_plain(p) for p in re.split(r"[/·]", quality) if _clean_plain(p)]
-    return [p for p in parts if p.lower() != "unknown"][:3]
+    parts = [_clean_plain(p) for p in re.split(r"[/·•]", quality) if _clean_plain(p)]
+    filtered = [p for p in parts if p.lower() != "unknown"][:3]
+    if not filtered:
+        return []
+    # Match original single dot-joined quality pill (e.g. "1080p · H.264").
+    return [" · ".join(filtered)]
 
 
 def banner_static_fingerprint(

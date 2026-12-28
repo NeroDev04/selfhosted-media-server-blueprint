@@ -142,6 +142,7 @@ _ACTION_HINTS: dict[str, dict[str, str]] = {
 }
 
 _PROGRESS_BAR_LEN = 12
+_BANNER_PROGRESS_BAR_LEN = 16
 _CLASSIC_PROGRESS_BAR_LEN = 16
 _PANORAMA_BAR_LEN = 10
 
@@ -403,9 +404,12 @@ def build_live_embed_payload(
     stage: str,
     progress_pct: float = 0.0,
     size_mb: float = 0.0,
+    mbleft: float | None = None,
+    speed_kbs: float = 0.0,
     eta: str = "",
     quality: str = "",
     detail: str = "",
+    media_type: str = "",
     poster_url: str = "",
     allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
     resolve_poster_dns: bool = True,
@@ -438,32 +442,65 @@ def build_live_embed_payload(
     fields: list[dict[str, Any]] = []
 
     if use_banner:
-        # Static hero PNG carries backdrop, poster, eyebrow, title/season, and quality pills.
-        # Dynamic stage, progress bar, percentage, size, ETA, and detail stay native Discord Markdown.
-        bar = render_progress_bar(pct, length=_PROGRESS_BAR_LEN, style="slim")
-        if stage_key == "unknown":
-            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}** ({lbl_last})"]
-        elif stage_key == "failed" and pct <= 0.0:
-            desc_lines = [f"**{stage_display}**"]
+        # Exact original Discord embed order (matches `pipeline_render.py` + `panorama.py`):
+        # author -> native title -> description (meta + blank line + pct/16-char bare bar) -> inline metrics -> bottom hero image -> footer.
+        mt_l = (media_type or "").strip().lower()
+        if eff_lang == "de":
+            cat_word = "Serie" if mt_l in ("tv", "series", "show", "episode") else ("Film" if mt_l in ("movie", "film") else "Medium")
+            lbl_dl, lbl_spd, lbl_eta = "Download", "Tempo", "Restzeit"
         else:
-            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}**"]
+            cat_word = "Series" if mt_l in ("tv", "series", "show", "episode") else ("Movie" if mt_l in ("movie", "film") else "Media")
+            lbl_dl, lbl_spd, lbl_eta = "Download", "Speed", "ETA"
 
-        meta_parts: list[str] = []
+        src_label = sanitize_text(source)[:48] or "media-sync"
+        meta_parts = [cat_word]
+        if quality:
+            q_parts = [sanitize_text(p).strip() for p in quality.replace("•", "/").replace("·", "/").split("/") if sanitize_text(p).strip()]
+            meta_parts.extend(q_parts[:3])
+        sections: list[str] = ["  ·  ".join(meta_parts)]
+
+        bar = render_progress_bar(pct, length=_BANNER_PROGRESS_BAR_LEN, style="slim")
+        if stage_key == "failed" and pct <= 0.0:
+            sections.append(f"**✗  {clean_detail or stage_display}**")
+        elif stage_key == "completed" and clean_detail:
+            sections.append(f"**✓  {clean_detail}**")
+        elif stage_key == "unknown":
+            sections.append(f"**{pct_txt}** ({lbl_last})\n{bar}")
+            if clean_detail:
+                sections.append(clean_detail)
+        else:
+            sections.append(f"**{pct_txt}**\n{bar}")
+            if clean_detail:
+                sections.append(clean_detail)
+
         if size_mb > 0:
-            meta_parts.append(format_size_mb(size_mb, lang=eff_lang))
+            if mbleft is not None and 0.0 <= float(mbleft) <= size_mb:
+                loaded_mb = max(0.0, size_mb - float(mbleft))
+                if size_mb >= 1024.0:
+                    amt = f"{loaded_mb / 1024.0:.2f} / {size_mb / 1024.0:.2f} GiB"
+                else:
+                    amt = f"{loaded_mb:.1f} / {size_mb:.1f} MiB"
+                if eff_lang == "de":
+                    amt = amt.replace(".", ",")
+            else:
+                amt = format_size_mb(size_mb, lang=eff_lang)
+            fields.append({"name": lbl_dl, "value": amt, "inline": True})
+        if speed_kbs > 0:
+            spd_txt = f"{speed_kbs / 1024.0:.1f} MiB/s"
+            if eff_lang == "de":
+                spd_txt = spd_txt.replace(".", ",")
+            fields.append({"name": lbl_spd, "value": spd_txt, "inline": True})
         if eta:
-            meta_parts.append(f"ETA {sanitize_text(eta)[:24]}")
-        if meta_parts:
-            desc_lines.append("  ·  ".join(meta_parts))
-        if clean_detail:
-            desc_lines.append(f"> {clean_detail}")
+            fields.append({"name": lbl_eta, "value": sanitize_text(eta)[:24], "inline": True})
         if hint_msg:
             fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
 
         embed: dict[str, Any] = {
+            "author": {"name": f"{src_label}  ·  {stage_display}"[:256]},
+            "title": truncate_card_title(title or "Media item")[:256] or "Media item",
+            "description": "\n\n".join(sections)[:3800],
             "color": palette.get(stage_key, palette["unknown"]),
             "image": {"url": f"attachment://{BANNER_FILENAME}"},
-            "description": "\n".join(desc_lines)[:3800],
             "footer": {"text": footer_text[:100]},
         }
     elif style == "modern":
@@ -929,6 +966,16 @@ def slots_to_card_items(
             size_mb = float(slot.get("mb") or 0.0)
         except (TypeError, ValueError):
             size_mb = 0.0
+        mbleft_val: Optional[float] = None
+        if slot.get("mbleft") is not None:
+            try:
+                mbleft_val = max(0.0, float(slot["mbleft"]))
+            except (TypeError, ValueError):
+                mbleft_val = None
+        try:
+            speed_kbs = max(0.0, float(slot.get("kbpersec") or sab_queue.get("kbpersec") or 0.0))
+        except (TypeError, ValueError):
+            speed_kbs = 0.0
         raw_status = str(slot.get("status") or "Downloading").strip()
         out.append(
             {
@@ -937,6 +984,8 @@ def slots_to_card_items(
                 "stage": raw_status,
                 "progress_pct": pct,
                 "size_mb": size_mb,
+                "mbleft": mbleft_val,
+                "speed_kbs": speed_kbs,
                 "eta": format_eta(slot.get("timeleft")),
                 "quality": extract_quality_label(raw_name),
                 "media_type": sanitize_text(slot.get("media_type") or "")[:16],
@@ -1084,9 +1133,12 @@ class LiveCardManager:
                 stage=stage,
                 progress_pct=item_pct,
                 size_mb=float(item.get("size_mb") or 0.0),
+                mbleft=item.get("mbleft"),
+                speed_kbs=float(item.get("speed_kbs") or 0.0),
                 eta=str(item.get("eta") or ""),
                 quality=item_quality,
                 detail=str(item.get("detail") or ""),
+                media_type=item_mtype,
                 poster_url=str(item.get("poster_url") or ""),
                 allowed_poster_hosts=self.allowed_poster_hosts,
                 resolve_poster_dns=self.resolve_poster_dns,
@@ -1295,7 +1347,9 @@ class LiveCardManager:
                 title=term_title,
                 stage=term_stage,
                 progress_pct=term_pct,
+                quality=term_quality,
                 detail=term_detail,
+                media_type=term_mtype,
                 source=self.source,
                 lang=self.lang,
                 card_style=self.card_style,

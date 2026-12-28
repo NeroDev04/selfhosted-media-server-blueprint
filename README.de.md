@@ -23,7 +23,7 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 - **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **267/267** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **271/271** isolierte Unit-/Integrationstests, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 
@@ -68,7 +68,7 @@ docker compose config >/dev/null
 docker compose up -d
 ```
 
-Mount-Canary-Einrichtung steht in [QUICKSTART.md](QUICKSTART.md); Dienstverdrahtung (`bootstrap_stack.py`), Speicherlayout, Reverse-Proxy und Upgrade/Rollback in [FIRST_RUN.md](FIRST_RUN.md).
+Mount-Canary-Einrichtung steht in [QUICKSTART.md](QUICKSTART.md); Dienstverdrahtung (`bootstrap_stack.py`), **Jellyfin-Echtzeitüberwachung** (`EnableRealtimeMonitor=true` für lokale Laufwerke vs. manueller Scan/12h-Fallback bei NFS/SMB; Read-only-Status pro Bibliothek in `install.py --doctor` & Bootstrap-Vorschau), Speicherlayout, Reverse-Proxy und Upgrade/Rollback in [FIRST_RUN.md](FIRST_RUN.md).
 
 ## Voraussetzungen & Sicherheitsgrenzen
 

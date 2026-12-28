@@ -903,8 +903,19 @@ def main() -> int:
             qs_vf = urllib.parse.urlencode(
                 {"name": "Movies", "collectionType": "movies", "paths": "/data/media/movies", "refreshLibrary": "true"}
             )
-            st_vf, _ = _http_req("POST", f"http://127.0.0.1:8096/Library/VirtualFolders?{qs_vf}", headers=jf_auth_hdr)
+            st_vf, _ = _http_req(
+                "POST",
+                f"http://127.0.0.1:8096/Library/VirtualFolders?{qs_vf}",
+                headers=jf_auth_hdr,
+                payload={"LibraryOptions": {"EnableRealtimeMonitor": True}},
+            )
             assert st_vf in (200, 204), f"Failed creating Jellyfin Movies library: HTTP {st_vf}"
+            st_vf_get, body_vf_get = _http_req("GET", "http://127.0.0.1:8096/Library/VirtualFolders", headers=jf_auth_hdr)
+            assert st_vf_get == 200, f"GET /Library/VirtualFolders failed: HTTP {st_vf_get}"
+            vf_list = json.loads(body_vf_get)
+            mv_libs = [x for x in vf_list if isinstance(x, dict) and str(x.get("CollectionType") or "").lower() == "movies"]
+            assert mv_libs and (mv_libs[0].get("LibraryOptions") or {}).get("EnableRealtimeMonitor") is True, mv_libs
+            print("JELLYFIN_LIVE_REALTIME_MONITOR_ENABLED_OK")
             movies_found = []
             for _ in range(30):
                 st_m, body_m = _http_req(

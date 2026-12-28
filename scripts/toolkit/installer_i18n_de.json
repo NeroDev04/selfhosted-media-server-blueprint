@@ -118,6 +118,13 @@
     "doctor_services_title": "\nAusgewählte Projektdienste (docker compose ps):",
     "doctor_oneshot_tag": "One-Shot",
     "doctor_http_title": "\nLokale HTTP-Checks (nur bekannte Loopback-Dienste):",
+    "doctor_jf_libs_title": "\nJellyfin-Echtzeitüberwachung pro Bibliothek (read-only):",
+    "doctor_jf_libs_no_key": "JELLYFIN_API_KEY fehlt — Bibliotheksprüfung übersprungen.",
+    "doctor_jf_libs_unavailable": "/Library/VirtualFolders nicht lesbar (API-Key und Jellyfin-Status prüfen).",
+    "doctor_jf_libs_missing": "Noch keine Film- oder Serienbibliothek gefunden.",
+    "doctor_jf_rt_on": "EnableRealtimeMonitor=true",
+    "doctor_jf_rt_off": "EnableRealtimeMonitor=false (lokale Laufwerke: aktivieren; NFS/SMB: manuell/12h-Fallback)",
+    "doctor_jf_rt_unknown": "EnableRealtimeMonitor=unbekannt",
     "doctor_issues_title": "\nProbleme:",
     "doctor_next_steps_title": "\nSichere manuelle nächste Schritte:",
     "doctor_port_note": "\nHinweis: Eigene laufende Dienste auf ihren konfigurierten Ports sind erwartet und werden nie als Konflikt gemeldet.",
@@ -725,6 +732,9 @@
     "Start or grant access to the Docker daemon, then re-run `python3 scripts/install.py --doctor`.": "Docker-Daemon starten oder Zugriff freigeben und `python3 scripts/install.py --doctor` erneut ausführen.",
     "Review the blockers above, then re-run `python3 scripts/install.py --doctor`.": "Die oben genannten Blocker beheben und `python3 scripts/install.py --doctor` erneut ausführen.",
     "Docker daemon or Compose plugin unavailable; container status unknown.": "Docker-Daemon oder Compose-Plugin nicht erreichbar; Containerstatus unbekannt.",
+    "No Jellyfin movies or tvshows library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).": "Noch keine Jellyfin-Film- oder Serienbibliothek gefunden; beim Anlegen lokaler Bibliotheken Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
+    "No Jellyfin movies library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).": "Noch keine Jellyfin-Filmbibliothek gefunden; beim Anlegen lokaler Bibliotheken Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
+    "No Jellyfin tvshows library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).": "Noch keine Jellyfin-Serienbibliothek gefunden; beim Anlegen lokaler Bibliotheken Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
     "one-shot completed cleanly": "One-Shot sauber abgeschlossen"
   }
 }

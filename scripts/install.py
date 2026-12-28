@@ -213,6 +213,25 @@ def _print_doctor_report(report: dict[str, Any], *, schema: dict[str, Any] | Non
         for chk in report["http_checks"]:
             b = i18n.badge("ok" if chk["status"] == "ok" else "missing", lang)
             print(f"  {b} {chk['service']} ({chk['url']}): {chk['detail']}")
+    jf_libs = report.get("jellyfin_libraries") or {}
+    jf_status = str(jf_libs.get("status") or "skipped")
+    if jf_status != "skipped":
+        print(i18n.t("doctor_jf_libs_title", lang))
+        if jf_status == "skipped_no_key":
+            print(f"  {i18n.badge('info', lang)} {i18n.t('doctor_jf_libs_no_key', lang)}")
+        elif jf_status == "unavailable":
+            print(f"  {i18n.badge('warn', lang)} {i18n.t('doctor_jf_libs_unavailable', lang)}")
+        elif jf_status == "missing":
+            print(f"  {i18n.badge('warn', lang)} {i18n.t('doctor_jf_libs_missing', lang)}")
+        else:
+            for lib in jf_libs.get("libraries") or []:
+                mon = lib.get("enable_realtime_monitor")
+                mon_lbl = i18n.t(
+                    "doctor_jf_rt_on" if mon is True else ("doctor_jf_rt_off" if mon is False else "doctor_jf_rt_unknown"),
+                    lang,
+                )
+                b_name = "ok" if mon is True else ("warn" if (lib.get("relevant") and mon is not True) else "info")
+                print(f"  {i18n.badge(b_name, lang)} {lib['name']} ({lib['collection_type']}): {mon_lbl}")
     if report.get("warnings"):
         print(i18n.t("plan_warnings", lang))
         for w in report["warnings"]:

@@ -46,6 +46,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from toolkit import bootstrap_presets as bp  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit.http_client import HttpClient, sanitize_text  # noqa: E402
+from toolkit.sync_clients import summarize_library_realtime_monitoring  # noqa: E402
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 INTERNAL_SERVICE_HOSTS = frozenset({"radarr", "sonarr", "prowlarr", "sabnzbd", "jellyfin", "seerr", "bazarr"})
@@ -131,6 +132,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "seerr_manual": "Seerr requires personal owner sign-in via Jellyfin first; complete the Seerr wizard locally and add Radarr/Sonarr there (no automated mutation performed).",
         "bazarr_manual": "Bazarr API auto-wiring is intentionally left manual (not covered by live CI mutation verification); link Radarr/Sonarr inside Bazarr locally.",
         "jellyfin_manual": "Jellyfin API key missing: finish Jellyfin's personal first-run wizard and create an API key locally in Dashboard -> API Keys (or pass JELLYFIN_API_KEY in .env).",
+        "jellyfin_realtime_note": "One or more Jellyfin movies/tvshows libraries have EnableRealtimeMonitor=false (imports stay hidden until the 12h scan even after Media/Updated 204). Enable it for local drives (or opt in via --enable-jellyfin-realtime-monitor --apply); on NFS/SMB keep manual scan or 12h fallback.",
+        "jellyfin_library_missing_note": "Create Jellyfin movies/tvshows libraries in Dashboard -> Libraries with Real-time monitoring enabled for local drives (NFS/SMB: use manual scan or 12h fallback).",
         "prowlarr_indexers_note": "Zero indexers or Usenet servers are configured automatically; add only your own authorized sources locally.",
     },
     "de": {
@@ -152,6 +155,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "seerr_manual": "Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin; Wizard lokal abschließen und Radarr/Sonarr dort eintragen (keine automatische Mutation).",
         "bazarr_manual": "Bazarr-API-Verdrahtung bleibt bewusst manuell (nicht durch Live-CI-Mutation verifiziert); Radarr/Sonarr lokal in Bazarr verbinden.",
         "jellyfin_manual": "Jellyfin-API-Key fehlt: persönlichen First-Run-Wizard abschließen und API-Key lokal unter Dashboard -> API-Schlüssel anlegen (oder JELLYFIN_API_KEY in .env eintragen).",
+        "jellyfin_realtime_note": "Mindestens eine Jellyfin-Film-/Serienbibliothek hat EnableRealtimeMonitor=false (Importe bleiben bis zum 12h-Scan unsichtbar, auch bei Media/Updated 204). Für lokale Laufwerke aktivieren (oder per Opt-in --enable-jellyfin-realtime-monitor --apply); bei NFS/SMB manuellen Scan/12h-Fallback beibehalten.",
+        "jellyfin_library_missing_note": "Jellyfin-Film-/Serienbibliotheken unter Dashboard -> Bibliotheken anlegen und für lokale Laufwerke die Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
         "prowlarr_indexers_note": "Es werden null Indexer oder Usenet-Server automatisch angelegt; nur eigene autorisierte Quellen lokal ergänzen.",
     },
 }
@@ -914,6 +919,191 @@ def _selected_services_from_profiles(profiles: set[str] | None) -> set[str] | No
     return svcs
 
 
+def _plan_and_apply_jellyfin_libraries(
+    *,
+    base_url: str,
+    api_key: str,
+    enable_realtime_monitor: bool,
+    apply: bool,
+    client: HttpClient,
+    timeout: float = 8.0,
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], dict[str, Any]]:
+    """Inspect Jellyfin libraries via Authorization: MediaBrowser Token and optionally enable EnableRealtimeMonitor.
+
+    Existing libraries are NEVER modified unless ``enable_realtime_monitor=True`` AND ``apply=True``.
+    All other keys in ``LibraryOptions`` are preserved verbatim when updating.
+    """
+    actions: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    next_steps: list[str] = []
+    hdr = {"Authorization": f'MediaBrowser Token="{api_key}"'}
+
+    st, payload, err = client.request(
+        "GET",
+        f"{base_url}/Library/VirtualFolders",
+        headers=hdr,
+        timeout=timeout,
+        service="jellyfin",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    if err is not None or st != 200 or not isinstance(payload, list):
+        detail = sanitize_text(err or f"HTTP {st}")
+        msg = f"jellyfin: unable to read /Library/VirtualFolders ({detail})"
+        if enable_realtime_monitor:
+            errors.append(msg)
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": "VirtualFolders",
+                    "status": "error",
+                    "detail": detail,
+                }
+            )
+        else:
+            warnings.append(msg)
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": "VirtualFolders",
+                    "status": "skipped",
+                    "detail": detail,
+                }
+            )
+        return actions, warnings, errors, next_steps, summarize_library_realtime_monitoring(None)
+
+    folders = [item for item in payload if isinstance(item, dict)]
+    summary = summarize_library_realtime_monitoring(folders)
+    if summary.get("missing_movie_library") or summary.get("missing_tv_library"):
+        missing_types: list[str] = []
+        if summary.get("missing_movie_library"):
+            missing_types.append("movies")
+        if summary.get("missing_tv_library"):
+            missing_types.append("tvshows")
+        for mtype in missing_types:
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": mtype,
+                    "status": "manual_step_required",
+                    "detail": f"no '{mtype}' library configured yet (enable Real-time monitoring for local drives; NFS/SMB: manual/12h fallback)",
+                }
+            )
+        next_steps.append(_msg("jellyfin_library_missing_note", "en"))
+
+    saw_disabled = False
+    for raw in folders:
+        ctype = str(raw.get("CollectionType") or "").strip().lower()
+        if ctype not in ("movies", "tvshows"):
+            continue
+        name = str(raw.get("Name") or "").strip() or ctype
+        item_id = str(raw.get("ItemId") or raw.get("Id") or "").strip()
+        opts = raw.get("LibraryOptions")
+        raw_mon = opts.get("EnableRealtimeMonitor") if isinstance(opts, dict) else None
+        if raw_mon is True:
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "exists",
+                    "detail": "EnableRealtimeMonitor=true",
+                }
+            )
+            continue
+        if not isinstance(raw_mon, bool) or not isinstance(opts, dict):
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "skipped",
+                    "detail": "EnableRealtimeMonitor unavailable in API response (left unchanged)",
+                }
+            )
+            continue
+        saw_disabled = True
+        if not enable_realtime_monitor:
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "manual_step_required",
+                    "detail": "EnableRealtimeMonitor=false (local drives: enable; NFS/SMB: manual/12h fallback)",
+                }
+            )
+            continue
+        if not item_id:
+            err_msg = f"jellyfin: library '{name}' missing ItemId — refused update"
+            errors.append(err_msg)
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "error",
+                    "detail": "missing ItemId (left unchanged)",
+                }
+            )
+            continue
+        if not apply:
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "planned",
+                    "detail": "EnableRealtimeMonitor: false -> true (existing LibraryOptions preserved; local drives only)",
+                }
+            )
+            continue
+        updated_opts = dict(opts)
+        updated_opts["EnableRealtimeMonitor"] = True
+        pst, _, perr = client.request(
+            "POST",
+            f"{base_url}/Library/VirtualFolders/LibraryOptions",
+            headers={**hdr, "Content-Type": "application/json"},
+            data={"Id": item_id, "LibraryOptions": updated_opts},
+            timeout=timeout,
+            service="jellyfin",
+            max_retries=0,
+            allow_redirects=False,
+            disable_proxy=True,
+        )
+        if perr is not None or pst is None or not (200 <= pst < 300):
+            p_detail = sanitize_text(perr or f"HTTP {pst}")
+            errors.append(f"jellyfin: failed updating library_monitor '{name}' ({p_detail})")
+            actions.append(
+                {
+                    "service": "jellyfin",
+                    "kind": "library_monitor",
+                    "target": name,
+                    "status": "error",
+                    "detail": p_detail,
+                }
+            )
+            continue
+        actions.append(
+            {
+                "service": "jellyfin",
+                "kind": "library_monitor",
+                "target": name,
+                "status": "updated",
+                "detail": "EnableRealtimeMonitor: false -> true (existing LibraryOptions preserved)",
+            }
+        )
+
+    if saw_disabled and not enable_realtime_monitor:
+        next_steps.append(_msg("jellyfin_realtime_note", "en"))
+    return actions, warnings, errors, next_steps, summary
+
+
 def run_bootstrap(
     env: dict[str, str],
     *,
@@ -938,6 +1128,7 @@ def run_bootstrap(
     preset_profile: str = "none",
     preset_lang: str = "en",
     preset_backup_file: Path | None = None,
+    enable_jellyfin_realtime_monitor: bool = False,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
     clean_preset, clean_preset_lang = bp.validate_preset_options(preset_profile, preset_lang)
@@ -1022,6 +1213,48 @@ def run_bootstrap(
     if not jf_key and (_svc_enabled("radarr") or _svc_enabled("sonarr")) and (_key("RADARR_API_KEY") or _key("SONARR_API_KEY")):
         if profiles is not None:
             next_steps.append(_msg("jellyfin_manual", "en"))
+
+    # 0. Read-only Jellyfin library real-time monitoring inspection (opt-in mutation only)
+    jellyfin_libraries: dict[str, Any] = {
+        "status": "skipped",
+        "libraries": [],
+        "disabled_count": 0,
+        "unknown_count": 0,
+        "missing_movie_library": None,
+        "missing_tv_library": None,
+    }
+    if _svc_enabled("jellyfin") and jf_key and (use_loopback or _val("JELLYFIN_URL")):
+        raw_jf_url = _app_url("JELLYFIN", "jellyfin", ports["jellyfin"], DEFAULT_SERVICE_PORTS["jellyfin"])
+        try:
+            jf_api_url = _validate_service_url(raw_jf_url, use_loopback=use_loopback, label="jellyfin")
+        except ValueError as exc:
+            errors.append(str(exc))
+            jellyfin_libraries["status"] = "unavailable"
+        else:
+            try:
+                ja, jw, je, jns, jf_sum = _plan_and_apply_jellyfin_libraries(
+                    base_url=jf_api_url,
+                    api_key=jf_key,
+                    enable_realtime_monitor=bool(enable_jellyfin_realtime_monitor),
+                    apply=apply,
+                    client=client,
+                    timeout=timeout_val,
+                )
+                actions.extend(ja)
+                warnings.extend(jw)
+                errors.extend(je)
+                next_steps.extend(jns)
+                jellyfin_libraries = jf_sum
+            except Exception as exc:
+                err_name = type(exc).__name__
+                msg = f"jellyfin: {err_name}"
+                if enable_jellyfin_realtime_monitor:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
+                jellyfin_libraries["status"] = "unavailable"
+    elif _svc_enabled("jellyfin") and not jf_key and (use_loopback or _val("JELLYFIN_URL")):
+        jellyfin_libraries["status"] = "skipped_no_key"
 
     # 1. Optional SABnzbd safe first-run presets (runs BEFORE dependent *arr download-client links!)
     #    Zero Usenet servers; additive host_whitelist ('sabnzbd') and missing categories must precede
@@ -1233,6 +1466,7 @@ def run_bootstrap(
         "configured_services": configured,
         "discovered_key_names": sorted(discovered_names),
         "saved_env_key_names": saved_env_keys,
+        "jellyfin_libraries": jellyfin_libraries,
         "actions": actions,
         "warnings": warnings,
         "errors": errors,
@@ -1243,12 +1477,18 @@ def run_bootstrap(
 def _localize_note(text: str, lang: str) -> str:
     if lang != "de" or not text:
         return text
-    for key in ("seerr_manual", "bazarr_manual", "jellyfin_manual", "prowlarr_indexers_note"):
+    for key in ("seerr_manual", "bazarr_manual", "jellyfin_manual", "jellyfin_realtime_note", "jellyfin_library_missing_note", "prowlarr_indexers_note"):
         if text == _MESSAGES["en"][key]:
             return _MESSAGES["de"][key]
     out = text
     # Deterministic German translations for safe structured HTTP errors & discovery warnings
     replacements = (
+        ("EnableRealtimeMonitor=false (local drives: enable; NFS/SMB: manual/12h fallback)", "EnableRealtimeMonitor=false (lokale Laufwerke: aktivieren; NFS/SMB: manuell/12h-Fallback)"),
+        ("EnableRealtimeMonitor: false -> true (existing LibraryOptions preserved; local drives only)", "EnableRealtimeMonitor: false -> true (bestehende LibraryOptions erhalten; nur lokale Laufwerke)"),
+        ("EnableRealtimeMonitor: false -> true (existing LibraryOptions preserved)", "EnableRealtimeMonitor: false -> true (bestehende LibraryOptions erhalten)"),
+        ("EnableRealtimeMonitor unavailable in API response (left unchanged)", "EnableRealtimeMonitor nicht in API-Antwort enthalten (unverändert)"),
+        ("missing ItemId (left unchanged)", "ItemId fehlt (unverändert)"),
+        ("library configured yet (enable Real-time monitoring for local drives; NFS/SMB: manual/12h fallback)", "Bibliothek angelegt (für lokale Laufwerke Echtzeitüberwachung aktivieren; NFS/SMB: manuell/12h-Fallback)"),
         ("folder is not writable by container user", "Ordner ist für den Container-Benutzer nicht beschreibbar"),
         ("SABnzbd host_whitelist rejected hostname 'sabnzbd'", "SABnzbd host_whitelist hat den Hostnamen 'sabnzbd' abgelehnt"),
         ("configured category missing in download client", "konfigurierte Kategorie fehlt im Download-Client"),
@@ -1273,6 +1513,7 @@ def _localize_note(text: str, lang: str) -> str:
     out = re.sub(r"^([a-z]+): failed reading ([^(]+) \((.+)\)$", r"\1: Lesefehler bei \2 (\3)", out)
     out = re.sub(r"^([a-z]+): failed creating ([a-z_]+) '([^']+)' \((.+)\)$", r"\1: Fehler beim Anlegen von \2 '\3' (\4)", out)
     out = re.sub(r"^([a-z]+): failed updating ([^(]+) \((.+)\)$", r"\1: Fehler beim Aktualisieren von \2 (\3)", out)
+    out = re.sub(r"^no '([^']+)' ", r"keine '\1'-", out)
     out = re.sub(
         r"^unexpected owner uid=(\d+) \(mapped into local subuid range ([^;]+); likely rootless Docker user-namespace mapping — owner check stays fail-closed; enter API keys locally in 0600 \.env\): (.+)$",
         r"unerwarteter Eigentümer uid=\1 (liegt im lokalen Subuid-Bereich \2; wahrscheinlich Rootless-Docker-User-Namespace — Eigentümerprüfung bleibt fail-closed; API-Keys lokal in 0600-.env eintragen): \3",
@@ -1371,6 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", choices=("none", "conservative"), default="none", help="Opt-in safe first-run preset profile for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x (default: none).")
     parser.add_argument("--preset-lang", choices=("en", "de"), default="en", help="Locale preference for optional --preset (default: en).")
     parser.add_argument("--preset-backup-file", type=Path, default=None, help="Path for 0600 non-secret pre-write preset backup snapshot (default: <env-dir>/runtime/bootstrap-presets-backup.json).")
+    parser.add_argument("--enable-jellyfin-realtime-monitor", action="store_true", help="Opt-in with --apply: enable EnableRealtimeMonitor=true on existing Jellyfin movies/tvshows libraries for LOCAL filesystems only (not NFS/SMB; preserves other LibraryOptions).")
     parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
     parser.add_argument("--human", action="store_true", help="Render human-readable summary instead of JSON.")
     parser.add_argument("--json", action="store_true", help="Render canonical English JSON (default).")
@@ -1454,6 +1696,7 @@ def main(argv: list[str] | None = None) -> int:
             preset_profile=args.preset,
             preset_lang=args.preset_lang,
             preset_backup_file=backup_path,
+            enable_jellyfin_realtime_monitor=bool(args.enable_jellyfin_realtime_monitor),
         )
     except ValueError as exc:
         err = sanitize_text(str(exc))

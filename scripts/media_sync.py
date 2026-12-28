@@ -1698,7 +1698,12 @@ class MediaSyncRuntime:
                     and isinstance(uc_movies, list)
                     and isinstance(uc_series, list)
                 )
-                summary["tasks"]["usenet_cleanup"] = run_usenet_cleanup_task(
+                raw_global_paused = sab_queue.get("paused") if isinstance(sab_queue, dict) else False
+                global_queue_paused = (
+                    raw_global_paused is True
+                    or (isinstance(raw_global_paused, str) and raw_global_paused.strip().lower() in ("true", "1"))
+                )
+                uc_res = run_usenet_cleanup_task(
                     downloads_dir=self.s.downloads_dir,
                     active_titles=active_titles if queues_ok else None,
                     mount_ok=m_ok,
@@ -1721,7 +1726,42 @@ class MediaSyncRuntime:
                     cleanup_zombie_slots=zombie_ready,
                     refresh_active_refs_fn=_refresh_active_refs,
                     refresh_zombie_context_fn=_refresh_zombie_ctx if zombie_ready else None,
+                    global_queue_paused=global_queue_paused,
                 )
+                summary["tasks"]["usenet_cleanup"] = uc_res
+                eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
+                for z_alert in uc_res.get("unmatched_alerts") or []:
+                    if z_alert.get("kind") != "sab_unlinked_slot":
+                        continue
+                    nzo_id = str(z_alert.get("nzo_id") or "")
+                    if not nzo_id:
+                        continue
+                    label = str(z_alert.get("path") or nzo_id) if not self.s.live_cards_minimize_data else "SABnzbd queue slot"
+                    reason_code = str(z_alert.get("reason") or "provenance_unavailable")
+                    reason_line = (
+                        ("Warteschlange global pausiert – Job behalten." if eff_lang == "de" else "Queue globally paused – slot retained.")
+                        if reason_code == "global_queue_paused"
+                        else (
+                            "Herkunft per Read-only-API nicht belegbar – Job behalten."
+                            if eff_lang == "de"
+                            else "Provenance unverifiable via read-only API – slot retained."
+                        )
+                    )
+                    ev_z = self._emit_card(
+                        f"sab_unlinked:{nzo_id}",
+                        build_event_card(
+                            "QUEUE-PRÜFUNG" if eff_lang == "de" else "QUEUE CHECK",
+                            "Unklarer Download behalten" if eff_lang == "de" else "Unlinked download retained",
+                            [
+                                reason_line,
+                                f"{'Eintrag' if eff_lang == 'de' else 'Slot'}: {label}",
+                            ],
+                            severity="warn",
+                        ),
+                        now=now,
+                    )
+                    if ev_z:
+                        summary["events"].append(ev_z)
             except Exception as exc:
                 summary["errors"].append(f"usenet_cleanup: {type(exc).__name__}")
 

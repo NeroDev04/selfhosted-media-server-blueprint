@@ -626,7 +626,8 @@ class TestHealingAndImportParity(unittest.TestCase):
             self.assertFalse(d1.exists())
             self.assertTrue(d2.exists())
 
-            # Zombie SAB slot grace period for 16+-char obfuscated name & del_files=False
+            # Unlinked SAB queue slots lack authoritative provenance via read-only mode=queue API:
+            # always retain (zero deletion, zero actionable proposal), emit read-only diagnostic for obf1 only.
             sab = _SabStub()
             seen_z: set[str] = set()
             slots = [
@@ -634,20 +635,24 @@ class TestHealingAndImportParity(unittest.TestCase):
                 {"nzo_id": "proc1", "filename": "Random.Unpack.Name", "status": "Repairing"},
                 {"nzo_id": "lib1", "filename": "Known.Movie.2025.1080p", "status": "Queued"},
             ]
-            run_usenet_cleanup_task(
+            r_z1 = run_usenet_cleanup_task(
                 downloads_dir=str(comp), active_titles=set(), mount_ok=True, max_age_hours=72.0,
                 now=now_30h, apply_actions=True, sab=sab, sab_slots=slots,
                 library_movies=[{"title": "Known Movie"}], library_series=[],
                 active_download_ids=set(), seen_obfuscated_zombies=seen_z, cleanup_zombie_slots=True,
             )
-            self.assertEqual(sab.deleted, [])  # 1st cycle grace period
-            run_usenet_cleanup_task(
+            r_z2 = run_usenet_cleanup_task(
                 downloads_dir=str(comp), active_titles=set(), mount_ok=True, max_age_hours=72.0,
                 now=now_30h, apply_actions=True, sab=sab, sab_slots=slots,
                 library_movies=[{"title": "Known Movie"}], library_series=[],
                 active_download_ids=set(), seen_obfuscated_zombies=seen_z, cleanup_zombie_slots=True,
             )
-            self.assertEqual(sab.deleted, [("obf1", False)])
+            self.assertEqual(sab.deleted, [])
+            self.assertEqual(r_z1["proposals"], [])
+            self.assertEqual(r_z2["proposals"], [])
+            self.assertEqual([a["nzo_id"] for a in r_z2["unmatched_alerts"]], ["obf1"])
+            self.assertEqual(r_z2["unmatched_alerts"][0]["action"], "retained_manual_check")
+            self.assertEqual(seen_z, set())
 
     def test_request_healing_ancient_skip_recovered_clear_and_prune(self) -> None:
         now_dt = datetime.datetime(2026, 6, 10, 12, 0, tzinfo=UTC)

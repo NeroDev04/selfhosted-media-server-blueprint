@@ -1,10 +1,10 @@
 """Focused P1-D regression tests for safe Usenet cleanup parity.
 
 Covers:
-  - MediaSyncRuntime wiring & restart persistence for zombie SAB slots (always del_files=False)
-  - Traceless dry-run (no state write, no grace-period advance, no canary write probe)
-  - Conservative zombie guards (optional unconfigured service, malformed/missing queues,
-    case-insensitive downloadId, processing status, integrity marker, empty metadata, JIT refresh)
+  - Fail-closed read-only diagnostics for unlinked SAB queue slots (NEVER auto-deletes without provenance)
+  - Manual paused/queued, obfuscated, globally paused, and legacy grace-state slots always retained
+  - Traceless dry-run (no state write, no canary write probe, no webhook send)
+  - Deduplicated diagnostic alerts & minimize_data redaction in MediaSyncRuntime
   - Prefixed orphaned temporary regular files (_FAILED_, _UNPACK_) with symlink/marker/age guards
   - Real StorageGuard.jit_write_probe() (chmod 0o444 read-only canary & symlink canary refusal)
   - Candidate swap/inode race, mtime refresh race, nested blocked marker race, and parent swap
@@ -558,100 +558,72 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
             rt_noson.run_cycle(force_all=True, now_epoch=1_800_000_000.0)
             self.assertEqual(sab.deleted, [])
 
-            # 3) Apply Cycle 1: obfuscated slot enters grace set and persists atomically (0600)
+            # 3) Apply Cycle 1: unlinked obfuscated slot is NEVER deleted or proposed (diagnostic-only, deduped!)
             if state_file.exists():
                 state_file.unlink()
             rt1 = media_sync.MediaSyncRuntime(_settings(dry_run=False), apply=True)
             rt1.sab, rt1.radarr, rt1.sonarr = sab, radarr, sonarr  # type: ignore[assignment]
-            rt1.run_cycle(force_all=True, now_epoch=1_800_000_000.0)
+            r_app1 = rt1.run_cycle(force_all=True, now_epoch=1_800_000_000.0)
             self.assertEqual(sab.deleted, [])
-            self.assertIn("SABnzbd_nzo_OBF1", rt1._seen_obfuscated_zombies)
+            self.assertEqual(r_app1["tasks"]["usenet_cleanup"]["proposals"], [])
+            alerts1 = r_app1["tasks"]["usenet_cleanup"]["unmatched_alerts"]
+            self.assertEqual([a["nzo_id"] for a in alerts1], ["SABnzbd_nzo_OBF1"])
+            self.assertEqual(alerts1[0]["reason"], "provenance_unavailable")
+            self.assertEqual(alerts1[0]["action"], "retained_manual_check")
+            # minimize_data=True hides filename and nzo_id from emitted diagnostic event card
+            ev_z1 = [e for e in r_app1["events"] if e.get("title") == "Unlinked download retained"]
+            self.assertEqual(len(ev_z1), 1)
+            self.assertNotIn("AbCdEfGhIjKlMnOp1234", json.dumps(ev_z1[0]))
+            self.assertNotIn("SABnzbd_nzo_OBF1", json.dumps(ev_z1[0]))
             self.assertEqual(os.stat(state_file).st_mode & 0o777, 0o600)
-            persisted = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertIn("SABnzbd_nzo_OBF1", persisted["seen_obfuscated_zombies"])
 
-            # 4) Restart: new runtime loads state; malformed SAB queue fails closed without deleting
+            # 4) Restart with malformed SAB queue fails closed: zero deletes and zero diagnostic alerts
             sab_bad = _SabZombieStub()
             sab_bad.queue = lambda: {"slots": ["corrupt-slot"]}  # type: ignore[method-assign]
             rt_bad = media_sync.MediaSyncRuntime(_settings(dry_run=False), apply=True)
             rt_bad.sab, rt_bad.radarr, rt_bad.sonarr = sab_bad, radarr, sonarr  # type: ignore[assignment]
             r_bad = rt_bad.run_cycle(force_all=True, now_epoch=1_800_000_010.0)
             self.assertTrue(r_bad["tasks"]["usenet_cleanup"]["blocked"])
+            self.assertEqual(r_bad["tasks"]["usenet_cleanup"]["unmatched_alerts"], [])
             self.assertEqual(sab_bad.deleted, [])
 
-            # 5) Restart with healthy queues: Cycle 2 deletes ONLY obfuscated zombie (always del_files=False)
+            # 5) Restart with healthy queues & legacy pre-populated grace state: STILL zero deletes + event deduped!
+            persisted = json.loads(state_file.read_text(encoding="utf-8"))
+            persisted["seen_obfuscated_zombies"] = ["SABnzbd_nzo_OBF1"]
+            state_file.write_text(json.dumps(persisted), encoding="utf-8")
             rt2 = media_sync.MediaSyncRuntime(_settings(dry_run=False), apply=True)
             rt2.sab, rt2.radarr, rt2.sonarr = sab, radarr, sonarr  # type: ignore[assignment]
-            rt2.run_cycle(force_all=True, now_epoch=1_800_000_020.0)
-            self.assertEqual(sab.deleted, [("SABnzbd_nzo_OBF1", False)])
-            self.assertEqual(rt2._seen_obfuscated_zombies, set())
+            r_app2 = rt2.run_cycle(force_all=True, now_epoch=1_800_000_020.0)
+            self.assertEqual(sab.deleted, [])
+            self.assertEqual(r_app2["tasks"]["usenet_cleanup"]["proposals"], [])
+            ev_z2 = [e for e in r_app2["events"] if e.get("title") == "Unlinked download retained"]
+            self.assertEqual(len(ev_z2), 0)  # deduplicated across restart
 
-            # 6) Failed delete keeps nzo in seen set and flags ok=False; JIT refresh abort protects changed slot
-            sab_fail = _SabZombieStub(delete_ok=False)
-            sab_fail.slots = [{"nzo_id": "z_fail", "filename": "Clear.Zombie.2020", "status": "Queued"}]
-            seen_fail = {"z_fail"}
-            r_fail = run_usenet_cleanup_task(
+            # 6) Direct task call with legacy grace set and refresh callback STILL never deletes unverified slots
+            sab_leg = _SabZombieStub()
+            sab_leg.slots = [{"nzo_id": "z_legacy", "filename": "Clear.Zombie.2020", "status": "Queued"}]
+            seen_leg = {"z_legacy"}
+            r_leg = run_usenet_cleanup_task(
                 downloads_dir=str(dl_dir),
                 active_titles=set(),
                 mount_ok=True,
                 max_age_hours=72.0,
                 now=1_800_000_030.0,
                 apply_actions=True,
-                sab=sab_fail,
-                sab_slots=sab_fail.slots,
+                sab=sab_leg,
+                sab_slots=sab_leg.slots,
                 library_movies=[],
                 library_series=[],
                 active_download_ids=set(),
-                seen_obfuscated_zombies=seen_fail,
-                cleanup_zombie_slots=True,
-            )
-            self.assertFalse(r_fail["ok"])
-            self.assertIn("sab_zombie_delete_failed:z_fail", r_fail["errors"])
-            self.assertIn("z_fail", seen_fail)
-
-            sab_race = _SabZombieStub()
-            sab_race.slots = [{"nzo_id": "z_race", "filename": "Race.Zombie.2020", "status": "Queued"}]
-            for fresh_slots, fresh_ids, fresh_titles in (
-                ([{"nzo_id": "z_race", "filename": "Race.Zombie.2020", "status": "Repairing"}], set(), set()),
-                ([{"nzo_id": "z_race", "filename": "Swapped.Name.2020", "status": "Queued"}], set(), set()),
-                ([{"nzo_id": "z_race", "filename": "Race.Zombie.2020", "status": "Queued"}], {"Z_RACE"}, set()),
-            ):
-                r_race = run_usenet_cleanup_task(
-                    downloads_dir=str(dl_dir),
-                    active_titles=set(),
-                    mount_ok=True,
-                    max_age_hours=72.0,
-                    now=1_800_000_030.0,
-                    apply_actions=True,
-                    sab=sab_race,
-                    sab_slots=sab_race.slots,
-                    library_movies=[],
-                    library_series=[],
-                    active_download_ids=set(),
-                    cleanup_zombie_slots=True,
-                    refresh_zombie_context_fn=lambda fs=fresh_slots, fi=fresh_ids, ft=fresh_titles: (fs, fi, ft),
-                )
-                self.assertEqual(sab_race.deleted, [])
-                self.assertTrue(r_race["ok"])
-
-            # Refresh failure aborts fail-closed
-            r_jfail = run_usenet_cleanup_task(
-                downloads_dir=str(dl_dir),
-                active_titles=set(),
-                mount_ok=True,
-                max_age_hours=72.0,
-                now=1_800_000_030.0,
-                apply_actions=True,
-                sab=sab_race,
-                sab_slots=sab_race.slots,
-                library_movies=[],
-                library_series=[],
-                active_download_ids=set(),
+                seen_obfuscated_zombies=seen_leg,
                 cleanup_zombie_slots=True,
                 refresh_zombie_context_fn=lambda: (None, None, None),
             )
-            self.assertTrue(r_jfail["blocked"])
-            self.assertEqual(sab_race.deleted, [])
+            self.assertTrue(r_leg["ok"])
+            self.assertEqual(r_leg["proposals"], [])
+            self.assertEqual(sab_leg.deleted, [])
+            self.assertEqual([a["nzo_id"] for a in r_leg["unmatched_alerts"]], ["z_legacy"])
+            self.assertEqual(seen_leg, {"z_legacy"})  # never mutated
 
     def test_zombie_status_allowlist_blocks_active_unknown_malformed_and_resets_grace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -686,7 +658,7 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
                 {"nzo_id": f"act_{idx}", "filename": f"AbCdEfGhIjKlMnOp{idx:04d}", "status": st}
                 for idx, st in enumerate(blocked_statuses)
             ]
-            # Malformed identity/metadata & duplicate nzo_id entries must also fail closed
+            # Malformed identity/metadata & duplicate nzo_id entries produce zero deletes and zero alerts
             slots.extend([
                 {"nzo_id": 999, "filename": "Bad.Int.Nzo", "status": "Queued"},
                 {"nzo_id": "bad_fn", "filename": 123, "status": "Queued"},
@@ -713,48 +685,48 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
                 )
                 self.assertTrue(r["ok"])
                 self.assertEqual(r["proposals"], [])
+                self.assertEqual(r["unmatched_alerts"], [])
                 self.assertEqual(sab.deleted, [])
                 self.assertEqual(seen, set())
 
-            # Grace resets when an obfuscated slot switches Queued -> Downloading -> Queued
-            sab_g = _SabZombieStub()
-            seen_g: set[str] = set()
-            def _run_slot(st: str, *, apply: bool = True):
-                return run_usenet_cleanup_task(
+            # Real bp71r repro: manual paused/queued, obfuscated, and globally paused slots are ALL retained
+            sab_bp71 = _SabZombieStub()
+            legacy_seen = {"manual_pz", "manual_q", "global_pz", "obf_q"}
+            bp71_slots = [
+                {"nzo_id": "manual_pz", "filename": "AbCdEfGhIjKlMnOp1111", "status": "Paused"},
+                {"nzo_id": "manual_q", "filename": "Manual.Queued.Job", "status": "Queued"},
+                {"nzo_id": "global_pz", "filename": "ZzYyXxWwVvUuTtSs2222", "status": "Paused"},
+                {"nzo_id": "obf_q", "filename": "QqWwEeRrTtYyUuIi3333", "status": "Queued"},
+                {"nzo_id": "act_dl_gp", "filename": "Active.During.Pause", "status": "Downloading"},
+            ]
+            for g_paused in (False, True):
+                r_bp = run_usenet_cleanup_task(
                     downloads_dir=str(dl_dir),
                     active_titles=set(),
                     mount_ok=True,
                     max_age_hours=72.0,
                     now=1_800_000_100.0,
-                    apply_actions=apply,
+                    apply_actions=True,
                     guard=guard,
-                    sab=sab_g,
-                    sab_slots=[{"nzo_id": "obf_flip", "filename": "AbCdEfGhIjKlMnOp9999", "status": st}],
+                    sab=sab_bp71,
+                    sab_slots=bp71_slots,
                     library_movies=[],
                     library_series=[],
                     active_download_ids=set(),
-                    seen_obfuscated_zombies=seen_g,
+                    seen_obfuscated_zombies=legacy_seen,
                     cleanup_zombie_slots=True,
+                    global_queue_paused=g_paused,
                 )
+                self.assertTrue(r_bp["ok"])
+                self.assertEqual(r_bp["proposals"], [])
+                self.assertEqual(sab_bp71.deleted, [])
+                alerts = r_bp["unmatched_alerts"]
+                self.assertEqual({a["nzo_id"] for a in alerts}, {"manual_pz", "manual_q", "global_pz", "obf_q"})
+                expected_reason = "global_queue_paused" if g_paused else "provenance_unavailable"
+                self.assertTrue(all(a["reason"] == expected_reason for a in alerts))
+                self.assertTrue(all(a["action"] == "retained_manual_check" for a in alerts))
 
-            _run_slot("Queued", apply=False)
-            self.assertEqual(seen_g, set())
-            _run_slot("Queued", apply=True)
-            self.assertIn("obf_flip", seen_g)
-            self.assertEqual(sab_g.deleted, [])
-            _run_slot("Downloading", apply=True)
-            self.assertNotIn("obf_flip", seen_g)
-            self.assertEqual(sab_g.deleted, [])
-            _run_slot("Queued", apply=True)  # starts fresh grace cycle
-            self.assertIn("obf_flip", seen_g)
-            self.assertEqual(sab_g.deleted, [])
-            _run_slot("Queued", apply=False)  # dry-run still deletes nothing
-            self.assertEqual(sab_g.deleted, [])
-            _run_slot("Queued", apply=True)  # 2nd consecutive idle cycle deletes with del_files=False
-            self.assertEqual(sab_g.deleted, [("obf_flip", False)])
-            self.assertEqual(seen_g, set())
-
-            # Positive restart check for unchanged Paused obfuscated orphan via MediaSyncRuntime
+            # Runtime with SAB global paused="true" retains all slots across restart and tags global_queue_paused
             state_file = data_dir / "state_paused.json"
             s_cfg = SyncSettings(
                 data_dir=str(data_dir),
@@ -774,42 +746,36 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
             )
             sab_pz = _SabZombieStub()
             sab_pz.slots = [{"nzo_id": "pz_obf", "filename": "ZzYyXxWwVvUuTtSs1234", "status": "Paused"}]
+            sab_pz.queue = lambda: {"paused": "true", "slots": list(sab_pz.slots)}  # type: ignore[method-assign]
             rad_pz = _ArrStub(items=[], q_records=[])
             son_pz = _ArrStub(items=[], q_records=[])
             rt1 = media_sync.MediaSyncRuntime(s_cfg, apply=True)
             rt1.sab, rt1.radarr, rt1.sonarr = sab_pz, rad_pz, son_pz  # type: ignore[assignment]
-            rt1.run_cycle(force_all=True, now_epoch=1_800_000_200.0)
+            r_rt1 = rt1.run_cycle(force_all=True, now_epoch=1_800_000_200.0)
             self.assertEqual(sab_pz.deleted, [])
-            self.assertIn("pz_obf", rt1._seen_obfuscated_zombies)
+            self.assertEqual(r_rt1["tasks"]["usenet_cleanup"]["unmatched_alerts"][0]["reason"], "global_queue_paused")
             rt2 = media_sync.MediaSyncRuntime(s_cfg, apply=True)
             rt2.sab, rt2.radarr, rt2.sonarr = sab_pz, rad_pz, son_pz  # type: ignore[assignment]
-            rt2.run_cycle(force_all=True, now_epoch=1_800_000_220.0)
-            self.assertEqual(sab_pz.deleted, [("pz_obf", False)])
+            r_rt2 = rt2.run_cycle(force_all=True, now_epoch=1_800_000_220.0)
+            self.assertEqual(sab_pz.deleted, [])
+            self.assertEqual([e for e in r_rt2["events"] if e.get("title") == "Unlinked download retained"], [])
 
     def test_zombie_jit_requires_exact_status_and_identity_match(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _data, _media, dl_dir, _inc, guard = _make_guard(root)
 
-            # Reproduces bp70r: Paused -> Downloading AND every other status/identity/storage drift -> 0 delete + grace reset
+            # Even across repeated runs with stable Queued/Paused status and pre-populated legacy grace,
+            # unverified slots are retained fail-closed (zero deletes, zero actionable proposals).
             transitions = [
                 ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Downloading"}], set(), set()),
-                ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Fetching"}], set(), set()),
-                ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Moving"}], set(), set()),
-                ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Extracting"}], set(), set()),
-                ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}], set(), set()),
+                ("Paused", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Paused"}], set(), set()),
+                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}], set(), set()),
                 ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Paused"}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Downloading"}], set(), set()),
+                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Fetching"}], set(), set()),
+                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Moving"}], set(), set()),
                 ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Unknown"}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": ""}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": None}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": 42}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued", "storage": "/other"}], set(), set()),
                 ("Queued", [{"nzo_id": "jit1", "filename": "Swapped.Name.2020", "status": "Queued"}], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}, {"nzo_id": "JIT1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}], set(), set()),
-                ("Queued", [], set(), set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}], {"JIT1"}, set()),
-                ("Queued", [{"nzo_id": "jit1", "filename": "AbCdEfGhIjKlMnOp7777", "status": "Queued"}], set(), {"AbCdEfGhIjKlMnOp7777"}),
             ]
             for init_st, fresh_slots, fresh_ids, fresh_titles in transitions:
                 sab = _SabZombieStub()
@@ -832,12 +798,13 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
                     refresh_zombie_context_fn=lambda fs=fresh_slots, fi=fresh_ids, ft=fresh_titles: (fs, fi, ft),
                 )
                 self.assertTrue(r["ok"])
+                self.assertEqual(r["proposals"], [])
                 self.assertEqual(sab.deleted, [], f"Deleted on {init_st} -> {fresh_slots}")
-                self.assertNotIn("jit1", seen, f"Grace not reset on {init_st} -> {fresh_slots}")
+                self.assertEqual([a["nzo_id"] for a in r["unmatched_alerts"]], ["jit1"])
 
-            # fresh_titles=None aborts fail-closed
-            sab_nt = _SabZombieStub()
-            r_nt = run_usenet_cleanup_task(
+            # Linked by downloadId, library title, or *arr title produces zero deletes and zero alerts
+            sab_linked = _SabZombieStub()
+            r_lnk = run_usenet_cleanup_task(
                 downloads_dir=str(dl_dir),
                 active_titles=set(),
                 mount_ok=True,
@@ -845,49 +812,21 @@ class TestP1DUsenetCleanupParity(unittest.TestCase):
                 now=1_800_000_300.0,
                 apply_actions=True,
                 guard=guard,
-                sab=sab_nt,
-                sab_slots=[{"nzo_id": "jit_nt", "filename": "Clear.Orphan.Name", "status": "Queued"}],
-                library_movies=[],
+                sab=sab_linked,
+                sab_slots=[
+                    {"nzo_id": "lnk_id", "filename": "AbCdEfGhIjKlMnOp0001", "status": "Paused"},
+                    {"nzo_id": "lnk_lib", "filename": "Known.Film.2025.1080p", "status": "Queued"},
+                    {"nzo_id": "lnk_arr", "filename": "Queued.Arr.Title.2025", "status": "Paused"},
+                ],
+                library_movies=[{"title": "Known Film"}],
                 library_series=[],
-                active_download_ids=set(),
+                active_download_ids={"LNK_ID"},
+                zombie_active_titles={"Queued Arr Title 2025"},
                 cleanup_zombie_slots=True,
-                refresh_zombie_context_fn=lambda: (
-                    [{"nzo_id": "jit_nt", "filename": "Clear.Orphan.Name", "status": "Queued"}],
-                    set(),
-                    None,
-                ),
             )
-            self.assertTrue(r_nt["blocked"])
-            self.assertEqual(sab_nt.deleted, [])
-
-            # Positive controls: unchanged Queued -> Queued and Paused -> Paused delete with del_files=False
-            for stable_st in ("Queued", "Paused"):
-                sab_ok = _SabZombieStub()
-                seen_ok = {"jit_ok"}
-                r_ok = run_usenet_cleanup_task(
-                    downloads_dir=str(dl_dir),
-                    active_titles=set(),
-                    mount_ok=True,
-                    max_age_hours=72.0,
-                    now=1_800_000_300.0,
-                    apply_actions=True,
-                    guard=guard,
-                    sab=sab_ok,
-                    sab_slots=[{"nzo_id": "jit_ok", "filename": "AbCdEfGhIjKlMnOp8888", "status": stable_st}],
-                    library_movies=[],
-                    library_series=[],
-                    active_download_ids=set(),
-                    seen_obfuscated_zombies=seen_ok,
-                    cleanup_zombie_slots=True,
-                    refresh_zombie_context_fn=lambda st=stable_st: (
-                        [{"nzo_id": "jit_ok", "filename": "AbCdEfGhIjKlMnOp8888", "status": st}],
-                        set(),
-                        set(),
-                    ),
-                )
-                self.assertTrue(r_ok["ok"])
-                self.assertEqual(sab_ok.deleted, [("jit_ok", False)])
-                self.assertEqual(seen_ok, set())
+            self.assertTrue(r_lnk["ok"])
+            self.assertEqual(sab_linked.deleted, [])
+            self.assertEqual(r_lnk["unmatched_alerts"], [])
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ import container_update_report as cur  # noqa: E402
 from toolkit import installer_core as ic  # noqa: E402
 from toolkit import installer_doctor as doctor  # noqa: E402
 from toolkit.http_client import HttpClient, sanitize_text  # noqa: E402
-from toolkit.media_server_checks import count_active_streams  # noqa: E402
+from toolkit.media_server_checks import count_active_streams, count_sab_active_postproc  # noqa: E402
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -630,6 +630,7 @@ def check_active_streams_and_imports(
                 blockers.append(f"sabnzbd: queue check failed ({detail}) — fail-closed.")
             else:
                 qobj = data["queue"]
+                q_status = str(qobj.get("status") or "").strip().lower()
                 slots = qobj.get("slots")
                 raw_cnt = qobj.get("noofslots", len(slots) if isinstance(slots, list) else -1)
                 cnt = int(raw_cnt) if str(raw_cnt).isdigit() else -1
@@ -639,8 +640,28 @@ def check_active_streams_and_imports(
                 elif cnt > 0:
                     results.append({"service": "sabnzbd", "check": "queue", "status": "fail", "detail": f"{cnt} active/queued download(s)"})
                     blockers.append(f"sabnzbd: {cnt} active/queued download(s) — wait until idle before updating.")
+                elif q_status and q_status not in ("idle", "paused"):
+                    results.append({"service": "sabnzbd", "check": "queue", "status": "fail", "detail": f"queue status={q_status}"})
+                    blockers.append(f"sabnzbd: queue status is '{q_status}' (expected idle/paused) — wait until idle before updating.")
                 else:
-                    results.append({"service": "sabnzbd", "check": "queue", "status": "ok", "detail": "0 active downloads"})
+                    h_data, h_err = _get_json_strict(
+                        f"http://{probe_host}:{port}/api?mode=history&limit=10&output=json&apikey={sab_key}",
+                    )
+                    if h_err:
+                        results.append({"service": "sabnzbd", "check": "postproc", "status": "fail", "detail": h_err})
+                        blockers.append(f"sabnzbd: history/post-processing check failed ({h_err}) — fail-closed.")
+                    else:
+                        try:
+                            active_pp = count_sab_active_postproc(h_data)
+                        except ValueError:
+                            results.append({"service": "sabnzbd", "check": "postproc", "status": "fail", "detail": "invalid history payload"})
+                            blockers.append("sabnzbd: unexpected history payload — fail-closed.")
+                        else:
+                            if active_pp > 0:
+                                results.append({"service": "sabnzbd", "check": "postproc", "status": "fail", "detail": f"{active_pp} active post-processing job(s)"})
+                                blockers.append(f"sabnzbd: {active_pp} active post-processing job(s) (unpack/repair/verify/move) — wait until idle before updating.")
+                            else:
+                                results.append({"service": "sabnzbd", "check": "queue", "status": "ok", "detail": "0 active downloads/post-processing"})
 
     return results, blockers
 
@@ -648,7 +669,10 @@ def check_active_streams_and_imports(
 def _inspect_container(container_id: str, *, runner: Any) -> dict[str, Any] | None:
     if not container_id:
         return None
-    cp = runner(["docker", "inspect", container_id], text=True, capture_output=True, timeout=15, check=False)
+    try:
+        cp = runner(["docker", "inspect", container_id], text=True, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
     if cp.returncode != 0:
         return None
     try:
@@ -663,7 +687,10 @@ def _inspect_container(container_id: str, *, runner: Any) -> dict[str, Any] | No
 def _inspect_image(image_ref: str, *, runner: Any) -> dict[str, Any] | None:
     if not image_ref:
         return None
-    cp = runner(["docker", "image", "inspect", image_ref], text=True, capture_output=True, timeout=15, check=False)
+    try:
+        cp = runner(["docker", "image", "inspect", image_ref], text=True, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
     if cp.returncode != 0:
         return None
     try:
@@ -1174,7 +1201,12 @@ def _wait_service_healthy(
     last_err = "timed out waiting for healthy container"
     new_cid = ""
     while time.monotonic() < deadline:
-        cp_ps = runner([*prefix_cmd, "ps", "--all", "--format", "json"], text=True, capture_output=True, timeout=15, check=False)
+        try:
+            cp_ps = runner([*prefix_cmd, "ps", "--all", "--format", "json"], text=True, capture_output=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = f"compose ps error ({sanitize_text(type(exc).__name__)})"
+            time.sleep(poll_interval)
+            continue
         if cp_ps.returncode != 0:
             last_err = f"compose ps failed (exit {cp_ps.returncode})"
             time.sleep(poll_interval)
@@ -1487,7 +1519,10 @@ def apply_update_plan(
             target_dig = svc_plan["target_digest"]
 
             # 1. Pull ONLY exact target immutable image reference
-            cp_pull = runner(["docker", "pull", target_ref], text=True, capture_output=True, timeout=300, check=False)
+            try:
+                cp_pull = runner(["docker", "pull", target_ref], text=True, capture_output=True, timeout=300, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return _fail(svc_plan, j_entry, f"docker pull error for {svc}: {sanitize_text(type(exc).__name__)}")
             if cp_pull.returncode != 0:
                 detail = sanitize_text((cp_pull.stderr or cp_pull.stdout or "").strip())[-300:]
                 return _fail(svc_plan, j_entry, f"docker pull failed for {svc} (exit {cp_pull.returncode}): {detail}")
@@ -1512,13 +1547,16 @@ def apply_update_plan(
                 return _fail(svc_plan, j_entry, f"failed updating .env for {svc}: {sanitize_text(str(exc))}")
 
             # 4. Recreate ONLY this single service (--no-deps --pull never)
-            cp_up = runner(
-                [*prefix_cmd, "up", "-d", "--no-deps", "--pull", "never", svc],
-                text=True,
-                capture_output=True,
-                timeout=180,
-                check=False,
-            )
+            try:
+                cp_up = runner(
+                    [*prefix_cmd, "up", "-d", "--no-deps", "--pull", "never", svc],
+                    text=True,
+                    capture_output=True,
+                    timeout=180,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return _fail(svc_plan, j_entry, f"docker compose up error for {svc}: {sanitize_text(type(exc).__name__)}")
             if cp_up.returncode != 0:
                 detail = sanitize_text((cp_up.stderr or cp_up.stdout or "").strip())[-300:]
                 return _fail(svc_plan, j_entry, f"docker compose up failed for {svc} (exit {cp_up.returncode}): {detail}")
@@ -1538,23 +1576,27 @@ def apply_update_plan(
             if not healthy:
                 return _fail(svc_plan, j_entry, f"post-update verification failed for {svc}: {h_err}")
 
-            # 6. Verify NO sibling container in this Compose project was recreated unexpectedly
-            cp_chk = runner([*prefix_cmd, "ps", "--all", "--format", "json"], text=True, capture_output=True, timeout=15, check=False)
-            if cp_chk.returncode == 0:
-                post_rows = doctor.parse_compose_ps_json(cp_chk.stdout)
-                for pr in post_rows:
-                    psvc = str(pr.get("Service") or "").strip()
-                    pcid = str(pr.get("ID") or "").strip()
-                    if psvc and psvc != svc and psvc in journal["pre_update_container_ids"]:
-                        if pcid != journal["pre_update_container_ids"][psvc]:
-                            return _fail(
-                                svc_plan,
-                                j_entry,
-                                f"unexpected recreate of sibling service '{psvc}' detected while updating '{svc}'",
-                            )
-                journal["pre_update_container_ids"][svc] = str(
-                    (doctor._match_service_row(svc, post_rows) or {}).get("ID") or ""
-                )
+            # 6. Verify NO sibling container in this Compose project was recreated unexpectedly (fail-closed)
+            try:
+                cp_chk = runner([*prefix_cmd, "ps", "--all", "--format", "json"], text=True, capture_output=True, timeout=15, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return _fail(svc_plan, j_entry, f"post-update sibling check error for {svc}: {sanitize_text(type(exc).__name__)}")
+            if cp_chk.returncode != 0:
+                return _fail(svc_plan, j_entry, f"post-update sibling check failed for {svc} (exit {cp_chk.returncode})")
+            post_rows = doctor.parse_compose_ps_json(cp_chk.stdout)
+            for pr in post_rows:
+                psvc = str(pr.get("Service") or "").strip()
+                pcid = str(pr.get("ID") or "").strip()
+                if psvc and psvc != svc and psvc in journal["pre_update_container_ids"]:
+                    if pcid != journal["pre_update_container_ids"][psvc]:
+                        return _fail(
+                            svc_plan,
+                            j_entry,
+                            f"unexpected recreate of sibling service '{psvc}' detected while updating '{svc}'",
+                        )
+            journal["pre_update_container_ids"][svc] = str(
+                (doctor._match_service_row(svc, post_rows) or {}).get("ID") or ""
+            )
 
             prev_exists = _inspect_image(svc_plan["previous_image_id"], runner=runner) is not None
             j_entry["status"] = "updated"

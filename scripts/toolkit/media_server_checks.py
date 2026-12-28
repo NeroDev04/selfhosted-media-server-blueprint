@@ -71,3 +71,23 @@ def count_active_streams(sessions: Any) -> int:
     if not isinstance(sessions, list):
         raise ValueError("Expected list from Jellyfin /Sessions")
     return sum(1 for s in sessions if isinstance(s, dict) and s.get("NowPlayingItem"))
+
+
+SAB_ACTIVE_POSTPROC_STATES: frozenset[str] = frozenset(
+    {"extracting", "repairing", "verifying", "moving", "running", "queued", "fetching"}
+)
+
+
+def count_sab_active_postproc(history_payload: Any) -> int:
+    """Count active SABnzbd post-processing jobs from mode=history JSON (fail-closed)."""
+    if not isinstance(history_payload, dict) or not isinstance(history_payload.get("history"), dict):
+        raise ValueError("Expected history object from SABnzbd mode=history")
+    slots = history_payload["history"].get("slots")
+    if not isinstance(slots, list):
+        raise ValueError("Expected history.slots list from SABnzbd mode=history")
+    return sum(
+        1
+        for slot in slots
+        if isinstance(slot, dict)
+        and str(slot.get("status") or "").strip().lower() in SAB_ACTIVE_POSTPROC_STATES
+    )

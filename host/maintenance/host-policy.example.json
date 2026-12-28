@@ -24,6 +24,9 @@
     "api_timeout_seconds": 8,
     "jellyfin_url": "",
     "require_jellyfin_idle": false,
+    "require_sabnzbd_idle": false,
+    "require_radarr_idle": false,
+    "require_sonarr_idle": false,
     "forbidden_systemd_units": []
   },
   "apt": {

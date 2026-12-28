@@ -950,7 +950,24 @@ def run_maintainerr_guard_task(
             result["ok"] = False
             result["reason"] = "maintainerr_busy_or_unavailable"
             return result
-    existing = maintainerr.exclusions()
+    zero_rule_groups = False
+    existing: Optional[list[dict[str, Any]]]
+    if hasattr(maintainerr, "rule_groups") and hasattr(maintainerr, "rule_exclusions"):
+        rg_list = maintainerr.rule_groups()
+        if not isinstance(rg_list, list):
+            result["blocked"] = True
+            result["ok"] = False
+            result["reason"] = "maintainerr rule groups unavailable"
+            return result
+        if not rg_list:
+            # Maintainerr 3.34.0 returns [] for param-less GET /api/rules/exclusion even with
+            # global exclusions present; check targeted ?mediaServerId=<id> per candidate below.
+            zero_rule_groups = True
+            existing = []
+        else:
+            existing = maintainerr.exclusions()
+    else:
+        existing = maintainerr.exclusions()
     if existing is None:
         result["blocked"] = True
         result["ok"] = False
@@ -1262,6 +1279,15 @@ def run_maintainerr_guard_task(
             ms_id = next(iter(candidate_ids))
             if ms_id in excluded_global_ms_ids or (ik and (ik & excluded_global_keys)):
                 continue
+            if zero_rule_groups:
+                ms_excl = maintainerr.rule_exclusions(media_server_id=ms_id)
+                if not isinstance(ms_excl, list) or not all(isinstance(x, dict) for x in ms_excl):
+                    result["ok"] = False
+                    result["errors"].append(f"maintainerr_exclusion_check_failed:{app_name}:{ms_id}")
+                    continue
+                if any(ex.get("ruleGroupId") is None for ex in ms_excl):
+                    excluded_global_ms_ids.add(ms_id)
+                    continue
             payload = {"mediaId": ms_id, "action": 0}
             prop = {
                 "service": app_name,

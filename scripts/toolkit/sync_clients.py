@@ -949,8 +949,21 @@ class MaintainerrClient:
         )
         return status == 200 and err is None
 
-    def exclusions(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
-        """List all rule-group and global exclusions via `/api/rules` + `/api/rules/exclusion?rulegroupId=...`."""
+    def exclusions(
+        self,
+        *,
+        media_server_ids: Optional[Any] = None,
+        timeout: float = 6.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        """List rule-group and global exclusions (handles 0 rule groups via `mediaServerId` fallback).
+
+        In Maintainerr 3.34.0, param-less `GET /api/rules/exclusion` always returns `[]`,
+        even when global exclusions exist:
+          - When >= 1 rule group exists: query `?rulegroupId=<id>` once per group (returns
+            group + all global exclusions; zero per-item N+1 queries).
+          - When 0 rule groups exist: fail closed (`None`) unless explicit `media_server_ids`
+            are supplied; then query `?mediaServerId=<id>` per unique ID and deduplicate.
+        """
         if not self.configured:
             return None
         groups = self.rule_groups(timeout=timeout)
@@ -958,22 +971,42 @@ class MaintainerrClient:
             return None
         dedup: list[dict[str, Any]] = []
         seen: set[tuple[Any, str, Any]] = set()
+
+        def _collect(batch: Optional[list[dict[str, Any]]]) -> bool:
+            if not isinstance(batch, list):
+                return False
+            for ex in batch:
+                if not isinstance(ex, dict):
+                    return False
+                key = (ex.get("id"), str(ex.get("mediaServerId") or "").strip(), ex.get("ruleGroupId"))
+                if key not in seen:
+                    seen.add(key)
+                    dedup.append(ex)
+            return True
+
+        if not groups:
+            if media_server_ids is None:
+                return None
+            clean_ids = sorted(
+                {
+                    str(x).strip()
+                    for x in media_server_ids
+                    if x is not None and not isinstance(x, bool) and str(x).strip()
+                }
+            )
+            for ms_id in clean_ids:
+                if not _collect(self.rule_exclusions(media_server_id=ms_id, timeout=timeout)):
+                    return None
+            return dedup
+
         for rg in groups:
             if not isinstance(rg, dict):
                 return None
             rg_id = rg.get("id")
             if type(rg_id) is not int or rg_id <= 0:
                 return None
-            batch = self.rule_exclusions(rulegroup_id=rg_id, timeout=timeout)
-            if not isinstance(batch, list):
+            if not _collect(self.rule_exclusions(rulegroup_id=rg_id, timeout=timeout)):
                 return None
-            for ex in batch:
-                if not isinstance(ex, dict):
-                    return None
-                key = (ex.get("id"), str(ex.get("mediaServerId") or "").strip(), ex.get("ruleGroupId"))
-                if key not in seen:
-                    seen.add(key)
-                    dedup.append(ex)
         return dedup
 
     def collections(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:

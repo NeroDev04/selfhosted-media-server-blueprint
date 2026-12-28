@@ -365,12 +365,16 @@ class JellyfinApiClient(_BaseClient):
         now = time.monotonic()
         if item_id is not None and str(item_id).strip():
             safe_id = urllib.parse.quote(str(item_id).strip(), safe="")
-            if throttle_sec > 0:
-                with self._refresh_lock:
+            prune_after = max(float(throttle_sec), 300.0)
+            with self._refresh_lock:
+                for stale_id, ts in list(self._last_item_refresh.items()):
+                    if (now - ts) >= prune_after:
+                        self._last_item_refresh.pop(stale_id, None)
+                if throttle_sec > 0:
                     last = self._last_item_refresh.get(safe_id, 0.0)
                     if last > 0.0 and (now - last) < throttle_sec:
                         return False
-                    self._last_item_refresh[safe_id] = now
+                self._last_item_refresh[safe_id] = now
             qs = urllib.parse.urlencode(
                 {
                     "Recursive": "true",

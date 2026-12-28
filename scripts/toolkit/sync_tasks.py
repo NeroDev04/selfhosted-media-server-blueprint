@@ -1072,11 +1072,21 @@ def run_favorite_sync_task(
     favorite_tag: str,
     apply_actions: bool,
     remove_unfavorited: bool = False,
+    verify_readback: bool = False,
 ) -> dict[str, Any]:
     """Propagate Jellyfin user favorites (Movie/Series/Season/Episode) as protection tags in Radarr/Sonarr."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "blocked": False,
+    }
     users = jellyfin.users() if getattr(jellyfin, "configured", False) else None
     if not isinstance(users, list):
+        result["ok"] = False
         result["blocked"] = True
         result["reason"] = "jellyfin users unavailable"
         return result
@@ -1086,6 +1096,7 @@ def run_favorite_sync_task(
     if hasattr(jellyfin, "items"):
         jf_series = jellyfin.items(item_types="Series")
         if jf_series is None:
+            result["ok"] = False
             result["blocked"] = True
             result["reason"] = "jellyfin series unavailable"
             return result
@@ -1102,6 +1113,7 @@ def run_favorite_sync_task(
 
     for user in users:
         if not isinstance(user, dict):
+            result["ok"] = False
             result["blocked"] = True
             result["reason"] = "jellyfin user malformed"
             return result
@@ -1116,12 +1128,14 @@ def run_favorite_sync_task(
         if hasattr(jellyfin, "user_all_favorites"):
             favs = jellyfin.user_all_favorites(uid)
             if not isinstance(favs, list):
+                result["ok"] = False
                 result["blocked"] = True
                 result["reason"] = "jellyfin user favorites unavailable"
                 return result
         else:
             favs_base = jellyfin.user_favorites(uid)
             if not isinstance(favs_base, list):
+                result["ok"] = False
                 result["blocked"] = True
                 result["reason"] = "jellyfin user favorites unavailable"
                 return result
@@ -1129,6 +1143,7 @@ def run_favorite_sync_task(
             if hasattr(jellyfin, "user_episode_favorites"):
                 ep_favs = jellyfin.user_episode_favorites(uid)
                 if not isinstance(ep_favs, list):
+                    result["ok"] = False
                     result["blocked"] = True
                     result["reason"] = "jellyfin user episode favorites unavailable"
                     return result
@@ -1153,6 +1168,7 @@ def run_favorite_sync_task(
             elif itype in ("Season", "Episode"):
                 pkeys = _resolve_fav_parent_keys(jellyfin, fav, series_key_map)
                 if not pkeys:
+                    result["ok"] = False
                     result["blocked"] = True
                     result["reason"] = "favorite_parent_unresolved"
                     return result
@@ -1168,6 +1184,7 @@ def run_favorite_sync_task(
                     fav_series_titles_fallback.add(nt)
 
     if human_user_count == 0:
+        result["ok"] = False
         result["blocked"] = True
         result["reason"] = "no active human jellyfin users"
         return result
@@ -1185,10 +1202,21 @@ def run_favorite_sync_task(
         items = client.library(endpoint)
         tag_map = client.tags()
         if items is None or tag_map is None:
+            result["ok"] = False
             result["blocked"] = True
             result["reason"] = f"{app_name} library/tags unavailable"
+            result["errors"].append(f"{app_name}:library_or_tags_unavailable")
             continue
-        fav_tag_id = next((tid for tid, lbl in tag_map.items() if lbl.strip().lower() == favorite_tag), None)
+        fav_tag_id = next(
+            (
+                tid
+                for tid, lbl in tag_map.items()
+                if not isinstance(tid, bool) and isinstance(lbl, str) and lbl.strip().lower() == favorite_tag
+            ),
+            None,
+        )
+        tag_create_failed = False
+        pending_readback: list[tuple[dict[str, Any], bool]] = []
         for item in items:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
@@ -1201,19 +1229,58 @@ def run_favorite_sync_task(
             if matched and not has_tag:
                 result["proposals"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "add"})
                 if apply_actions:
-                    tid = fav_tag_id if fav_tag_id is not None else client.ensure_tag(favorite_tag)
-                    if tid is None:
+                    if tag_create_failed:
                         continue
-                    fav_tag_id = tid
-                    updated = {**item, "tags": sorted(set(existing_tags) | {tid})}
+                    if fav_tag_id is None:
+                        tid = client.ensure_tag(favorite_tag)
+                        if tid is None or isinstance(tid, bool):
+                            result["ok"] = False
+                            result["errors"].append(f"{app_name}:ensure_tag_failed")
+                            tag_create_failed = True
+                            continue
+                        fav_tag_id = int(tid)
+                    updated = {**item, "tags": sorted(set(existing_tags) | {fav_tag_id})}
                     if client.update_item(f"{endpoint}/{item['id']}", updated):
-                        result["applied"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "add"})
+                        entry = {"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "add"}
+                        if verify_readback:
+                            pending_readback.append((entry, True))
+                        else:
+                            result["applied"].append(entry)
+                    else:
+                        result["ok"] = False
+                        result["errors"].append(f"{app_name}:update_failed:{item['id']}")
             elif remove_unfavorited and not matched and has_tag:
                 result["proposals"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "remove"})
                 if apply_actions:
                     updated = {**item, "tags": sorted(t for t in existing_tags if t != fav_tag_id)}
                     if client.update_item(f"{endpoint}/{item['id']}", updated):
-                        result["applied"].append({"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "remove"})
+                        entry = {"service": app_name, "id": item["id"], "title": title, "tag": favorite_tag, "action": "remove"}
+                        if verify_readback:
+                            pending_readback.append((entry, False))
+                        else:
+                            result["applied"].append(entry)
+                    else:
+                        result["ok"] = False
+                        result["errors"].append(f"{app_name}:update_failed:{item['id']}")
+        if verify_readback and pending_readback:
+            fresh_items = client.library(endpoint)
+            if not isinstance(fresh_items, list):
+                result["ok"] = False
+                result["errors"].append(f"{app_name}:readback_unavailable")
+                continue
+            fresh_by_id = {
+                it["id"]: it
+                for it in fresh_items
+                if isinstance(it, dict) and it.get("id") is not None
+            }
+            for entry, expect_present in pending_readback:
+                fresh = fresh_by_id.get(entry["id"])
+                fresh_tags = fresh.get("tags") if isinstance(fresh, dict) and isinstance(fresh.get("tags"), list) else None
+                if fresh_tags is None or ((fav_tag_id in fresh_tags) != expect_present):
+                    result["ok"] = False
+                    result["errors"].append(f"{app_name}:readback_mismatch:{entry['id']}")
+                else:
+                    result["applied"].append(entry)
     return result
 
 
@@ -2193,19 +2260,23 @@ def run_request_healing_task(
     apply_actions: bool,
     show_requester: bool = False,
     ancient_sec: float = 3 * 86400.0,
+    retry_cooldown_sec: float = 60.0,
     requests_complete: bool = False,
     defer_alert_mark: bool = False,
 ) -> dict[str, Any]:
     """Propose or apply retries on failed Seerr requests within retry budget."""
     result: dict[str, Any] = {
         "enabled": True,
+        "ok": True,
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
         "lockout_alerts": [],
+        "errors": [],
         "blocked": False,
     }
     if requests is None:
+        result["ok"] = False
         result["blocked"] = True
         result["reason"] = "seerr requests unavailable"
         return result
@@ -2216,10 +2287,17 @@ def run_request_healing_task(
     for req in requests:
         if not isinstance(req, dict):
             continue
-        # Seerr status 4 = FAILED
-        if int(req.get("status", 0) or 0) != 4:
+        raw_status = req.get("status")
+        if isinstance(raw_status, bool) or raw_status is None:
             continue
-        rid = req.get("id")
+        try:
+            req_status = int(raw_status)
+        except (TypeError, ValueError):
+            continue
+        # Seerr status 4 = FAILED
+        if req_status != 4:
+            continue
+        rid = _safe_int_id(req.get("id"))
         if rid is None:
             continue
         key = f"seerr_retry:{rid}"
@@ -2232,7 +2310,7 @@ def run_request_healing_task(
             if created_dt != FAR_FUTURE and (cur_dt - created_dt).total_seconds() > ancient_sec:
                 is_ancient = True
 
-        allowed, reason = breaker.should_attempt(key, now=now)
+        allowed, reason = breaker.should_attempt(key, now=now, cooldown_sec=retry_cooldown_sec)
         if not allowed:
             if reason == "locked_out" and not is_ancient and breaker.can_emit_lockout_alert(key, now=now):
                 entry = breaker.export().get(key) or {}
@@ -2258,7 +2336,11 @@ def run_request_healing_task(
             if hasattr(seerr, "retry_request_result"):
                 resp = seerr.retry_request_result(rid)
                 ok = resp is not None
-                recovered = isinstance(resp, dict) and resp.get("status") in (2, 3, 5)
+                raw_resp_status = resp.get("status") if isinstance(resp, dict) else None
+                recovered = (
+                    not isinstance(raw_resp_status, bool)
+                    and raw_resp_status in (2, 3, 5)
+                )
             else:
                 ok = bool(seerr.retry_request(rid))
                 recovered = False
@@ -2268,6 +2350,9 @@ def run_request_healing_task(
                 breaker.record_failure(key, now=now)
             if ok:
                 result["applied"].append({"service": "seerr", "request_id": rid, "action": "retry", "recovered": recovered})
+            else:
+                result["ok"] = False
+                result["errors"].append(f"seerr:retry_failed:{rid}")
 
     if requests_complete:
         for key in list(breaker.export()):

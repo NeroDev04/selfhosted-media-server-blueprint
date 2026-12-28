@@ -35,6 +35,7 @@ def media_playable(
     *,
     min_runtime_ticks: int = MIN_RUNTIME_TICKS,
     min_size_bytes: int = MIN_MEDIA_SIZE_BYTES,
+    require_codec: bool = False,
 ) -> bool:
     """Return True if a Jellyfin item metadata record describes a playable video file."""
     if not isinstance(item, dict):
@@ -60,6 +61,7 @@ def media_playable(
         and str(s.get("Type", "")).lower() == "video"
         and int(s.get("Width") or 0) > 0
         and int(s.get("Height") or 0) > 0
+        and (not require_codec or bool(str(s.get("Codec") or "").strip()))
         for s in streams
     )
 

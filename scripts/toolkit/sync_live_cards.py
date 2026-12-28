@@ -996,6 +996,36 @@ def slots_to_card_items(
     return out
 
 
+def static_banner_alt(
+    title: str,
+    quality: str = "",
+    *,
+    media_type: str = "",
+    lang: str = "en",
+) -> str:
+    """Return a strictly static, truthful alt-text describing only ``hero.png`` contents.
+
+    Because progress/stage/terminal PATCHes reuse ``attachment://hero.png`` via
+    ``keep_hero=True`` without re-uploading bytes, dynamic status or percentage
+    must never be encoded in attachment alt-text.
+    """
+    mt_l = (media_type or "").strip().lower()
+    if lang == "de":
+        prefix = "Serienbanner" if mt_l in ("tv", "series", "show", "episode") else (
+            "Filmbanner" if mt_l in ("movie", "film") else "Medienbanner"
+        )
+    else:
+        prefix = "Series banner" if mt_l in ("tv", "series", "show", "episode") else (
+            "Movie banner" if mt_l in ("movie", "film") else "Media banner"
+        )
+    clean_title = sanitize_text(title)[:80] or ("Medium" if lang == "de" else "Media item")
+    parts = [f"{prefix}: {clean_title}"]
+    clean_q = sanitize_text(quality)[:48]
+    if clean_q and clean_q.lower() != "unknown":
+        parts.append(clean_q)
+    return " — ".join(parts)[:1024]
+
+
 class LiveCardManager:
     """Tracks active download cards and updates Discord messages in place."""
 
@@ -1054,12 +1084,8 @@ class LiveCardManager:
                 )
         return p_out, b_out
 
-    def _banner_alt(self, title: str, stage: str, pct: float, quality: str) -> str:
-        st_disp = _localize_stage(stage, self.lang)
-        parts = [sanitize_text(title)[:80], st_disp, _format_pct(pct, self.lang)]
-        if quality:
-            parts.append(sanitize_text(quality)[:48])
-        return " — ".join(p for p in parts if p)[:1024]
+    def _banner_alt(self, title: str, quality: str, media_type: str = "") -> str:
+        return static_banner_alt(title, quality, media_type=media_type, lang=self.lang)
 
     def load(self, data: Any) -> None:
         if isinstance(data, dict):
@@ -1191,7 +1217,7 @@ class LiveCardManager:
                     msg_id, status = self.transport.create_message(
                         payload,
                         image_bytes=hero_png,
-                        image_alt=self._banner_alt(item_title, stage, item_pct, item_quality) if hero_png else "",
+                        image_alt=self._banner_alt(item_title, item_quality, item_mtype) if hero_png else "",
                     )
                     if msg_id:
                         self._cards[key] = {
@@ -1256,7 +1282,7 @@ class LiveCardManager:
                     str(entry["message_id"]),
                     payload,
                     image_bytes=hero_png,
-                    image_alt=self._banner_alt(item_title, stage, item_pct, item_quality) if hero_png else "",
+                    image_alt=self._banner_alt(item_title, item_quality, item_mtype) if hero_png else "",
                     keep_hero=keep_hero,
                     clear_attachments=(not use_banner and bool(entry.get("has_banner"))),
                 )
@@ -1362,7 +1388,7 @@ class LiveCardManager:
                     msg_id,
                     final_payload,
                     image_bytes=term_hero,
-                    image_alt=self._banner_alt(term_title, term_stage, term_pct, term_quality) if term_hero else "",
+                    image_alt=self._banner_alt(term_title, term_quality, term_mtype) if term_hero else "",
                     keep_hero=term_keep_hero,
                     clear_attachments=(not term_has_banner and bool(entry.get("has_banner"))),
                 )

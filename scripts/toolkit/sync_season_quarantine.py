@@ -88,12 +88,17 @@ def _fetch_favorite_episode_and_series_ids(
     excl = {u.strip().lower() for u in excluded_usernames}
     fav_ep_keys: set[str] = set()
     fav_series_names: set[str] = set()
+    human_user_count = 0
     for user in users:
         if not isinstance(user, dict) or not user.get("Id"):
             return None, None, "jellyfin_user_malformed"
         uname = str(user.get("Name") or "").strip().lower()
         if uname in excl:
             continue
+        policy = user.get("Policy") if isinstance(user.get("Policy"), dict) else {}
+        if bool(policy.get("IsDisabled", False)):
+            continue
+        human_user_count += 1
         uid = str(user["Id"])
         ep_favs = jellyfin.user_episode_favorites(uid)
         item_favs = jellyfin.user_favorites(uid)
@@ -111,6 +116,8 @@ def _fetch_favorite_episode_and_series_ids(
                 fav_ep_keys.update(identity_keys(it))
                 if it.get("Name"):
                     fav_series_names.add(normalize_title(str(it["Name"])))
+    if human_user_count == 0:
+        return None, None, "no_active_human_users"
     return fav_ep_keys, fav_series_names, ""
 
 

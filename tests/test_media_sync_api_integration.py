@@ -142,6 +142,8 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
                     self._json(200, world.radarr_tags)
                 elif parsed.path == "/api/v3/movie":
                     self._json(200, world.radarr_movies)
+                elif parsed.path == "/api/v3/history/movie":
+                    self._json(200, [])
                 else:
                     self._json(404, {})
             elif service == "sonarr":
@@ -169,6 +171,10 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
                             }
                         ],
                     )
+                elif parsed.path == "/api/v3/episodefile":
+                    self._json(200, [])
+                elif parsed.path == "/api/v3/history/series":
+                    self._json(200, [])
                 else:
                     self._json(404, {})
             elif service == "sabnzbd":
@@ -199,6 +205,10 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
             elif service == "maintainerr":
                 if parsed.path == "/api/exclusions":
                     self._json(200, world.maint_exclusions)
+                elif parsed.path == "/api/rules/execute/status":
+                    self._json(200, {"processingQueue": False})
+                elif parsed.path == "/api/collections/overlay-data":
+                    self._json(200, [])
                 else:
                     self._json(404, {})
 
@@ -387,6 +397,8 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
             enable_favorite_sync=True,
             enable_maintainerr_guard=True,
             enable_deletion_sync=True,
+            deletion_missing_min_cycles=1,
+            deletion_missing_min_sec=0.0,
             enable_request_healing=True,
             enable_usenet_cleanup=True,
             usenet_cleanup_max_age_hours=72.0,
@@ -407,6 +419,8 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
             dry_run=False,
             retention_delete_enabled=True,
             enable_deletion_sync=True,
+            deletion_missing_min_cycles=1,
+            deletion_missing_min_sec=0.0,
             deletion_confirm_hash=del_plan_hash,
         )
         res_del = MediaSyncRuntime(s_confirmed, apply=True).run_cycle(force_all=True, now_epoch=500_010.0)

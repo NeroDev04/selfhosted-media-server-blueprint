@@ -66,6 +66,7 @@ from toolkit.sync_clients import (  # noqa: E402
 from toolkit.sync_config import SyncSettings  # noqa: E402
 from toolkit.sync_media_ops import (  # noqa: E402
     ImportClaimTracker,
+    MissingItemTracker,
     RetryCircuitBreaker,
     check_library_consistency,
     classify_queue_record,
@@ -82,10 +83,11 @@ from toolkit.sync_queue import (  # noqa: E402
     plan_throttle_tier,
     read_proc_stat,
 )
-from toolkit.sync_auto_retention import run_auto_retention_task  # noqa: E402
+from toolkit.sync_auto_retention import expand_stream_keys, run_auto_retention_task  # noqa: E402
 from toolkit.sync_retention import plan_retention_actions, plan_season_retention_actions  # noqa: E402
 from toolkit.sync_season_quarantine import run_season_quarantine_task  # noqa: E402
 from toolkit.sync_tasks import (  # noqa: E402
+    collect_all_favorite_keys,
     render_pipeline_summary,
     run_auto_import_task,
     run_backlog_search_task,
@@ -140,6 +142,12 @@ def _normalize_arr_items(
             continue
         size_on_disk = int(rec.get("sizeOnDisk") or (rec.get("statistics") or {}).get("sizeOnDisk") or 0)
         tag_labels = [tags.get(int(tid), str(tid)) for tid in (rec.get("tags") or []) if str(tid).isdigit()]
+        # Strict import timestamp only (never fall back to ARR request/added date)
+        if media_type == "movie":
+            mfile = rec.get("movieFile") if isinstance(rec.get("movieFile"), dict) else {}
+            import_at = str(mfile.get("dateAdded") or "").strip()
+        else:
+            import_at = ""
         out.append(
             {
                 "id": rec.get("id", ""),
@@ -151,7 +159,7 @@ def _normalize_arr_items(
                 "imdbId": rec.get("imdbId"),
                 "size_bytes": size_on_disk,
                 "tag_labels": tag_labels,
-                "added_at": rec.get("added"),
+                "added_at": import_at,
                 "watched": bool(rec.get("watched", False)),
                 "is_favorite": bool(rec.get("isFavorite", False)),
                 "delete_endpoint": f"/api/v3/{'movie' if media_type == 'movie' else 'series'}/{rec.get('id')}?deleteFiles=true",
@@ -235,6 +243,10 @@ class MediaSyncRuntime:
         self._paused_by_daemon: bool = False
         self._recovery_log: list[dict[str, Any]] = []
         self._deletion_plan_seen: dict[str, float] = {}
+        self._missing_tracker = MissingItemTracker(
+            min_cycles=settings.deletion_missing_min_cycles,
+            min_sec=settings.deletion_missing_min_sec,
+        )
         self._unfound_alerted: set[str] = set()
         self._sab_tuning_backup: dict[str, Any] = {}
         self._first_seen_queue: dict[str, float] = {}
@@ -282,6 +294,8 @@ class MediaSyncRuntime:
             self._recovery_log = [x for x in raw["recovery_log"] if isinstance(x, dict)]
         if isinstance(raw.get("deletion_plan_seen"), dict):
             self._deletion_plan_seen = {str(k): float(v) for k, v in raw["deletion_plan_seen"].items() if isinstance(v, (int, float))}
+        if isinstance(raw.get("missing_items"), dict):
+            self._missing_tracker.load(raw["missing_items"])
         if isinstance(raw.get("unfound_alerted"), list):
             self._unfound_alerted = {str(x) for x in raw["unfound_alerted"]}
         if isinstance(raw.get("sab_tuning_backup"), dict):
@@ -321,6 +335,7 @@ class MediaSyncRuntime:
             "paused_by_daemon": self._paused_by_daemon,
             "recovery_log": self._recovery_log,
             "deletion_plan_seen": self._deletion_plan_seen,
+            "missing_items": self._missing_tracker.export(),
             "unfound_alerted": sorted(self._unfound_alerted),
             "sab_tuning_backup": self._sab_tuning_backup,
             "storage_stage": self._storage_stage,
@@ -577,8 +592,9 @@ class MediaSyncRuntime:
                 arr_queues[app_name] = None
                 summary["errors"].append(f"{app_name}: {type(exc).__name__}")
 
-        # 4. Failed request retry proposals (read-only) & cached Seerr requests
+        # 4. Failed request retry proposals (read-only) & paginated Seerr requests
         seerr_reqs: Optional[list[dict[str, Any]]] = None
+        seerr_all_reqs: Optional[list[dict[str, Any]]] = None
         if self.seerr.configured:
             try:
                 seerr_reqs = self.seerr.requests()
@@ -586,6 +602,10 @@ class MediaSyncRuntime:
                     summary["errors"].append("seerr: requests unavailable")
                 else:
                     summary["request_proposals"] = evaluate_failed_requests(seerr_reqs, breaker=self.breaker, now=now)
+                if hasattr(self.seerr, "all_requests_cached"):
+                    seerr_all_reqs = self.seerr.all_requests_cached(max_pages=20)
+                else:
+                    seerr_all_reqs = seerr_reqs
             except Exception as exc:
                 summary["errors"].append(f"seerr: {type(exc).__name__}")
 
@@ -701,11 +721,15 @@ class MediaSyncRuntime:
                             if not isinstance(jf_u, list):
                                 fav_ep_ids = None
                             else:
+                                human_u = 0
                                 for u in jf_u:
                                     if isinstance(u, dict) and u.get("Id"):
                                         uname = str(u.get("Name") or "").strip().lower()
                                         if uname in self.s.service_usernames:
                                             continue
+                                        if bool((u.get("Policy") or {}).get("IsDisabled", False)):
+                                            continue
+                                        human_u += 1
                                         eps_fav = self.jellyfin.user_episode_favorites(str(u["Id"]))
                                         if eps_fav is None:
                                             fav_ep_ids = None
@@ -713,6 +737,8 @@ class MediaSyncRuntime:
                                         for ef in eps_fav:
                                             if isinstance(ef, dict) and ef.get("Id"):
                                                 fav_ep_ids.add(str(ef["Id"]))
+                                if fav_ep_ids is not None and human_u == 0:
+                                    fav_ep_ids = None
                         summary["retention"]["season_plan"] = plan_season_retention_actions(
                             episodes=all_eps,
                             series_tags_by_id=s_tags,
@@ -723,7 +749,7 @@ class MediaSyncRuntime:
                         )
                     except Exception as exc:
                         summary["errors"].append(f"season_retention: {type(exc).__name__}")
-                if plan.pause_downloader and self.apply_mode and self.sab.configured:
+                if plan.pause_downloader and self.apply_mode and self.s.retention_delete_enabled and self.sab.configured:
                     if self.sab.pause():
                         self._paused_by_daemon = True
                 elif (
@@ -809,7 +835,7 @@ class MediaSyncRuntime:
                             sab=self.sab,
                             guard=self.guard,
                             settings=self.s,
-                            seerr_requests=seerr_reqs,
+                            seerr_requests=seerr_all_reqs,
                             total_bytes=total_b,
                             used_bytes=used_b,
                             active_terms=ar_terms if ar_ok else None,
@@ -818,6 +844,7 @@ class MediaSyncRuntime:
                             persist_state_fn=lambda: self._save_state(force=True),
                             apply_actions=self.apply_mode,
                             now_ts=now,
+                            sab_queue=sab_queue,
                         )
                         summary["tasks"]["auto_retention"] = ar_res
                         eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -1084,19 +1111,49 @@ class MediaSyncRuntime:
                 if terms_ok:
                     del_active_terms = collected_terms
 
-                fav_keys: set[str] = set()
-                if self.jellyfin.configured:
-                    jf_users = self.jellyfin.users()
-                    if isinstance(jf_users, list):
-                        for u in jf_users:
-                            if isinstance(u, dict) and u.get("Id"):
-                                uname = str(u.get("Name") or "").strip().lower()
-                                if uname in self.s.service_usernames:
-                                    continue
-                                for fav in self.jellyfin.user_favorites(str(u["Id"])) or []:
-                                    if isinstance(fav, dict):
-                                        from toolkit.sync_media_ops import identity_keys as _id_keys
-                                        fav_keys.update(_id_keys(fav))
+                fav_keys, fav_err = collect_all_favorite_keys(self.jellyfin, self.s.service_usernames)
+                if fav_err:
+                    summary["errors"].append(f"deletion_sync_favorites: {fav_err}")
+
+                def _predelete_verify() -> tuple[bool, set[str], set[str], set[str]]:
+                    from toolkit.sync_media_ops import identity_keys as _id_keys
+                    pv_active: set[str] = set()
+                    if self.jellyfin.configured:
+                        live_sess = self.jellyfin.sessions()
+                        if not isinstance(live_sess, list):
+                            return False, set(), set(), set()
+                        s_map: dict[str, set[str]] = {}
+                        if hasattr(self.jellyfin, "items"):
+                            live_series = self.jellyfin.items(item_types="Series")
+                            if live_series is None:
+                                return False, set(), set(), set()
+                            s_map = {
+                                str(s["Id"]): _id_keys(s)
+                                for s in live_series
+                                if isinstance(s, dict) and s.get("Id")
+                            }
+                        pv_active, _ = expand_stream_keys(live_sess, s_map)
+                    pv_favs, pv_ferr = collect_all_favorite_keys(self.jellyfin, self.s.service_usernames)
+                    if pv_ferr or pv_favs is None:
+                        return False, set(), set(), set()
+                    pv_terms: set[str] = set()
+                    if self.sab.configured:
+                        live_sq = self.sab.queue()
+                        if live_sq is None:
+                            return False, set(), set(), set()
+                        for sl in live_sq.get("slots") or []:
+                            if isinstance(sl, dict) and sl.get("filename"):
+                                pv_terms.add(str(sl["filename"]))
+                    for _an, _cl in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                        if not _cl.configured:
+                            continue
+                        live_q = _cl.queue()
+                        if live_q is None:
+                            return False, set(), set(), set()
+                        for rq in live_q:
+                            if isinstance(rq, dict) and rq.get("title"):
+                                pv_terms.add(str(rq["title"]))
+                    return True, pv_active, pv_favs, pv_terms
 
                 summary["tasks"]["deletion_sync"] = run_deletion_sync_task(
                     radarr=self.radarr,
@@ -1106,11 +1163,12 @@ class MediaSyncRuntime:
                     retention_delete_enabled=self.s.retention_delete_enabled,
                     apply_actions=self.apply_mode,
                     seerr=self.seerr,
-                    seerr_requests=seerr_reqs,
+                    seerr_requests=seerr_all_reqs,
                     sync_seerr_requests=self.s.deletion_sync_seerr_requests,
                     jellyfin_sessions=jf_sessions,
                     require_sessions=self.jellyfin.configured,
                     favorite_keys=fav_keys,
+                    require_favorites=self.jellyfin.configured,
                     active_terms=del_active_terms,
                     require_active_terms=(self.sab.configured or self.radarr.configured or self.sonarr.configured),
                     media_dir=self.s.media_dir,
@@ -1122,6 +1180,8 @@ class MediaSyncRuntime:
                     plan_max_age_sec=self.s.deletion_plan_max_age_sec,
                     recovery_log=self._recovery_log,
                     persist_recovery_fn=lambda _log: self._save_state(force=True),
+                    missing_tracker=self._missing_tracker,
+                    predelete_verify_fn=_predelete_verify,
                     now=now,
                 )
             except Exception as exc:

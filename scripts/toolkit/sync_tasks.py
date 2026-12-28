@@ -35,9 +35,18 @@ from .media_titles import (
     series_aliases,
 )
 from .storage import VIDEO_EXTENSIONS, folder_has_videos, is_dir_empty_safe, latest_mtime, path_exists_safe
+from .sync_auto_retention import (
+    MAINTAINERR_DELETING_ACTIONS,
+    expand_stream_keys,
+    maintainerr_item_keys,
+    movie_initial_import_dt,
+    season_identity_keys,
+    season_initial_import_dt,
+)
 from .sync_config import SyncSettings
 from .sync_media_ops import (
     ImportClaimTracker,
+    MissingItemTracker,
     RetryCircuitBreaker,
     classify_queue_record,
     identity_keys,
@@ -659,6 +668,88 @@ def _item_provider_keys(item: dict[str, Any]) -> set[str]:
     return keys
 
 
+def _resolve_fav_parent_keys(
+    jellyfin: Any,
+    fav: dict[str, Any],
+    series_key_map: dict[str, set[str]],
+) -> Optional[set[str]]:
+    sid = str(fav.get("SeriesId") or "").strip()
+    if not sid:
+        return None
+    parent_keys = series_key_map.get(sid)
+    if not parent_keys and hasattr(jellyfin, "items_by_ids"):
+        fetched = jellyfin.items_by_ids([sid], fields="ProviderIds,Path")
+        if isinstance(fetched, list) and fetched and isinstance(fetched[0], dict):
+            parent_keys = identity_keys(fetched[0])
+            series_key_map[sid] = parent_keys
+    return parent_keys if parent_keys else None
+
+
+def collect_all_favorite_keys(
+    jellyfin: Any,
+    excluded_usernames: frozenset[str],
+) -> tuple[Optional[set[str]], str]:
+    """Read Movie/Series/Season/Episode favorite identity keys across all active human users (fail-closed)."""
+    if not getattr(jellyfin, "configured", False):
+        return set(), ""
+    users = jellyfin.users()
+    if not isinstance(users, list):
+        return None, "jellyfin_users_unavailable"
+    excl = {u.strip().lower() for u in excluded_usernames}
+    series_key_map: dict[str, set[str]] = {}
+    if hasattr(jellyfin, "items"):
+        jf_series = jellyfin.items(item_types="Series")
+        if jf_series is None:
+            return None, "jellyfin_series_unavailable"
+        if isinstance(jf_series, list):
+            for s in jf_series:
+                if isinstance(s, dict) and s.get("Id"):
+                    series_key_map[str(s["Id"])] = identity_keys(s)
+    fav_keys: set[str] = set()
+    human_count = 0
+    for user in users:
+        if not isinstance(user, dict) or not user.get("Id"):
+            return None, "jellyfin_user_malformed"
+        uname = str(user.get("Name") or "").strip().lower()
+        if uname in excl:
+            continue
+        policy = user.get("Policy") if isinstance(user.get("Policy"), dict) else {}
+        if bool(policy.get("IsDisabled", False)):
+            continue
+        human_count += 1
+        uid = str(user["Id"])
+        if hasattr(jellyfin, "user_all_favorites"):
+            favs = jellyfin.user_all_favorites(uid)
+            if not isinstance(favs, list):
+                return None, "jellyfin_favorites_unavailable"
+        else:
+            base_favs = jellyfin.user_favorites(uid)
+            if not isinstance(base_favs, list):
+                return None, "jellyfin_favorites_unavailable"
+            favs = list(base_favs)
+            if hasattr(jellyfin, "user_episode_favorites"):
+                ep_favs = jellyfin.user_episode_favorites(uid)
+                if not isinstance(ep_favs, list):
+                    return None, "jellyfin_favorites_unavailable"
+                favs.extend(ep_favs)
+        for fav in favs:
+            if not isinstance(fav, dict):
+                continue
+            itype = str(fav.get("Type") or "")
+            ik = identity_keys(fav)
+            if itype in ("Season", "Episode"):
+                pkeys = _resolve_fav_parent_keys(jellyfin, fav, series_key_map)
+                if not pkeys:
+                    return None, "favorite_parent_unresolved"
+                fav_keys.update(pkeys)
+            elif itype == "Series" and fav.get("Id") and ik:
+                series_key_map[str(fav["Id"])] = ik
+            fav_keys.update(ik)
+    if human_count == 0:
+        return None, "no_active_human_users"
+    return fav_keys, ""
+
+
 def run_favorite_sync_task(
     *,
     jellyfin: Any,
@@ -669,41 +760,112 @@ def run_favorite_sync_task(
     apply_actions: bool,
     remove_unfavorited: bool = False,
 ) -> dict[str, Any]:
-    """Propagate Jellyfin user favorites as protection tags in Radarr/Sonarr (optionally bidirectional)."""
+    """Propagate Jellyfin user favorites (Movie/Series/Season/Episode) as protection tags in Radarr/Sonarr."""
     result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
-    users = jellyfin.users() if jellyfin.configured else None
-    if users is None:
+    users = jellyfin.users() if getattr(jellyfin, "configured", False) else None
+    if not isinstance(users, list):
         result["blocked"] = True
         result["reason"] = "jellyfin users unavailable"
         return result
 
-    fav_keys: set[str] = set()
-    fav_titles: set[str] = set()
+    excl = {u.strip().lower() for u in excluded_usernames}
+    series_key_map: dict[str, set[str]] = {}
+    if hasattr(jellyfin, "items"):
+        jf_series = jellyfin.items(item_types="Series")
+        if jf_series is None:
+            result["blocked"] = True
+            result["reason"] = "jellyfin series unavailable"
+            return result
+        if isinstance(jf_series, list):
+            for s in jf_series:
+                if isinstance(s, dict) and s.get("Id"):
+                    series_key_map[str(s["Id"])] = identity_keys(s)
+
+    fav_movie_keys: set[str] = set()
+    fav_series_keys: set[str] = set()
+    fav_movie_titles_fallback: set[str] = set()
+    fav_series_titles_fallback: set[str] = set()
+    human_user_count = 0
+
     for user in users:
         if not isinstance(user, dict):
-            continue
+            result["blocked"] = True
+            result["reason"] = "jellyfin user malformed"
+            return result
         uname = str(user.get("Name") or "").strip().lower()
         uid = str(user.get("Id") or "").strip()
-        if not uid or uname in excluded_usernames:
+        if not uid or uname in excl:
             continue
-        favs = jellyfin.user_favorites(uid)
-        if not isinstance(favs, list):
-            result["blocked"] = True
-            result["reason"] = "jellyfin user favorites unavailable"
-            return result
+        policy = user.get("Policy") if isinstance(user.get("Policy"), dict) else {}
+        if bool(policy.get("IsDisabled", False)):
+            continue
+        human_user_count += 1
+        if hasattr(jellyfin, "user_all_favorites"):
+            favs = jellyfin.user_all_favorites(uid)
+            if not isinstance(favs, list):
+                result["blocked"] = True
+                result["reason"] = "jellyfin user favorites unavailable"
+                return result
+        else:
+            favs_base = jellyfin.user_favorites(uid)
+            if not isinstance(favs_base, list):
+                result["blocked"] = True
+                result["reason"] = "jellyfin user favorites unavailable"
+                return result
+            favs = list(favs_base)
+            if hasattr(jellyfin, "user_episode_favorites"):
+                ep_favs = jellyfin.user_episode_favorites(uid)
+                if not isinstance(ep_favs, list):
+                    result["blocked"] = True
+                    result["reason"] = "jellyfin user episode favorites unavailable"
+                    return result
+                favs.extend(ep_favs)
         for fav in favs:
             if not isinstance(fav, dict):
                 continue
-            fav_keys.update(_item_provider_keys(fav))
-            if fav.get("Name"):
-                fav_titles.add(normalize_title(str(fav["Name"])))
+            itype = str(fav.get("Type") or "")
+            ik = identity_keys(fav)
+            if itype == "Movie":
+                if ik:
+                    fav_movie_keys.update(ik)
+                elif fav.get("Name"):
+                    fav_movie_titles_fallback.add(normalize_title(str(fav["Name"])))
+            elif itype == "Series":
+                if ik:
+                    fav_series_keys.update(ik)
+                    if fav.get("Id"):
+                        series_key_map[str(fav["Id"])] = ik
+                elif fav.get("Name"):
+                    fav_series_titles_fallback.add(normalize_title(str(fav["Name"])))
+            elif itype in ("Season", "Episode"):
+                pkeys = _resolve_fav_parent_keys(jellyfin, fav, series_key_map)
+                if not pkeys:
+                    result["blocked"] = True
+                    result["reason"] = "favorite_parent_unresolved"
+                    return result
+                fav_series_keys.update(pkeys)
+            else:
+                # Legacy untyped stub entries: populate both movie/series keys (fallback to title only when keyless).
+                if ik:
+                    fav_movie_keys.update(ik)
+                    fav_series_keys.update(ik)
+                elif fav.get("Name"):
+                    nt = normalize_title(str(fav["Name"]))
+                    fav_movie_titles_fallback.add(nt)
+                    fav_series_titles_fallback.add(nt)
 
-    if not fav_keys and not fav_titles and not remove_unfavorited:
+    if human_user_count == 0:
+        result["blocked"] = True
+        result["reason"] = "no active human jellyfin users"
         return result
 
-    for app_name, client, endpoint in (
-        ("radarr", radarr, "/api/v3/movie"),
-        ("sonarr", sonarr, "/api/v3/series"),
+    has_any_fav = bool(fav_movie_keys or fav_series_keys or fav_movie_titles_fallback or fav_series_titles_fallback)
+    if not has_any_fav and not remove_unfavorited:
+        return result
+
+    for app_name, client, endpoint, fk, ft_fallback in (
+        ("radarr", radarr, "/api/v3/movie", fav_movie_keys, fav_movie_titles_fallback),
+        ("sonarr", sonarr, "/api/v3/series", fav_series_keys, fav_series_titles_fallback),
     ):
         if not client.configured:
             continue
@@ -717,7 +879,9 @@ def run_favorite_sync_task(
         for item in items:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
-            matched = bool(_item_provider_keys(item) & fav_keys) or normalize_title(str(item.get("title") or "")) in fav_titles
+            ik_item = identity_keys(item)
+            nt_item = normalize_title(str(item.get("title") or ""))
+            matched = bool(ik_item & fk) or (bool(nt_item) and nt_item in ft_fallback)
             existing_tags = list(item.get("tags") or [])
             has_tag = fav_tag_id is not None and fav_tag_id in existing_tags
             title = _safe_str(item.get("title") or f"item-{item['id']}")
@@ -740,6 +904,15 @@ def run_favorite_sync_task(
     return result
 
 
+def _extract_provider_id(pids: Any, name: str) -> str:
+    if not isinstance(pids, dict):
+        return ""
+    raw = pids.get(name) or pids.get(name.capitalize())
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else ""
+    return str(raw or "").strip().lower()
+
+
 def run_maintainerr_guard_task(
     *,
     maintainerr: Any,
@@ -752,42 +925,174 @@ def run_maintainerr_guard_task(
     excluded_usernames: frozenset[str] = frozenset(),
     now: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Ensure protected/favorite, recently imported, or episode-favorited items appear in Maintainerr exclusions."""
-    import datetime
-
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    """Ensure protected/favorite, recently imported, or active-stream items stay excluded/removed in Maintainerr."""
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "collection_removals": [],
+        "errors": [],
+        "partial_outage": False,
+        "blocked": False,
+    }
     if not maintainerr.configured:
         result["blocked"] = True
+        result["ok"] = False
         result["reason"] = "maintainerr not configured"
         return result
+    if hasattr(maintainerr, "execution_status"):
+        exec_status = maintainerr.execution_status()
+        if not isinstance(exec_status, dict) or exec_status.get("processingQueue"):
+            result["blocked"] = True
+            result["ok"] = False
+            result["reason"] = "maintainerr_busy_or_unavailable"
+            return result
     existing = maintainerr.exclusions()
     if existing is None:
         result["blocked"] = True
+        result["ok"] = False
         result["reason"] = "maintainerr exclusions unavailable"
         return result
+
+    collections: Optional[list[dict[str, Any]]] = None
+    if hasattr(maintainerr, "collections_with_media") and hasattr(maintainerr, "all_collection_media"):
+        collections = maintainerr.collections_with_media()
+        if not isinstance(collections, list):
+            result["blocked"] = True
+            result["ok"] = False
+            result["reason"] = "maintainerr collections unavailable"
+            return result
 
     cur_now = now if isinstance(now, datetime.datetime) else datetime.datetime.now(datetime.timezone.utc)
     if cur_now.tzinfo is None:
         cur_now = cur_now.replace(tzinfo=datetime.timezone.utc)
+    min_age_sec = max(0, int(min_age_days)) * 86400.0
 
-    # Optional episode-level favorite protection from Jellyfin
+    # Read Jellyfin watch/favorite/session state without silently swallowing outages
+    excl_users = {u.strip().lower() for u in excluded_usernames}
+    jf_id_keys: dict[str, set[str]] = {}
+    series_keys_by_id: dict[str, set[str]] = {}
+    fav_keys: set[str] = set()
     ep_fav_series_names: set[str] = set()
-    if jellyfin is not None and getattr(jellyfin, "configured", False) and hasattr(jellyfin, "user_episode_favorites"):
-        jf_users = jellyfin.users()
-        if isinstance(jf_users, list):
-            for user in jf_users:
-                if not isinstance(user, dict):
-                    continue
-                uname = str(user.get("Name") or "").strip().lower()
-                uid = str(user.get("Id") or "").strip()
-                if not uid or uname in excluded_usernames:
-                    continue
-                ep_favs = jellyfin.user_episode_favorites(uid) or []
-                for ef in ep_favs:
-                    if isinstance(ef, dict) and ef.get("SeriesName"):
-                        ep_fav_series_names.add(normalize_title(str(ef["SeriesName"])))
+    stream_keys: set[str] = set()
+    stream_names: set[str] = set()
+    watch_missing = False
+    streams_missing = False
+
+    if jellyfin is not None and getattr(jellyfin, "configured", False):
+        if hasattr(jellyfin, "items"):
+            jf_series = jellyfin.items(item_types="Series")
+            if isinstance(jf_series, list):
+                for s in jf_series:
+                    if isinstance(s, dict) and s.get("Id"):
+                        sk = identity_keys(s)
+                        series_keys_by_id[str(s["Id"])] = sk
+                        jf_id_keys.setdefault(str(s["Id"]), set()).update(sk)
+        if hasattr(jellyfin, "user_watch_items") or hasattr(jellyfin, "user_all_favorites") or hasattr(jellyfin, "user_episode_favorites"):
+            jf_users = jellyfin.users()
+            if not isinstance(jf_users, list):
+                watch_missing = True
+            else:
+                active_humans = 0
+                for user in jf_users:
+                    if not isinstance(user, dict):
+                        watch_missing = True
+                        break
+                    uname = str(user.get("Name") or "").strip().lower()
+                    uid = str(user.get("Id") or "").strip()
+                    if not uid or uname in excl_users:
+                        continue
+                    policy = user.get("Policy") if isinstance(user.get("Policy"), dict) else {}
+                    if bool(policy.get("IsDisabled", False)):
+                        continue
+                    active_humans += 1
+                    if hasattr(jellyfin, "user_watch_items"):
+                        items_w = jellyfin.user_watch_items(uid)
+                        if not isinstance(items_w, list):
+                            watch_missing = True
+                            break
+                        for it in items_w:
+                            if not isinstance(it, dict):
+                                continue
+                            ud = it.get("UserData") if isinstance(it.get("UserData"), dict) else {}
+                            itype = str(it.get("Type") or "")
+                            ik = identity_keys(it)
+                            jid = str(it.get("Id") or "").strip()
+                            if jid and ik:
+                                jf_id_keys.setdefault(jid, set()).update(ik)
+                            is_fav = bool(ud.get("IsFavorite", False))
+                            if itype == "Series" and jid:
+                                series_keys_by_id[jid] = ik
+                            elif itype in ("Season", "Episode"):
+                                pkeys = series_keys_by_id.get(str(it.get("SeriesId") or "")) or set()
+                                if jid and pkeys:
+                                    jf_id_keys.setdefault(jid, set()).update(pkeys)
+                                if is_fav:
+                                    fav_keys.update(pkeys)
+                                    if it.get("SeriesName"):
+                                        ep_fav_series_names.add(normalize_title(str(it["SeriesName"])))
+                            if is_fav:
+                                fav_keys.update(ik)
+                    elif hasattr(jellyfin, "user_all_favorites"):
+                        favs = jellyfin.user_all_favorites(uid)
+                        if not isinstance(favs, list):
+                            watch_missing = True
+                            break
+                        for fav in favs:
+                            if not isinstance(fav, dict):
+                                continue
+                            ik = identity_keys(fav)
+                            fav_keys.update(ik)
+                            if str(fav.get("Type") or "") in ("Season", "Episode"):
+                                pkeys = _resolve_fav_parent_keys(jellyfin, fav, series_keys_by_id)
+                                if pkeys:
+                                    fav_keys.update(pkeys)
+                                if fav.get("SeriesName"):
+                                    ep_fav_series_names.add(normalize_title(str(fav["SeriesName"])))
+                    else:
+                        ep_favs = jellyfin.user_episode_favorites(uid)
+                        if not isinstance(ep_favs, list):
+                            watch_missing = True
+                            break
+                        for ef in ep_favs:
+                            if isinstance(ef, dict):
+                                fav_keys.update(identity_keys(ef))
+                                if ef.get("SeriesName"):
+                                    ep_fav_series_names.add(normalize_title(str(ef["SeriesName"])))
+                        if hasattr(jellyfin, "user_favorites"):
+                            base_favs = jellyfin.user_favorites(uid)
+                            if not isinstance(base_favs, list):
+                                watch_missing = True
+                                break
+                            for bf in base_favs:
+                                if isinstance(bf, dict):
+                                    fav_keys.update(identity_keys(bf))
+                if active_humans == 0:
+                    watch_missing = True
+        if hasattr(jellyfin, "sessions"):
+            sessions = jellyfin.sessions()
+            if not isinstance(sessions, list):
+                streams_missing = True
+            else:
+                stream_keys, stream_names = expand_stream_keys(sessions, series_keys_by_id, jf_id_keys)
+
+    if watch_missing or streams_missing:
+        result["partial_outage"] = True
+        result["ok"] = False
+        if watch_missing:
+            result["errors"].append("jellyfin_watch_or_favorites_unavailable")
+        if streams_missing:
+            result["errors"].append("jellyfin_sessions_unavailable")
 
     excluded_tmdb = {str(e.get("tmdbId")) for e in existing if isinstance(e, dict) and e.get("tmdbId")}
+    excluded_keys: set[str] = set()
+    for ex in existing:
+        if isinstance(ex, dict):
+            excluded_keys.update(maintainerr_item_keys(ex, jf_id_keys))
+
+    libs: dict[str, tuple[list[dict[str, Any]], dict[int, str]]] = {}
     for app_name, client, endpoint, mtype in (
         ("radarr", radarr, "/api/v3/movie", 1),
         ("sonarr", sonarr, "/api/v3/series", 2),
@@ -798,26 +1103,114 @@ def run_maintainerr_guard_task(
         tag_map = client.tags()
         if items is None or tag_map is None:
             result["blocked"] = True
+            result["ok"] = False
             result["reason"] = f"{app_name} library/tags unavailable"
             continue
+        libs[app_name] = (items, tag_map)
+
+    movie_hist_cache: dict[int, Optional[list[dict[str, Any]]]] = {}
+    ep_files_cache: dict[int, Optional[list[dict[str, Any]]]] = {}
+    episodes_cache: dict[int, Optional[list[dict[str, Any]]]] = {}
+    series_hist_cache: dict[int, Optional[list[dict[str, Any]]]] = {}
+
+    def _movie_import_age_reason(client: Any, movie: dict[str, Any]) -> tuple[str, bool]:
+        if min_age_sec <= 0:
+            return "", True
+        mid = movie.get("id")
+        if hasattr(client, "movie_history") and mid is not None:
+            m_int = int(mid)
+            if m_int not in movie_hist_cache:
+                movie_hist_cache[m_int] = client.movie_history(m_int)
+            m_hist = movie_hist_cache[m_int]
+            if m_hist is None:
+                return "", False
+            import_dt = movie_initial_import_dt(movie, m_hist)
+            if import_dt == FAR_FUTURE:
+                return "import_age_unknown", True
+            if (cur_now - import_dt).total_seconds() < min_age_sec:
+                return "import_age_grace", True
+            return "", True
+        if movie.get("added"):
+            added_dt = parse_iso_date(str(movie["added"]))
+            if added_dt != FAR_FUTURE and (cur_now - added_dt).total_seconds() < min_age_sec:
+                return "import_age_grace", True
+        return "", True
+
+    def _series_import_age_reason(client: Any, series: dict[str, Any], season_num: Optional[int]) -> tuple[str, bool]:
+        if min_age_sec <= 0:
+            return "", True
+        sid = series.get("id")
+        if (
+            sid is not None
+            and hasattr(client, "episode_files")
+            and hasattr(client, "episodes")
+            and hasattr(client, "series_import_history")
+        ):
+            s_int = int(sid)
+            if s_int not in ep_files_cache:
+                ep_files_cache[s_int] = client.episode_files(s_int)
+            if s_int not in episodes_cache:
+                episodes_cache[s_int] = client.episodes(s_int)
+            if s_int not in series_hist_cache:
+                series_hist_cache[s_int] = client.series_import_history(s_int)
+            efiles = ep_files_cache[s_int]
+            eps = episodes_cache[s_int]
+            s_hist = series_hist_cache[s_int]
+            if not isinstance(efiles, list) or not isinstance(eps, list) or not isinstance(s_hist, list):
+                return "", False
+            relevant = [ef for ef in efiles if ef.get("seasonNumber") == int(season_num)] if season_num is not None else efiles
+            if not relevant:
+                return "no_episode_files", True
+            import_dt = season_initial_import_dt(relevant, eps, s_hist)
+            if import_dt == FAR_FUTURE:
+                return "import_age_unknown", True
+            if (cur_now - import_dt).total_seconds() < min_age_sec:
+                return "import_age_grace", True
+            return "", True
+        if series.get("added"):
+            added_dt = parse_iso_date(str(series["added"]))
+            if added_dt != FAR_FUTURE and (cur_now - added_dt).total_seconds() < min_age_sec:
+                return "import_age_grace", True
+        return "", True
+
+    # 1) Global exclusion enforcement (backwards-compatible with exclusion-only Maintainerr stubs)
+    for app_name, client, _endpoint, mtype in (
+        ("radarr", radarr, "/api/v3/movie", 1),
+        ("sonarr", sonarr, "/api/v3/series", 2),
+    ):
+        if app_name not in libs:
+            continue
+        items, tag_map = libs[app_name]
         for item in items:
             if not isinstance(item, dict):
                 continue
             labels = {tag_map.get(int(t), "").strip().lower() for t in (item.get("tags") or []) if str(t).isdigit()}
+            ik = identity_keys(item)
             reasons: list[str] = []
             if labels & protected_tags:
                 reasons.append("protected_tag")
-            if min_age_days > 0 and item.get("added"):
-                added_dt = parse_iso_date(str(item["added"]))
-                if added_dt != FAR_FUTURE and (cur_now - added_dt).total_seconds() < min_age_days * 86400:
-                    reasons.append("import_age_grace")
+            if ik & fav_keys:
+                reasons.append("favorite_protected")
+            if min_age_days > 0:
+                if app_name == "radarr":
+                    age_r, age_ok = _movie_import_age_reason(client, item)
+                else:
+                    age_r, age_ok = _series_import_age_reason(client, item, None)
+                if not age_ok:
+                    result["ok"] = False
+                    result["errors"].append(f"{app_name}_history_unavailable:{item.get('id')}")
+                elif age_r == "import_age_grace":
+                    reasons.append(age_r)
+                # Note: missing/unimported/unknown import dates are NOT written into permanent
+                # global exclusions (that would lock backlog items out forever); they ARE
+                # actively removed from deleting collections in step 2 below.
             if app_name == "sonarr" and ep_fav_series_names:
                 if normalize_title(str(item.get("title") or "")) in ep_fav_series_names:
                     reasons.append("episode_favorite")
             if not reasons:
                 continue
             tmdb_id = item.get("tmdbId")
-            if not tmdb_id or str(tmdb_id) in excluded_tmdb:
+            if not tmdb_id or str(tmdb_id) in excluded_tmdb or (ik and (ik & excluded_keys)):
                 continue
             title = _safe_str(item.get("title") or f"tmdb-{tmdb_id}")
             payload = {"tmdbId": int(tmdb_id), "type": mtype, "collectionId": None}
@@ -825,6 +1218,144 @@ def run_maintainerr_guard_task(
             if apply_actions and maintainerr.add_exclusion(payload):
                 excluded_tmdb.add(str(tmdb_id))
                 result["applied"].append({"service": app_name, "title": title, "tmdb_id": int(tmdb_id), "reasons": reasons})
+
+    # 2) Active deleting collection guard (remove too-young / favorited / tagged / streaming / unchecked items)
+    if collections is not None and not result["blocked"]:
+        rad_movies, rad_tags = libs.get("radarr", ([], {}))
+        son_series, son_tags = libs.get("sonarr", ([], {}))
+        movie_by_tmdb: dict[str, dict[str, Any]] = {}
+        movie_by_key: dict[str, dict[str, Any]] = {}
+        for m in rad_movies:
+            if not isinstance(m, dict):
+                continue
+            if m.get("tmdbId"):
+                movie_by_tmdb[str(m["tmdbId"]).strip().lower()] = m
+            for k in identity_keys(m):
+                movie_by_key[k] = m
+        series_by_tvdb: dict[str, dict[str, Any]] = {}
+        series_by_tmdb: dict[str, dict[str, Any]] = {}
+        series_by_key: dict[str, dict[str, Any]] = {}
+        for s in son_series:
+            if not isinstance(s, dict):
+                continue
+            if s.get("tvdbId"):
+                series_by_tvdb[str(s["tvdbId"]).strip().lower()] = s
+            if s.get("tmdbId"):
+                series_by_tmdb[str(s["tmdbId"]).strip().lower()] = s
+            for k in identity_keys(s):
+                series_by_key[k] = s
+
+        for col in collections:
+            if not isinstance(col, dict) or col.get("id") is None:
+                continue
+            if not (col.get("isActive") and col.get("arrAction") in MAINTAINERR_DELETING_ACTIONS):
+                continue
+            cid = int(col["id"])
+            detailed = maintainerr.all_collection_media(cid)
+            if not isinstance(detailed, list):
+                result["ok"] = False
+                result["errors"].append(f"maintainerr_collection_unavailable:{cid}")
+                continue
+            col_items = detailed if detailed else (col.get("media") or [])
+            col_type = str(col.get("type") or "").lower()
+
+            for item in col_items:
+                if not isinstance(item, dict):
+                    continue
+                ms_id = item.get("mediaServerId")
+                if not ms_id:
+                    continue
+                mdata = item.get("mediaData") if isinstance(item.get("mediaData"), dict) else {}
+                item_keys = maintainerr_item_keys(item, jf_id_keys)
+                title = str(mdata.get("title") or ms_id)
+                remove_reason = ""
+                if item_keys & fav_keys:
+                    remove_reason = "favorite_protected"
+                elif (item_keys & stream_keys) or (normalize_title(title) in stream_names):
+                    remove_reason = "active_playback"
+                elif col_type == "movie" or str(mdata.get("type") or "").lower() == "movie":
+                    tmdb = str(item.get("tmdbId") or _extract_provider_id(mdata.get("providerIds"), "tmdb")).strip().lower()
+                    movie = movie_by_tmdb.get(tmdb) or next((movie_by_key[k] for k in item_keys if k in movie_by_key), None)
+                    if movie and movie.get("id") is not None:
+                        title = str(movie.get("title") or title)
+                        m_keys = identity_keys(movie)
+                        m_labels = {rad_tags.get(int(t), "").strip().lower() for t in (movie.get("tags") or []) if str(t).isdigit()}
+                        if m_labels & protected_tags:
+                            remove_reason = "protected_tag"
+                        elif m_keys & fav_keys:
+                            remove_reason = "favorite_protected"
+                        elif (m_keys & stream_keys) or (normalize_title(title) in stream_names):
+                            remove_reason = "active_playback"
+                        elif not movie.get("hasFile"):
+                            remove_reason = "missing_video_file"
+                        else:
+                            age_r, age_ok = _movie_import_age_reason(radarr, movie)
+                            if not age_ok:
+                                result["ok"] = False
+                                result["errors"].append(f"radarr_history_unavailable:{movie['id']}")
+                                continue
+                            if age_r:
+                                remove_reason = age_r
+                else:
+                    parent_item = mdata.get("parentItem") if isinstance(mdata.get("parentItem"), dict) else {}
+                    tvdb = str(
+                        item.get("tvdbId")
+                        or _extract_provider_id(parent_item.get("providerIds"), "tvdb")
+                        or _extract_provider_id(mdata.get("providerIds"), "tvdb")
+                    ).strip().lower()
+                    tmdb = str(
+                        item.get("tmdbId")
+                        or _extract_provider_id(parent_item.get("providerIds"), "tmdb")
+                        or _extract_provider_id(mdata.get("providerIds"), "tmdb")
+                    ).strip().lower()
+                    series = (
+                        series_by_tvdb.get(tvdb)
+                        or series_by_tmdb.get(tmdb)
+                        or next((series_by_key[k] for k in item_keys if k in series_by_key), None)
+                    )
+                    if series and series.get("id") is not None:
+                        s_title = str(series.get("title") or title)
+                        season_num = mdata.get("index")
+                        s_num_int = int(season_num) if season_num is not None and str(season_num).lstrip("-").isdigit() else None
+                        title = f"{s_title} S{s_num_int:02d}" if s_num_int is not None else s_title
+                        all_s_keys = identity_keys(series)
+                        if s_num_int is not None:
+                            all_s_keys.update(season_identity_keys(series, s_num_int))
+                        s_labels = {son_tags.get(int(t), "").strip().lower() for t in (series.get("tags") or []) if str(t).isdigit()}
+                        if s_labels & protected_tags:
+                            remove_reason = "protected_tag"
+                        elif (all_s_keys & fav_keys) or (normalize_title(s_title) in ep_fav_series_names):
+                            remove_reason = "favorite_protected"
+                        elif (all_s_keys & stream_keys) or (normalize_title(s_title) in stream_names):
+                            remove_reason = "active_playback"
+                        else:
+                            age_r, age_ok = _series_import_age_reason(sonarr, series, s_num_int)
+                            if not age_ok:
+                                result["ok"] = False
+                                result["errors"].append(f"sonarr_history_unavailable:{series['id']}")
+                                continue
+                            if age_r:
+                                remove_reason = age_r
+
+                if not remove_reason and (watch_missing or streams_missing):
+                    remove_reason = "jellyfin_partial_outage"
+                if not remove_reason:
+                    continue
+                entry = {
+                    "action": "remove_from_collection",
+                    "collection_id": cid,
+                    "media_server_id": str(ms_id),
+                    "title": _safe_str(title),
+                    "reason": remove_reason,
+                }
+                result["collection_removals"].append(entry)
+                result["proposals"].append(entry)
+                if apply_actions:
+                    if maintainerr.remove_from_collection(cid, ms_id):
+                        result["applied"].append(entry)
+                    else:
+                        result["ok"] = False
+                        result["errors"].append(f"maintainerr_remove_failed:{cid}:{ms_id}")
     return result
 
 
@@ -873,6 +1404,7 @@ def run_deletion_sync_task(
     jellyfin_sessions: Optional[list[dict[str, Any]]] = None,
     require_sessions: bool = False,
     favorite_keys: Optional[set[str]] = None,
+    require_favorites: bool = False,
     active_terms: Optional[set[str]] = None,
     require_active_terms: bool = False,
     media_dir: str = "",
@@ -886,6 +1418,8 @@ def run_deletion_sync_task(
     reverify_before_delete: bool = True,
     recovery_log: Optional[list[dict[str, Any]]] = None,
     persist_recovery_fn: Optional[Callable[[list[dict[str, Any]]], bool]] = None,
+    missing_tracker: Optional[MissingItemTracker] = None,
+    predelete_verify_fn: Optional[Callable[[], tuple[bool, set[str], set[str], set[str]]]] = None,
     now: float = 0.0,
 ) -> dict[str, Any]:
     """Identify missing-file library entries with optional Seerr request reconciliation.
@@ -919,6 +1453,9 @@ def run_deletion_sync_task(
         result.update({"ok": False, "blocked": True, "reason": "MEDIA_SYNC_RETENTION_DELETE_ENABLED is false", "dry_run": True})
     if require_sessions and not isinstance(jellyfin_sessions, list):
         result.update({"ok": False, "blocked": True, "reason": "jellyfin sessions unavailable (fail-closed)", "dry_run": True})
+        return result
+    if require_favorites and not isinstance(favorite_keys, set):
+        result.update({"ok": False, "blocked": True, "reason": "jellyfin favorites unavailable (fail-closed)", "dry_run": True})
         return result
     if require_active_terms and not isinstance(active_terms, set):
         result.update({"ok": False, "blocked": True, "reason": "active download terms unavailable (fail-closed)", "dry_run": True})
@@ -965,6 +1502,7 @@ def run_deletion_sync_task(
     if result["blocked"] and any(app_name not in cached_libs for app_name, c in (("radarr", radarr), ("sonarr", sonarr)) if c.configured):
         return result
 
+    ts = now if now > 0 else time.time()
     for app_name, client, endpoint in (
         ("radarr", radarr, "/api/v3/movie"),
         ("sonarr", sonarr, "/api/v3/series"),
@@ -976,13 +1514,18 @@ def run_deletion_sync_task(
         for item in items:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
+            mkey = f"{app_name}:{item['id']}"
             labels = {tag_map.get(int(t), "").strip().lower() for t in (item.get("tags") or []) if str(t).isdigit()}
             if labels & protected_tags or bool(item.get("isFavorite", False)):
                 result["skipped_protected"] += 1
+                if missing_tracker is not None:
+                    missing_tracker.observe(mkey, present=True, now=ts)
                 continue
             ik = identity_keys(item)
             if (active_keys and (ik & active_keys)) or (fav_keys and (ik & fav_keys)):
                 result["skipped_protected"] += 1
+                if missing_tracker is not None:
+                    missing_tracker.observe(mkey, present=True, now=ts)
                 continue
             title_raw = str(item.get("title") or "").strip()
             nt = normalize_title(title_raw)
@@ -991,10 +1534,14 @@ def run_deletion_sync_task(
                 continue
             if dl_terms and _matches_any_title(title_raw, dl_terms):
                 result["skipped_protected"] += 1
+                if missing_tracker is not None:
+                    missing_tracker.observe(mkey, present=True, now=ts)
                 continue
             path = str(item.get("path") or "").strip()
             has_file = bool(item.get("hasFile", False)) if app_name == "radarr" else int((item.get("statistics") or {}).get("episodeFileCount", 0) or 0) > 0
             if not has_file or not path:
+                if missing_tracker is not None:
+                    missing_tracker.observe(mkey, present=True, now=ts)
                 continue
             item_path = Path(path)
             if item_path.is_symlink():
@@ -1003,8 +1550,16 @@ def run_deletion_sync_task(
             if media_base is not None and not _path_within_dir(item_path, media_base):
                 result["skipped_protected"] += 1
                 continue
-            if item_path.exists():
+            # Fail-closed on OSError: path_exists_safe returns True on stale/unreadable mount
+            if path_exists_safe(path):
+                if missing_tracker is not None:
+                    missing_tracker.observe(mkey, present=True, now=ts)
                 continue
+            if missing_tracker is not None:
+                obs = missing_tracker.observe(mkey, present=False, now=ts)
+                if obs != "propose_remove":
+                    result.setdefault("debouncing", []).append({"service": app_name, "id": item["id"], "status": obs})
+                    continue
             title = _safe_str(title_raw)
             del_ep = f"{endpoint}/{item['id']}?deleteFiles=false&addImportListExclusion=false"
             prop = {
@@ -1047,7 +1602,6 @@ def run_deletion_sync_task(
         for prop in result["proposals"]
     ]
     result["plan_sha256"] = _canonical_plan_hash(hash_entries) if hash_entries else ""
-    ts = now if now > 0 else time.time()
     if plan_seen is not None and result["plan_sha256"] and ts > 0:
         plan_seen.setdefault(result["plan_sha256"], ts)
         if len(plan_seen) > 50:
@@ -1092,11 +1646,32 @@ def run_deletion_sync_task(
                 result["blocked"] = True
                 result["ok"] = False
                 break
-        if Path(str(item.get("path") or "")).exists():
+            if hasattr(guard, "jit_write_probe"):
+                j_ok, _j_errs = guard.jit_write_probe()
+                if not j_ok:
+                    result["errors"].append(f"predelete_jit_probe_failed:{app_name}:{item.get('id')}")
+                    result["blocked"] = True
+                    result["ok"] = False
+                    break
+        raw_path = str(item.get("path") or "")
+        if path_exists_safe(raw_path) or folder_has_videos(raw_path):
             result["errors"].append(f"path_reappeared_before_delete:{app_name}:{item.get('id')}")
             result["failed_items"].append({"service": app_name, "id": item.get("id")})
             result["ok"] = False
             continue
+        if predelete_verify_fn is not None:
+            pv_ok, pv_active, pv_favs, pv_terms = predelete_verify_fn()
+            if not pv_ok:
+                result["errors"].append(f"predelete_protection_unavailable:{app_name}:{item.get('id')}")
+                result["blocked"] = True
+                result["ok"] = False
+                break
+            ik_item = identity_keys(item)
+            if (pv_active and (ik_item & pv_active)) or (pv_favs and (ik_item & pv_favs)) or (pv_terms and _matches_any_title(str(item.get("title") or title), pv_terms)):
+                result["errors"].append(f"item_protected_before_delete:{app_name}:{item.get('id')}")
+                result["failed_items"].append({"service": app_name, "id": item.get("id")})
+                result["ok"] = False
+                continue
         if reverify_before_delete:
             live_items = client.library(endpoint)
             live_tags = client.tags()
@@ -1111,7 +1686,8 @@ def run_deletion_sync_task(
                 result["ok"] = False
                 continue
             live_labels = {live_tags.get(int(t), "").strip().lower() for t in (match.get("tags") or []) if str(t).isdigit()}
-            if (live_labels & protected_tags) or str(match.get("path") or "") != str(item.get("path") or ""):
+            match_path = str(match.get("path") or "")
+            if (live_labels & protected_tags) or match_path != raw_path or folder_has_videos(match_path):
                 result["errors"].append(f"item_drifted_before_delete:{app_name}:{item.get('id')}")
                 result["failed_items"].append({"service": app_name, "id": item.get("id")})
                 result["ok"] = False

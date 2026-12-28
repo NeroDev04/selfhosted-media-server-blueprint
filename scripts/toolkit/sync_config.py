@@ -174,11 +174,15 @@ class SyncSettings:
 
     # Extended parity modules (ALL disabled / read-only by default!)
     live_cards_enabled: bool = False
+    live_cards_mode: str = "simple"
     live_cards_min_edit_sec: float = 30.0
     live_cards_max_active: int = 5
     live_cards_max_creates_per_cycle: int = 2
     live_cards_delete_on_complete: bool = False
     live_cards_minimize_data: bool = True
+    live_cards_show_requester: bool = False
+    live_cards_show_storage: bool = False
+    live_cards_public_url: str = ""
     live_cards_poster_hosts: frozenset[str] = frozenset({"image.tmdb.org", "images.tmdb.org", "artworks.thetvdb.com"})
     enable_access_sync: bool = False
     access_map_file: str = ""
@@ -307,11 +311,15 @@ class SyncSettings:
             backlog_search_cooldown_sec=env_float("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC", 6 * 3600.0),
             favorite_tag_name=env_str("MEDIA_SYNC_FAVORITE_TAG", "favorite").lower(),
             live_cards_enabled=env_bool("MEDIA_SYNC_LIVE_CARDS_ENABLED", False),
+            live_cards_mode=(env_str("MEDIA_SYNC_LIVE_CARDS_MODE", "simple").lower() or "simple"),
             live_cards_min_edit_sec=env_float("MEDIA_SYNC_LIVE_CARDS_MIN_EDIT_SEC", 30.0),
             live_cards_max_active=env_int("MEDIA_SYNC_LIVE_CARDS_MAX_ACTIVE", 5, min_val=1, max_val=20),
             live_cards_max_creates_per_cycle=env_int("MEDIA_SYNC_LIVE_CARDS_MAX_CREATES_PER_CYCLE", 2, min_val=1, max_val=10),
             live_cards_delete_on_complete=env_bool("MEDIA_SYNC_LIVE_CARDS_DELETE_ON_COMPLETE", False),
             live_cards_minimize_data=env_bool("MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA", True),
+            live_cards_show_requester=env_bool("MEDIA_SYNC_LIVE_CARDS_SHOW_REQUESTER", False),
+            live_cards_show_storage=env_bool("MEDIA_SYNC_LIVE_CARDS_SHOW_STORAGE", False),
+            live_cards_public_url=env_str("MEDIA_SYNC_LIVE_CARDS_PUBLIC_URL", "").rstrip("/"),
             live_cards_poster_hosts=env_csv_frozenset(
                 "MEDIA_SYNC_LIVE_CARDS_POSTER_HOSTS",
                 frozenset({"image.tmdb.org", "images.tmdb.org", "artworks.thetvdb.com"}),
@@ -392,6 +400,20 @@ class SyncSettings:
             errors.append("MEDIA_SYNC_INCOMPLETE_MAX_AGE_HOURS must be >= 1.0.")
         if self.backlog_search_cooldown_sec < 60.0:
             errors.append("MEDIA_SYNC_BACKLOG_SEARCH_COOLDOWN_SEC must be >= 60.0.")
+        if self.live_cards_mode not in ("simple", "pipeline"):
+            errors.append("MEDIA_SYNC_LIVE_CARDS_MODE must be 'simple' or 'pipeline'.")
+        if self.live_cards_public_url:
+            import urllib.parse
+
+            parsed_pub = urllib.parse.urlparse(self.live_cards_public_url)
+            if (
+                parsed_pub.scheme != "https"
+                or not parsed_pub.hostname
+                or parsed_pub.username
+                or parsed_pub.password
+                or any(ch.isspace() for ch in self.live_cards_public_url)
+            ):
+                errors.append("MEDIA_SYNC_LIVE_CARDS_PUBLIC_URL must be empty or a valid https:// URL without credentials.")
         if self.live_cards_min_edit_sec < 1.0:
             errors.append("MEDIA_SYNC_LIVE_CARDS_MIN_EDIT_SEC must be >= 1.0.")
         if self.unfound_grace_sec < 60.0:

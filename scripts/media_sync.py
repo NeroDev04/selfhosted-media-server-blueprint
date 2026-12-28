@@ -55,6 +55,7 @@ from toolkit.sync_live_cards import (  # noqa: E402
     LiveCardManager,
     slots_to_card_items,
 )
+from toolkit.sync_pipeline_cards import PipelineCardManager  # noqa: E402
 from toolkit.sync_clients import (  # noqa: E402
     ArrApiClient,
     DownloaderClient,
@@ -204,6 +205,22 @@ class MediaSyncRuntime:
             card_style=settings.discord_card_style,
             minimize_data=settings.live_cards_minimize_data,
         )
+        self.pipeline_cards = PipelineCardManager(
+            DiscordLiveTransport(settings.notify_webhook_url, source="media-sync"),
+            jellyfin=self.jellyfin,
+            radarr=self.radarr,
+            sonarr=self.sonarr,
+            sab=self.sab,
+            seerr=self.seerr,
+            max_creates_per_cycle=settings.live_cards_max_creates_per_cycle,
+            allowed_poster_hosts=settings.live_cards_poster_hosts,
+            source="media-sync",
+            card_style=settings.discord_card_style,
+            minimize_data=settings.live_cards_minimize_data,
+            show_requester=settings.live_cards_show_requester,
+            show_storage=settings.live_cards_show_storage,
+            public_url=settings.live_cards_public_url,
+        )
         self._access_snapshots: list[dict[str, Any]] = []
         self._access_plan_seen: dict[str, float] = {}
         self._collection_snapshots: list[dict[str, Any]] = []
@@ -233,6 +250,7 @@ class MediaSyncRuntime:
         self.cards.load(raw.get("cards_seen"))
         self.breaker.load(raw.get("retry_state"))
         self.live_cards.load(raw.get("live_cards"))
+        self.pipeline_cards.load(raw.get("pipeline_cards"))
         if isinstance(raw.get("access_snapshots"), list):
             self._access_snapshots = [x for x in raw["access_snapshots"] if isinstance(x, dict)]
         if isinstance(raw.get("access_plan_seen"), dict):
@@ -283,6 +301,7 @@ class MediaSyncRuntime:
             "cards_seen": self.cards.export(),
             "retry_state": self.breaker.export(),
             "live_cards": self.live_cards.export(),
+            "pipeline_cards": self.pipeline_cards.export(),
             "access_snapshots": self._access_snapshots,
             "access_plan_seen": self._access_plan_seen,
             "collection_snapshots": self._collection_snapshots,
@@ -474,7 +493,11 @@ class MediaSyncRuntime:
             if not client.configured:
                 continue
             try:
-                records = client.queue()
+                records = (
+                    client.queue(include_details=True)
+                    if (self.s.live_cards_enabled and self.s.live_cards_mode == "pipeline")
+                    else client.queue()
+                )
                 arr_queues[app_name] = records
                 if records is None:
                     summary["errors"].append(f"{app_name}: queue unavailable")
@@ -958,21 +981,40 @@ class MediaSyncRuntime:
 
         if self.s.live_cards_enabled:
             try:
-                sab_q_ok = (sab_queue is not None) if self.sab.configured else True
-                sab_hist = self.sab.history(limit=25) if (self.sab.configured and sab_q_ok and self.live_cards._cards) else None
-                items = slots_to_card_items(
-                    sab_queue,
-                    max_active=self.s.live_cards_max_active,
-                    minimize_data=self.s.live_cards_minimize_data,
-                )
-                summary["tasks"]["live_cards"] = self.live_cards.sync(
-                    items,
-                    now=now,
-                    apply_actions=self.apply_mode,
-                    sab_queue_available=sab_q_ok,
-                    sab_history=sab_hist,
-                    arr_queues=arr_queues if arr_queues else None,
-                )
+                if self.s.live_cards_mode == "pipeline":
+                    p_disk: Optional[dict[str, Any]] = None
+                    if self.s.live_cards_show_storage and m_ok:
+                        tot_b, used_b = _disk_usage(self.s.media_dir)
+                        if tot_b is not None and used_b is not None:
+                            p_disk = {"total_bytes": tot_b, "used_bytes": used_b}
+                    sq_det = arr_queues.get("sonarr") if self.sonarr.configured else []
+                    rq_det = arr_queues.get("radarr") if self.radarr.configured else []
+                    summary["tasks"]["live_cards"] = self.pipeline_cards.sync(
+                        now_epoch=now,
+                        apply_actions=self.apply_mode,
+                        mount_ok=m_ok,
+                        disk_info=p_disk,
+                        retry_state=self.breaker.export(),
+                        sab_queue=sab_queue if self.sab.configured else {},
+                        sonarr_queue=sq_det,
+                        radarr_queue=rq_det,
+                    )
+                else:
+                    sab_q_ok = (sab_queue is not None) if self.sab.configured else True
+                    sab_hist = self.sab.history(limit=25) if (self.sab.configured and sab_q_ok and self.live_cards._cards) else None
+                    items = slots_to_card_items(
+                        sab_queue,
+                        max_active=self.s.live_cards_max_active,
+                        minimize_data=self.s.live_cards_minimize_data,
+                    )
+                    summary["tasks"]["live_cards"] = self.live_cards.sync(
+                        items,
+                        now=now,
+                        apply_actions=self.apply_mode,
+                        sab_queue_available=sab_q_ok,
+                        sab_history=sab_hist,
+                        arr_queues=arr_queues if arr_queues else None,
+                    )
             except Exception as exc:
                 summary["errors"].append(f"live_cards: {type(exc).__name__}")
 

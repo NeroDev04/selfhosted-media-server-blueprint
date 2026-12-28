@@ -6,6 +6,8 @@ sanitizes all URLs and exception messages so credentials are never echoed.
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any, Optional
 import urllib.parse
 
@@ -51,6 +53,9 @@ class JellyfinApiClient(_BaseClient):
 
     def __init__(self, base_url: str, api_key: str, *, http: Optional[HttpClient] = None) -> None:
         super().__init__(base_url, api_key, service="jellyfin", http=http)
+        self._refresh_lock = threading.Lock()
+        self._last_refresh = 0.0
+        self._last_item_refresh: dict[str, float] = {}
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -199,9 +204,46 @@ class JellyfinApiClient(_BaseClient):
         )
         return err is None and status is not None and 200 <= status < 300
 
-    def trigger_refresh(self, *, timeout: float = 8.0) -> bool:
+    def trigger_refresh(
+        self,
+        item_id: Optional[str | int] = None,
+        *,
+        throttle_sec: float = 0.0,
+        timeout: float = 8.0,
+    ) -> bool:
+        """Trigger full library refresh or targeted item refresh (optionally throttled)."""
         if not self.configured:
             return False
+        now = time.monotonic()
+        if item_id is not None and str(item_id).strip():
+            safe_id = urllib.parse.quote(str(item_id).strip(), safe="")
+            if throttle_sec > 0:
+                with self._refresh_lock:
+                    last = self._last_item_refresh.get(safe_id, 0.0)
+                    if last > 0.0 and (now - last) < throttle_sec:
+                        return False
+                    self._last_item_refresh[safe_id] = now
+            qs = urllib.parse.urlencode(
+                {
+                    "Recursive": "true",
+                    "ImageRefreshMode": "Default",
+                    "MetadataRefreshMode": "Default",
+                }
+            )
+            status, _, err = self.http.request(
+                "POST",
+                f"{self.base_url}/Items/{safe_id}/Refresh?{qs}",
+                headers=self._headers(),
+                timeout=timeout,
+                service=self.service,
+                max_retries=0,
+            )
+            return err is None and status is not None and 200 <= status < 300
+        if throttle_sec > 0:
+            with self._refresh_lock:
+                if self._last_refresh > 0.0 and (now - self._last_refresh) < throttle_sec:
+                    return False
+                self._last_refresh = now
         status, _, err = self.http.request(
             "POST",
             f"{self.base_url}/Library/Refresh",
@@ -211,6 +253,54 @@ class JellyfinApiClient(_BaseClient):
             max_retries=0,
         )
         return err is None and status is not None and 200 <= status < 300
+
+    def search_items(
+        self,
+        item_type: str,
+        search_term: str = "",
+        *,
+        timeout: float = 6.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Search Jellyfin items with stream metadata (fail-closed: None on API error)."""
+        fields = (
+            "LocationType,ProviderIds,Name,OriginalTitle,Path"
+            if item_type == "Series"
+            else "LocationType,MediaSources,MediaStreams,RunTimeTicks,ProviderIds,Name,OriginalTitle,Path"
+        )
+        params: dict[str, str] = {
+            "Recursive": "true",
+            "IncludeItemTypes": item_type,
+            "Fields": fields,
+        }
+        if search_term.strip():
+            params["SearchTerm"] = search_term.strip()
+        qs = urllib.parse.urlencode(params)
+        data = self._get(f"/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
+    def episodes_of_series(
+        self,
+        series_id: str | int,
+        *,
+        timeout: float = 8.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        """List all episode metadata records under a Jellyfin series ID (fail-closed: None)."""
+        if not self.configured or not str(series_id).strip():
+            return None
+        qs = urllib.parse.urlencode(
+            {
+                "ParentId": str(series_id).strip(),
+                "IncludeItemTypes": "Episode",
+                "Recursive": "true",
+                "Fields": "IndexNumber,ParentIndexNumber,MediaSources,MediaStreams,RunTimeTicks,LocationType,Path",
+            }
+        )
+        data = self._get(f"/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
 
     def scheduled_tasks(self, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
         """Read Jellyfin scheduled tasks (used by opt-in scan guard)."""
@@ -263,8 +353,25 @@ class ArrApiClient(_BaseClient):
     def _headers(self) -> dict[str, str]:
         return {"X-Api-Key": self.api_key}
 
-    def queue(self, *, page_size: int = 100, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
-        qs = urllib.parse.urlencode({"pageSize": str(page_size), "includeUnknownSeriesItems": "true", "includeUnknownMovieItems": "true"})
+    def queue(
+        self,
+        *,
+        page_size: int = 100,
+        include_details: bool = False,
+        timeout: float = 6.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        params: dict[str, str] = {
+            "pageSize": str(page_size),
+            "includeUnknownSeriesItems": "true",
+            "includeUnknownMovieItems": "true",
+        }
+        if include_details:
+            if self.service == "sonarr":
+                params["includeSeries"] = "true"
+                params["includeEpisode"] = "true"
+            elif self.service == "radarr":
+                params["includeMovie"] = "true"
+        qs = urllib.parse.urlencode(params)
         data = self._get(f"/api/v3/queue?{qs}", headers=self._headers(), timeout=timeout)
         if isinstance(data, dict) and isinstance(data.get("records"), list):
             return data["records"]
@@ -425,6 +532,16 @@ class ArrApiClient(_BaseClient):
         data = self._get(f"/api/v3/history/movie?{qs}", headers=self._headers(), timeout=timeout)
         return data if isinstance(data, list) else None
 
+    def failed_history_movie(self, movie_id: int, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode({"movieId": str(int(movie_id)), "eventType": "downloadFailed"})
+        data = self._get(f"/api/v3/history/movie?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, list) else None
+
+    def history_series(self, series_id: int, *, page_size: int = 15, timeout: float = 8.0) -> Optional[dict[str, Any]]:
+        qs = urllib.parse.urlencode({"seriesId": str(int(series_id)), "pageSize": str(int(page_size))})
+        data = self._get(f"/api/v3/history?{qs}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
     def series_import_history(self, series_id: int, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
         qs_imp = urllib.parse.urlencode({"seriesId": str(int(series_id)), "eventType": "downloadFolderImported"})
         qs_del = urllib.parse.urlencode({"seriesId": str(int(series_id)), "eventType": "episodeFileDeleted"})
@@ -552,8 +669,12 @@ class DownloaderClient(_BaseClient):
 class RequestClient(_BaseClient):
     """Read-only client compatible with Seerr/Jellyseerr API v1."""
 
+    REQUEST_CACHE_TTL = 15.0
+
     def __init__(self, base_url: str, api_key: str, *, http: Optional[HttpClient] = None) -> None:
         super().__init__(base_url, api_key, service="seerr", http=http)
+        self._requests_cache_lock = threading.Lock()
+        self._requests_cache: dict[str, Any] = {"timestamp": 0.0, "results": []}
 
     def status(self, *, timeout: float = 5.0) -> Optional[dict[str, Any]]:
         if not self.base_url:
@@ -569,6 +690,99 @@ class RequestClient(_BaseClient):
         if isinstance(data, dict) and isinstance(data.get("results"), list):
             return data["results"]
         return None
+
+    def all_requests_cached(
+        self,
+        *,
+        ttl: float = REQUEST_CACHE_TTL,
+        page_size: int = 50,
+        max_pages: int = 10,
+        timeout: float = 6.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Paginate Seerr requests (capped) with short cache; returns None on API error."""
+        if not self.configured:
+            return None
+        now = time.monotonic()
+        with self._requests_cache_lock:
+            ts = float(self._requests_cache.get("timestamp") or 0.0)
+            if ts > 0.0 and (now - ts) <= max(0.0, ttl):
+                return list(self._requests_cache["results"])
+        collected: list[dict[str, Any]] = []
+        skip = 0
+        eff_take = max(1, min(int(page_size), 100))
+        for page in range(max(1, int(max_pages))):
+            qs = urllib.parse.urlencode({"take": str(eff_take), "skip": str(skip), "filter": "all"})
+            data = self._get(f"/api/v1/request?{qs}", headers={"X-Api-Key": self.api_key}, timeout=timeout)
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                return None if page == 0 else collected
+            batch = [r for r in data["results"] if isinstance(r, dict)]
+            collected.extend(batch)
+            total = int((data.get("pageInfo") or {}).get("results") or 0)
+            if not batch or len(batch) < eff_take or (total > 0 and len(collected) >= total):
+                break
+            skip += len(batch)
+        with self._requests_cache_lock:
+            self._requests_cache = {"timestamp": time.monotonic(), "results": list(collected)}
+        return list(collected)
+
+    def invalidate_requests_cache(self) -> None:
+        with self._requests_cache_lock:
+            self._requests_cache["timestamp"] = 0.0
+
+    def requester_and_status(
+        self,
+        title: Optional[str] = None,
+        *,
+        tmdb_id: Any = None,
+        tvdb_id: Any = None,
+    ) -> dict[str, Any]:
+        """Look up real requester name and approval/media status without inventing defaults."""
+        empty: dict[str, Any] = {"name": None, "status": None, "media_status": None, "approved": None}
+        if not self.configured:
+            return empty
+        results = self.all_requests_cached()
+        if not results:
+            return empty
+
+        def _extract(req: dict[str, Any]) -> dict[str, Any]:
+            by = req.get("requestedBy") if isinstance(req.get("requestedBy"), dict) else {}
+            raw_name = by.get("displayName") or by.get("username")
+            name = str(raw_name).strip() if raw_name and str(raw_name).strip() else None
+            raw_status = req.get("status")
+            status_int = int(raw_status) if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool) else None
+            media = req.get("media") if isinstance(req.get("media"), dict) else {}
+            raw_mstat = media.get("status")
+            mstat_int = int(raw_mstat) if isinstance(raw_mstat, (int, float)) and not isinstance(raw_mstat, bool) else None
+            approved: Optional[bool]
+            if status_int in (2, 5):
+                approved = True
+            elif status_int in (1, 3, 4):
+                approved = False
+            else:
+                approved = None
+            return {"name": name, "status": status_int, "media_status": mstat_int, "approved": approved}
+
+        for req in results:
+            media = req.get("media") if isinstance(req.get("media"), dict) else {}
+            if tmdb_id and media.get("tmdbId") and str(media.get("tmdbId")) == str(tmdb_id):
+                return _extract(req)
+            if tvdb_id and media.get("tvdbId") and str(media.get("tvdbId")) == str(tvdb_id):
+                return _extract(req)
+
+        if title and str(title).strip():
+            qs = urllib.parse.urlencode({"query": str(title).strip()})
+            found = self._get(f"/api/v1/search?{qs}", headers={"X-Api-Key": self.api_key}, timeout=4.0)
+            hits = found.get("results") if isinstance(found, dict) and isinstance(found.get("results"), list) else []
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                media_id = (hit.get("mediaInfo") or {}).get("id") if isinstance(hit.get("mediaInfo"), dict) else None
+                if not media_id:
+                    continue
+                for req in results:
+                    if isinstance(req.get("media"), dict) and req["media"].get("id") == media_id:
+                        return _extract(req)
+        return empty
 
     def retry_request(self, request_id: int | str, *, timeout: float = 8.0) -> bool:
         if not self.configured:
@@ -596,7 +810,10 @@ class RequestClient(_BaseClient):
             service=self.service,
             max_retries=0,
         )
-        return err is None and status is not None and 200 <= status < 300
+        ok = err is None and status is not None and 200 <= status < 300
+        if ok:
+            self.invalidate_requests_cache()
+        return ok
 
     def delete_media(self, media_id: int | str, *, timeout: float = 8.0) -> bool:
         if not self.configured:
@@ -610,7 +827,10 @@ class RequestClient(_BaseClient):
             service=self.service,
             max_retries=0,
         )
-        return err is None and status is not None and 200 <= status < 300
+        ok = err is None and status is not None and 200 <= status < 300
+        if ok:
+            self.invalidate_requests_cache()
+        return ok
 
 
 class MaintainerrClient:

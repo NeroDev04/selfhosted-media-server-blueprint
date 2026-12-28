@@ -191,6 +191,9 @@ def find_busy_processes(proc_lines: list[str]) -> list[str]:
         "backup_configs.sh",
         "restore_from_backup.sh",
         "docker_maintenance.sh",
+        "host_maintenance.py",
+        "mediaserver-host-maintenance",
+        "update_stack.py",
         "apt-get",
         "/usr/bin/apt ",
         "/usr/bin/dpkg",
@@ -299,7 +302,20 @@ def run_preflight(
         if not jf_key:
             reasons.append("jellyfin: JELLYFIN_API_KEY missing while require_jellyfin_idle=true")
         else:
-            fetcher = get_json or (lambda u, h, t: HttpClient().get_json(u, headers=h, timeout=t, max_retries=0))
+            def _default_jf_get(url: str, hdrs: dict[str, str] | None, t_sec: float) -> Any:
+                st, _ct, raw_b, err = HttpClient().request_raw(
+                    "GET",
+                    url,
+                    headers=hdrs,
+                    timeout=t_sec,
+                    allow_redirects=False,
+                    disable_proxy=True,
+                )
+                if err is not None or st != 200:
+                    raise RuntimeError(err or f"HTTP {st}")
+                return json.loads(raw_b)
+
+            fetcher = get_json or _default_jf_get
             try:
                 sessions = fetcher(
                     f"{jf_url}/Sessions",

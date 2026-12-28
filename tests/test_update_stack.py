@@ -542,6 +542,133 @@ class UpdateStackUnitTests(unittest.TestCase):
             self.assertIn("unexpected recreate of sibling service 'jellyfin'", res["error"])
             self.assertTrue(res["previous_image_preserved"])
 
+    def test_sabnzbd_status_and_postproc_history_block_update_fail_closed(self) -> None:
+        sab_secret = "SYNTH_SAB_SECRET_4242"
+        env = {"BIND_ADDRESS": "127.0.0.1", "SABNZBD_API_KEY": sab_secret}
+
+        # Non-idle queue status with 0 slots blocks update
+        _, blk_status = update_stack.check_active_streams_and_imports(
+            env,
+            {"sabnzbd"},
+            http_client=_FakeHttp({
+                "http://127.0.0.1:8080/api?mode=queue": (200, json.dumps({"queue": {"status": "Downloading", "noofslots": 0, "slots": []}}), None),
+            }),
+        )
+        self.assertTrue(any("queue status" in b for b in blk_status))
+
+        # Active post-processing job in history blocks update even when queue is empty/Idle
+        for pp_state in ("Extracting", "Repairing", "Moving"):
+            _, blk_pp = update_stack.check_active_streams_and_imports(
+                env,
+                {"sabnzbd"},
+                http_client=_FakeHttp({
+                    "http://127.0.0.1:8080/api?mode=queue": (200, json.dumps({"queue": {"status": "Idle", "noofslots": 0, "slots": []}}), None),
+                    "http://127.0.0.1:8080/api?mode=history": (200, json.dumps({"history": {"slots": [{"status": pp_state}]}}), None),
+                }),
+            )
+            self.assertTrue(any("post-processing" in b for b in blk_pp), pp_state)
+
+        # Unreadable/500 history fails closed without leaking secret
+        _, blk_err = update_stack.check_active_streams_and_imports(
+            env,
+            {"sabnzbd"},
+            http_client=_FakeHttp({
+                "http://127.0.0.1:8080/api?mode=queue": (200, json.dumps({"queue": {"status": "Idle", "noofslots": 0, "slots": []}}), None),
+                "http://127.0.0.1:8080/api?mode=history": (500, "", f"boom apikey={sab_secret}"),
+            }),
+        )
+        self.assertTrue(any("history/post-processing check failed" in b for b in blk_err))
+        self.assertNotIn(sab_secret, " ".join(blk_err))
+
+        # Idle queue + Completed history passes cleanly
+        checks_ok, blk_ok = update_stack.check_active_streams_and_imports(
+            env,
+            {"sabnzbd"},
+            http_client=_FakeHttp({
+                "http://127.0.0.1:8080/api?mode=queue": (200, json.dumps({"queue": {"status": "Idle", "noofslots": 0, "slots": []}}), None),
+                "http://127.0.0.1:8080/api?mode=history": (200, json.dumps({"history": {"slots": [{"status": "Completed"}]}}), None),
+            }),
+        )
+        self.assertEqual(blk_ok, [])
+        self.assertEqual(checks_ok[0]["status"], "ok")
+
+    def test_apply_handles_pull_timeout_and_sibling_ps_failure_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_workspace(root)
+            target_rad = f"lscr.io/linuxserver/radarr:7.1.3.11104-ls333@{DIG_B}"
+            orig_env = paths["env"].read_bytes()
+            state_box = {"rad_cid": "cid-rad-1", "rad_img": IMG_A_ID, "ps_calls": 0, "fail_pull": True, "fail_sibling_ps": False}
+
+            def runner(argv, **kwargs):
+                if "ps" in argv:
+                    state_box["ps_calls"] += 1
+                    if state_box["fail_sibling_ps"] and state_box["ps_calls"] >= 4:
+                        return _FakeCp(1, "", "daemon error")
+                    return _FakeCp(0, json.dumps([
+                        {"Service": "jellyfin", "ID": "cid-jf-1", "State": "running", "Health": "healthy"},
+                        {"Service": "radarr", "ID": state_box["rad_cid"], "State": "running", "Health": "healthy"},
+                    ]))
+                if argv[:2] == ["docker", "inspect"]:
+                    img = state_box["rad_img"] if argv[2] == state_box["rad_cid"] else IMG_A_ID
+                    return _FakeCp(0, json.dumps([{"Image": img, "Config": {"Healthcheck": {"Test": ["CMD"]}}}]))
+                if argv[:3] == ["docker", "image", "inspect"]:
+                    ref = argv[3]
+                    if DIG_B in ref or ref == IMG_B_ID:
+                        return _FakeCp(0, json.dumps([{"Id": IMG_B_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_B}"]}]))
+                    return _FakeCp(0, json.dumps([{"Id": IMG_A_ID, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"lscr.io/linuxserver/radarr@{DIG_A}"]}]))
+                if argv[:2] == ["docker", "pull"]:
+                    if state_box["fail_pull"]:
+                        raise subprocess.TimeoutExpired(cmd=argv, timeout=300)
+                    return _FakeCp(0, "pulled")
+                if "up" in argv:
+                    state_box["rad_cid"] = "cid-rad-2"
+                    state_box["rad_img"] = IMG_B_ID
+                    return _FakeCp(0, "ok")
+                return _FakeCp(1, "", "unexpected")
+
+            http_ok = _FakeHttp({
+                "http://127.0.0.1:8096/Sessions": (200, "[]", None),
+                "http://127.0.0.1:7878/api/v3/queue": (200, json.dumps({"totalRecords": 0}), None),
+                "http://127.0.0.1:7878/ping": (200, json.dumps({"status": "OK"}), None),
+            })
+            kwargs = dict(
+                repo_root=root,
+                services=["radarr"],
+                target_args=[f"radarr={target_rad}"],
+                runner=runner,
+                which=lambda _: "/usr/bin/docker",
+                http_client=http_ok,
+                preflight_fn=lambda e, c: cur.PreflightResult(ok=True, reasons=[]),
+            )
+            plan = update_stack.build_update_plan(**kwargs)
+            res_to = update_stack.apply_update_plan(
+                confirm_plan=plan["plan_sha256"],
+                backup_fn=lambda p: _make_fake_backup_archive(paths["backups"]),
+                **kwargs,
+            )
+            self.assertEqual(res_to["exit_code"], update_stack.EXIT_FAILED)
+            self.assertIn("TimeoutExpired", res_to["error"])
+            self.assertEqual(paths["env"].read_bytes(), orig_env)
+            j_obj = json.loads(update_stack.update_journal_path_for(paths["state"]).read_text(encoding="utf-8"))
+            self.assertEqual(j_obj["status"], "failed")
+            self.assertTrue(res_to["rollback_steps"])
+
+            # Post-update sibling compose ps failure fails closed
+            state_box.update({"fail_pull": False, "fail_sibling_ps": True, "ps_calls": 0, "rad_cid": "cid-rad-1", "rad_img": IMG_A_ID})
+            kwargs_sib = {**kwargs, "ack_previous_failure": True}
+            plan_sib = update_stack.build_update_plan(**kwargs_sib)
+            res_sib = update_stack.apply_update_plan(
+                confirm_plan=plan_sib["plan_sha256"],
+                backup_fn=lambda p: _make_fake_backup_archive(paths["backups"]),
+                health_timeout=5.0,
+                poll_interval=0.05,
+                **kwargs_sib,
+            )
+            self.assertEqual(res_sib["exit_code"], update_stack.EXIT_FAILED)
+            self.assertIn("sibling check failed", res_sib["error"])
+            self.assertTrue(res_sib["rollback_steps"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -570,6 +570,7 @@ def _collect_candidates(
     now_ts: float,
     allow_delete_last_season: bool,
 ) -> tuple[Optional[list[dict[str, Any]]], dict[str, int], str]:
+    # First-match-wins counters: each skipped item/series increments exactly one bucket (no double-counting).
     stats = {
         "too_young": 0, "missing_import_date": 0, "recent_watch": 0, "favorites": 0,
         "active_stream": 0, "active_download": 0, "binge": 0, "last_season_guarded": 0,
@@ -660,6 +661,7 @@ def _collect_candidates(
                 continue
             mk = identity_keys(m)
             if mk & excl_keys:
+                stats["maintainerr_excluded"] += 1
                 continue
             title = str(m.get("title") or f"movie-{m['id']}")
             if (mk & active_keys) or normalize_title(title) in active_names:
@@ -746,6 +748,7 @@ def _collect_candidates(
             spath = str(s.get("path") or "")
             sk = identity_keys(s)
             if sk & excl_keys:
+                stats["maintainerr_excluded"] += 1
                 continue
             if (sk & active_keys) or normalize_title(title) in active_names:
                 stats["active_stream"] += 1

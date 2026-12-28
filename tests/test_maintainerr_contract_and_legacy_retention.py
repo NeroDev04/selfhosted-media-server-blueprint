@@ -756,6 +756,53 @@ class TestMaintainerr3340ContractAndLegacyRetention(unittest.TestCase):
         self.assertIsInstance(excl_rg, list)
         self.assertEqual(self.world.ms_excl_queries, [])
 
+    def test_maintainerr_excluded_stat_normal_rule_group_movie_and_series_no_double_count(self) -> None:
+        old_dt = "2020-01-01T00:00:00Z"
+        f_global = self._mk_movie(31, "Global Excl", 310, date_added=old_dt)
+        f_group = self._mk_movie(32, "Group Excl", 320, date_added=old_dt)
+        f_overlap = self._mk_movie(33, "Overlap Excl Keep", 330, date_added=old_dt, tags=[1])
+        f_ctrl = self._mk_movie(34, "Control Disposable", 340, date_added=old_dt)
+
+        sdir = self.media / "tv" / "ExcludedShow"
+        sdir.mkdir(parents=True, exist_ok=True)
+        self.world.sonarr_series = [
+            {"id": 41, "title": "ExcludedShow", "tvdbId": 4100, "path": str(sdir), "tags": [], "seasons": [{"seasonNumber": 1, "monitored": True}]}
+        ]
+        self.world.jf_catalog = [
+            {"Id": "jf-310", "Type": "Movie", "Name": "Global Excl", "ProviderIds": {"Tmdb": "310"}},
+            {"Id": "jf-320", "Type": "Movie", "Name": "Group Excl", "ProviderIds": {"Tmdb": "320"}},
+            {"Id": "jf-330", "Type": "Movie", "Name": "Overlap Excl Keep", "ProviderIds": {"Tmdb": "330"}},
+            {"Id": "jf-340", "Type": "Movie", "Name": "Control Disposable", "ProviderIds": {"Tmdb": "340"}},
+            {"Id": "jf-4100", "Type": "Series", "Name": "ExcludedShow", "ProviderIds": {"Tvdb": "4100"}},
+        ]
+        self.world.maint_rule_groups = [{"id": 1, "isActive": True}]
+        self.world.maint_exclusions = [
+            {"id": 1, "mediaServerId": "jf-310", "ruleGroupId": None},
+            {"id": 2, "mediaServerId": "jf-320", "ruleGroupId": 1},
+            {"id": 3, "mediaServerId": "jf-330", "ruleGroupId": None},
+            {"id": 4, "mediaServerId": "jf-4100", "ruleGroupId": 1},
+        ]
+        s_full = self._settings(
+            dry_run=False, retention_delete_enabled=True, enable_auto_retention=True,
+            auto_retention_confirm_irreversible=True, auto_retention_max_per_cycle=1,
+            storage_stage3_trigger_pct=95.0,
+        )
+        rt = media_sync.MediaSyncRuntime(s_full, apply=True)
+        with mock.patch("media_sync._disk_usage", return_value=(1000, 970)):
+            cyc = rt.run_cycle(force_all=True, now_epoch=1_800_000_000.0)
+        ar = cyc["tasks"]["auto_retention"]
+        self.assertTrue(ar["ok"])
+        self.assertEqual([d[0] for d in self.world.radarr_deletes], [34])
+        self.assertFalse(f_ctrl.exists())
+        for pf in (f_global, f_group, f_overlap):
+            self.assertTrue(pf.exists())
+        # First-match-wins: 3 movies (global, group, overlap w/ keep) + 1 series = 4, zero double-counting!
+        self.assertEqual(ar["stats"]["maintainerr_excluded"], 4)
+        self.assertEqual(ar["stats"]["favorites"], 0)
+        self.assertEqual(self.world.ms_excl_queries, [])
+        self.assertEqual(self.world.legacy_404_hits, [])
+
+
 
 
 if __name__ == "__main__":

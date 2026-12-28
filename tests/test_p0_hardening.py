@@ -983,14 +983,14 @@ class TestP0G2EG4BSeerrGuards(unittest.TestCase):
         )
         self.assertEqual(
             match_seerr_request_identity(
-                {"type": "tv", "media": {"tmdbId": 99001}},
+                {"id": 9, "type": "tv", "media": {"tmdbId": 99001}},
                 expected_type="tv", target_tmdb=99001, target_tvdb=88001,
             ),
             "match",
         )
         self.assertEqual(
             match_seerr_request_identity(
-                {"type": "tv", "media": {"tvdbId": 88001}},
+                {"id": 9, "type": "tv", "media": {"tvdbId": 88001}},
                 expected_type="tv", target_tmdb=99001, target_tvdb=88001,
             ),
             "match",
@@ -1333,6 +1333,256 @@ class TestP0G2EG4BSeerrGuards(unittest.TestCase):
                 self.assertEqual(reqs_seen[0], 2)
             for mode in ("non_dict", "bool_total", "neg_total"):
                 self.assertIsNone(RequestClient("http://127.0.0.1:5055", "k", http=_CacheHttp(mode)).all_requests_cached(ttl=0.0))
+
+    def test_malformed_req_id_and_partial_available_season_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td)
+            mf = media / "film.mkv"
+            f1 = media / "s1.mkv"
+            f2 = media / "s2.mkv"
+            mf.write_bytes(b"m")
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+            movies = [{
+                "id": 10, "title": "Film", "tmdbId": 99001, "hasFile": True, "path": str(media), "tags": [],
+                "movieFile": {"path": str(mf), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+            }]
+            series = [{
+                "id": 99, "title": "Show", "tmdbId": 99001, "tvdbId": 88001, "path": str(media), "tags": [],
+                "seasons": [{"seasonNumber": 1, "monitored": True}, {"seasonNumber": 2, "monitored": True}],
+            }]
+            eps = {99: [
+                {"id": 1, "seasonNumber": 1, "episodeFileId": 101},
+                {"id": 2, "seasonNumber": 2, "episodeFileId": 102},
+            ]}
+            efiles = {99: [
+                {"id": 101, "seasonNumber": 1, "path": str(f1), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+                {"id": 102, "seasonNumber": 2, "path": str(f2), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+            ]}
+            now_dt = datetime.datetime(2026, 4, 1, tzinfo=UTC)
+            s = _opt_in_settings(media, stage3_delete_favorites=True)
+
+            # 1. Exact repro 1c_malformed_req_id_bool (+ False, 0, -1, "bad", None, "") & malformed media.id
+            #    Even with a valid media.id=900, malformed req.id MUST fail closed (initial & JIT, Stage 1 & 3).
+            for bad_id in (True, False, 0, -1, "bad", None, ""):
+                bad_tv = {
+                    "id": bad_id, "type": "tv", "status": 2,
+                    "media": {"id": 900, "tmdbId": 99001, "tvdbId": 88001, "status": 5},
+                    "seasons": [{"seasonNumber": 1}],
+                }
+                son = _FakeSonarr(series, eps, efiles)
+                seerr = _FakeSeerr(configured=True)
+                r_init = run_auto_retention_task(
+                    radarr=_FakeRadarr([]), sonarr=son, jellyfin=_FakeJellyfin(),
+                    maintainerr=_FakeMaint(), seerr=seerr, sab=_FakeSab(),
+                    guard=_FakeGuard(), settings=s, seerr_requests=[bad_tv],
+                    total_bytes=100, used_bytes=97, active_terms=set(),
+                    guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                )
+                self.assertEqual(r_init["deleted"], [])
+                self.assertEqual(son.deleted_files, [])
+                self.assertEqual(seerr.deleted_reqs, [])
+                self.assertEqual(r_init["stats"]["seerr_id_conflict"], 1)
+
+                son_j = _FakeSonarr(series, eps, efiles)
+                seerr_j = _FakeSeerr(configured=True)
+                r_jit = run_auto_retention_task(
+                    radarr=_FakeRadarr([]), sonarr=son_j, jellyfin=_FakeJellyfin(),
+                    maintainerr=_FakeMaint(), seerr=seerr_j, sab=_FakeSab(),
+                    guard=_FakeGuard(), settings=s, seerr_requests=[],
+                    total_bytes=100, used_bytes=85, active_terms=set(),
+                    guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                    refresh_seerr_requests_fn=lambda req=bad_tv: [req],
+                )
+                self.assertEqual(r_jit["deleted"], [])
+                self.assertEqual(son_j.deleted_files, [])
+                self.assertEqual(seerr_j.deleted_reqs, [])
+                self.assertTrue(any("policy_drifted_before_delete" in e for e in r_jit["errors"]))
+
+            # Movie with malformed req.id (valid media.id=900) and malformed media.id (valid req.id=9)
+            for bad_movie_req in (
+                {"id": True, "type": "movie", "status": 2, "media": {"id": 900, "tmdbId": 99001, "status": 5}},
+                {"id": 9, "type": "movie", "status": 2, "media": {"id": True, "tmdbId": 99001, "status": 5}},
+                {"id": 9, "type": "movie", "status": 2, "media": {"id": 0, "tmdbId": 99001, "status": 5}},
+            ):
+                rad_b = _FakeRadarr(movies)
+                seerr_b = _FakeSeerr(configured=True)
+                r_mb = run_auto_retention_task(
+                    radarr=rad_b, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                    maintainerr=_FakeMaint(), seerr=seerr_b, sab=_FakeSab(),
+                    guard=_FakeGuard(), settings=s, seerr_requests=[bad_movie_req],
+                    total_bytes=100, used_bytes=97, active_terms=set(),
+                    guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                )
+                self.assertEqual(rad_b.deleted, [])
+                self.assertEqual(seerr_b.deleted_media, [])
+                self.assertEqual(r_mb["stats"]["seerr_id_conflict"], 1)
+
+            # Unrelated request with malformed req.id MUST NOT block an unrelated TV series
+            son_unrel = _FakeSonarr(series, eps, efiles)
+            seerr_unrel = _FakeSeerr(configured=True)
+            r_unrel = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son_unrel, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=seerr_unrel, sab=_FakeSab(),
+                guard=_FakeGuard(), settings=s,
+                seerr_requests=[{
+                    "id": True, "type": "tv", "status": 2,
+                    "media": {"id": 777, "tmdbId": 55555, "tvdbId": 44444, "status": 5},
+                    "seasons": [{"seasonNumber": 1}],
+                }],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(r_unrel["ok"])
+            self.assertEqual(son_unrel.deleted_files, [101])
+            self.assertEqual(seerr_unrel.deleted_reqs, [])
+
+            # Positive control: valid req.id=9 + valid IDs deletes S1 and request 9
+            son_ok = _FakeSonarr(series, eps, efiles)
+            seerr_ok = _FakeSeerr(configured=True)
+            r_ok = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son_ok, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=seerr_ok, sab=_FakeSab(),
+                guard=_FakeGuard(), settings=s,
+                seerr_requests=[{
+                    "id": 9, "type": "tv", "status": 2,
+                    "media": {"id": 900, "tmdbId": 99001, "tvdbId": 88001, "status": 5},
+                    "seasons": [{"seasonNumber": 1}],
+                }],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(r_ok["ok"])
+            self.assertEqual(son_ok.deleted_files, [101])
+            self.assertEqual(seerr_ok.deleted_reqs, [9])
+
+            # 2. Real negative & positive TV deletion_sync fixtures (episodeFileCount=2 + missing path!)
+            son_ds = mock.Mock(configured=True)
+            son_ds.library.return_value = [{
+                "id": 99, "title": "Missing TV Show", "tmdbId": 99001, "tvdbId": 88001,
+                "statistics": {"episodeFileCount": 2}, "path": str(media / "missing_tv_dir"), "tags": [],
+            }]
+            son_ds.tags.return_value = {}
+            for bad_id in (True, None, 0, "bad"):
+                seerr_ds = _FakeSeerr(configured=True)
+                ds_neg = run_deletion_sync_task(
+                    radarr=mock.Mock(configured=False), sonarr=son_ds, media_dir=str(media),
+                    protected_tags=frozenset(), active_terms=set(), retention_delete_enabled=True,
+                    mount_ok=True, apply_actions=True, seerr=seerr_ds,
+                    seerr_requests=[{
+                        "id": bad_id, "type": "tv", "status": 2,
+                        "media": {"id": 900, "tmdbId": 99001, "tvdbId": 88001, "status": 5},
+                        "seasons": [{"seasonNumber": 1}],
+                    }],
+                    sync_seerr_requests=True, missing_tracker=None,
+                )
+                self.assertEqual(len(ds_neg["proposals"]), 1)
+                self.assertFalse(ds_neg["ok"])
+                self.assertTrue(ds_neg["blocked"])
+                self.assertTrue(ds_neg["dry_run"])
+                self.assertEqual(ds_neg["reason"], "seerr_id_conflict")
+                self.assertEqual(ds_neg["request_proposals"], [])
+                son_ds.delete_item.assert_not_called()
+                self.assertEqual(seerr_ds.deleted_reqs, [])
+
+            # Unrelated TV request with malformed req.id does NOT block missing_tv_dir
+            ds_iso = run_deletion_sync_task(
+                radarr=mock.Mock(configured=False), sonarr=son_ds, media_dir=str(media),
+                protected_tags=frozenset(), active_terms=set(), retention_delete_enabled=True,
+                mount_ok=True, apply_actions=False, seerr=_FakeSeerr(configured=True),
+                seerr_requests=[{
+                    "id": True, "type": "tv", "status": 2,
+                    "media": {"id": 777, "tmdbId": 55555, "tvdbId": 44444, "status": 5},
+                    "seasons": [{"seasonNumber": 1}],
+                }],
+                sync_seerr_requests=True, missing_tracker=None,
+            )
+            self.assertTrue(ds_iso["ok"])
+            self.assertFalse(ds_iso["blocked"])
+            self.assertEqual(len(ds_iso["proposals"]), 1)
+            self.assertEqual(ds_iso["request_proposals"], [])
+
+            # Positive TV deletion_sync fixture
+            ds_pos = run_deletion_sync_task(
+                radarr=mock.Mock(configured=False), sonarr=son_ds, media_dir=str(media),
+                protected_tags=frozenset(), active_terms=set(), retention_delete_enabled=True,
+                mount_ok=True, apply_actions=False, seerr=_FakeSeerr(configured=True),
+                seerr_requests=[{
+                    "id": 12, "type": "tv", "status": 2,
+                    "media": {"id": 900, "tmdbId": 99001, "tvdbId": 88001, "status": 5},
+                    "seasons": [{"seasonNumber": 1}],
+                }],
+                sync_seerr_requests=True, missing_tracker=None,
+            )
+            self.assertTrue(ds_pos["ok"])
+            self.assertFalse(ds_pos["blocked"])
+            self.assertEqual(len(ds_pos["proposals"]), 1)
+            self.assertEqual([p["request_id"] for p in ds_pos["request_proposals"]], [12])
+
+            # 3. APPROVED(2) + media.status=PARTIALLY_AVAILABLE(4) matrix
+            # 3a: S1 requested & unavailable (status=3), S1 missing from media.seasons, or media.seasons absent -> S1 protected, S2 eligible!
+            for partial_media in (
+                {"id": 401, "tmdbId": 99001, "tvdbId": 88001, "status": 4, "seasons": [{"seasonNumber": 1, "status": 3}]},
+                {"id": 402, "tmdbId": 99001, "tvdbId": 88001, "status": 4, "seasons": [{"seasonNumber": 3, "status": 5}]},
+                {"id": 403, "tmdbId": 99001, "tvdbId": 88001, "status": 4},
+            ):
+                son_p = _FakeSonarr(series, eps, efiles)
+                seerr_p = _FakeSeerr(configured=True)
+                r_p = run_auto_retention_task(
+                    radarr=_FakeRadarr([]), sonarr=son_p, jellyfin=_FakeJellyfin(),
+                    maintainerr=_FakeMaint(), seerr=seerr_p, sab=_FakeSab(),
+                    guard=_FakeGuard(), settings=s,
+                    seerr_requests=[{
+                        "id": 44, "type": "tv", "status": 2,
+                        "media": partial_media, "seasons": [{"seasonNumber": 1}],
+                    }],
+                    total_bytes=100, used_bytes=97, active_terms=set(),
+                    guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                )
+                self.assertTrue(r_p["ok"])
+                self.assertEqual(r_p["stats"]["seerr_active_request"], 1)
+                self.assertEqual(son_p.deleted_files, [102])
+                self.assertEqual(seerr_p.deleted_reqs, [])
+
+            # 3b: S1 requested & explicitly AVAILABLE(5) under partial media, S2 unavailable (status=3) -> S1 deleted, S2 untouched!
+            son_p2 = _FakeSonarr(series, eps, efiles)
+            r_p2 = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son_p2, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(configured=True), sab=_FakeSab(),
+                guard=_FakeGuard(), settings=s,
+                seerr_requests=[{
+                    "id": 45, "type": "tv", "status": 2,
+                    "media": {
+                        "id": 405, "tmdbId": 99001, "tvdbId": 88001, "status": 4,
+                        "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 3}],
+                    },
+                    "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}],
+                }],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(r_p2["ok"])
+            self.assertEqual(son_p2.deleted_files, [101])
+
+            # 3c: Empty req.seasons under partial media -> S1 (status=5) eligible, S2 (status=3) protected!
+            son_p3 = _FakeSonarr(series, eps, efiles)
+            r_p3 = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son_p3, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(configured=True), sab=_FakeSab(),
+                guard=_FakeGuard(), settings=s,
+                seerr_requests=[{
+                    "id": 46, "type": "tv", "status": 2,
+                    "media": {
+                        "id": 406, "tmdbId": 99001, "tvdbId": 88001, "status": 4,
+                        "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 3}],
+                    },
+                    "seasons": [],
+                }],
+                total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(r_p3["ok"])
+            self.assertEqual(son_p3.deleted_files, [101])
 
 
 if __name__ == "__main__":

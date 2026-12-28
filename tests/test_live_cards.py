@@ -521,7 +521,7 @@ class TestLiveCards(unittest.TestCase):
 
     def test_mac_discord_regression_fixes_no_dup_de_comma_and_balanced_panorama(self) -> None:
         from toolkit.notify import build_payload
-        from toolkit.sync_cards import normalize_discord_card_style
+        from toolkit.sync_cards import build_event_card, card_to_webhook_payload, normalize_discord_card_style
         from toolkit.sync_live_cards import build_panorama_embed_payload, classify_terminal_card_state
 
         # Style selector validation & safe defaults (never enables webhooks/live cards/posters)
@@ -537,6 +537,17 @@ class TestLiveCards(unittest.TestCase):
         self.assertEqual(cls_cfg.notify_format, "generic")
         self.assertFalse(cls_cfg.live_cards_enabled)
         self.assertTrue(cls_cfg.live_cards_minimize_data)
+
+        # Short 3-KV status card stays balanced on one inline row (<=32 chars each).
+        ev3 = build_event_card(
+            "queue_issue",
+            "Queue Check",
+            ["Item: Sample Archive Movie (2025)", "Classification: stuck_deadman", "Elapsed: 45 min"],
+            severity="warn",
+        )
+        ev3_emb = card_to_webhook_payload(ev3, notify_format="discord", source="media-sync", lang="en")["embeds"][0]
+        self.assertNotIn("description", ev3_emb)
+        self.assertTrue(all(f["inline"] for f in ev3_emb["fields"]))
 
         # Verify ALL 6 Mac Discord fixes in BOTH 'modern' (default) and 'classic' (opt-in)
         for style in ("modern", "classic"):

@@ -123,7 +123,7 @@ def _format_discord_status_embed(
             k, v = line.split(":", 1)
             fk, fv = k.strip()[:48], v.strip()[:256]
             if fk and fv and len(fk) <= 28 and not fk.lower().startswith(("http", "https")):
-                is_short = len(fv) <= 24 and "://" not in fv and "\n" not in fv
+                is_short = len(fv) <= 32 and "://" not in fv and "\n" not in fv
                 fields.append({"name": fk, "value": fv, "inline": is_short})
                 continue
         narrative.append(line)

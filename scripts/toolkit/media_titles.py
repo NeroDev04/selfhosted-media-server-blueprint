@@ -14,7 +14,8 @@ RE_NON_ALPHANUM = re.compile(r"[^\w\s]")
 RE_WHITESPACE = re.compile(r"\s+")
 RE_TAG_PATTERN = re.compile(
     r"[\s._\-]+(?:\(?(?:19\d\d|20\d\d)\)?|[Ss]\d{1,2}(?:[Ee]\d{1,2})?|[Ee]\d{1,2}|"
-    r"2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|hevc|h265|x265|h264|x264)[\s._\-]?",
+    r"2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|hevc|h265|x265|h264|x264|"
+    r"web[\-_]?dl|webrip|bluray|bdrip|dvdrip|hdtv|german|dl|repack)(?=[\s._\-]|$)",
     re.IGNORECASE,
 )
 RE_WORDS_AND_DIGITS = re.compile(r"\b[a-zA-Z0-9]+\b")

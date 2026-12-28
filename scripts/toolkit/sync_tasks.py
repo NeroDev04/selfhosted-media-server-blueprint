@@ -330,6 +330,15 @@ def _movie_folder_matches_imported(movie: dict[str, Any], folder_name: str) -> b
     """Match a completed movie folder against an imported Radarr movie (sequel/year-safe)."""
     if not movie.get("hasFile"):
         return False
+    raw_year = movie.get("year")
+    movie_year = ""
+    if isinstance(raw_year, int) and not isinstance(raw_year, bool) and 1900 <= raw_year <= 2099:
+        movie_year = str(raw_year)
+    elif isinstance(raw_year, str) and re.fullmatch(r"(?:19|20)\d\d", raw_year.strip()):
+        movie_year = raw_year.strip()
+    folder_years = set(RE_YEAR_TOKEN.findall(folder_name))
+    if movie_year and folder_years and movie_year not in folder_years:
+        return False
     aliases = series_aliases(movie)
     if any(matches_title(alias, folder_name) for alias in aliases):
         return True
@@ -337,10 +346,6 @@ def _movie_folder_matches_imported(movie: dict[str, Any], folder_name: str) -> b
     if not canon:
         return False
     folder_words = set(canon.split())
-    movie_year = str(movie.get("year") or "")
-    folder_years = set(RE_YEAR_TOKEN.findall(folder_name))
-    if movie_year and folder_years and movie_year not in folder_years:
-        return False
     folder_nums = extract_title_number_tokens(canon)
     for alias in aliases:
         alias_canon = normalize_title(extract_canonical_title(alias))

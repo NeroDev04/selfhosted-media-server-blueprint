@@ -41,6 +41,7 @@ from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
 from toolkit.scan_guard import default_scan_guard_state, evaluate_scan_guard  # noqa: E402
+from toolkit.sync_first_import_scan import default_first_import_scan_state, run_first_import_scan_task  # noqa: E402
 from toolkit.sync_access import run_access_sync_task  # noqa: E402
 from toolkit.sync_collections import run_collection_sync_task  # noqa: E402
 from toolkit.sync_cards import (  # noqa: E402
@@ -259,6 +260,7 @@ class MediaSyncRuntime:
         self._throttle_tier = TIER_UNLIMITED
         self._storage_stage = 0
         self._scan_guard_state: dict[str, Any] = default_scan_guard_state()
+        self._first_import_scan_state: dict[str, Any] = default_first_import_scan_state()
         self._consistency_cadence = _Cadence(settings.consistency_cadence_sec)
         self._retention_cadence = _Cadence(settings.retention_cadence_sec)
         self._load_state()
@@ -304,6 +306,8 @@ class MediaSyncRuntime:
         self._throttle_tier = int(raw.get("throttle_tier", TIER_UNLIMITED) or TIER_UNLIMITED)
         if isinstance(raw.get("scan_guard"), dict):
             self._scan_guard_state = dict(raw["scan_guard"])
+        if isinstance(raw.get("first_import_scan"), dict):
+            self._first_import_scan_state = dict(raw["first_import_scan"])
 
     def _state_dir_safe_to_write(self) -> bool:
         """Never create directories inside an unmounted/missing DATA_ROOT during a storage outage."""
@@ -341,6 +345,7 @@ class MediaSyncRuntime:
             "storage_stage": self._storage_stage,
             "throttle_tier": self._throttle_tier,
             "scan_guard": self._scan_guard_state,
+            "first_import_scan": self._first_import_scan_state,
         }
         return self.store.save(self.s.state_file, data, force=force)
 
@@ -621,6 +626,60 @@ class MediaSyncRuntime:
                         summary["access_audit"] = audit_user_access(users, excluded_usernames=self.s.service_usernames)
                 except Exception as exc:
                     summary["errors"].append(f"jellyfin_audit: {type(exc).__name__}")
+
+            if self.s.enable_first_import_scan and not sg_blocked and m_ok and self.jellyfin.configured and (self.radarr.configured or self.sonarr.configured):
+                try:
+                    media_root_norm = self.s.media_dir.rstrip("/")
+
+                    def _local_media_file_ok(container_path: str) -> bool:
+                        if not container_path or "\x00" in container_path or "\\" in container_path:
+                            return False
+                        candidate = ""
+                        if media_root_norm and container_path.startswith(media_root_norm + "/"):
+                            candidate = container_path
+                        elif container_path.startswith("/data/media/") and media_root_norm and os.path.isdir(media_root_norm):
+                            candidate = os.path.join(media_root_norm, container_path[len("/data/media/"):])
+                        else:
+                            return False
+                        try:
+                            return os.path.isfile(candidate) and not os.path.islink(candidate) and os.path.getsize(candidate) > 0
+                        except OSError:
+                            return False
+
+                    fis_res = run_first_import_scan_task(
+                        jellyfin=self.jellyfin,
+                        radarr=self.radarr,
+                        sonarr=self.sonarr,
+                        state=self._first_import_scan_state,
+                        enabled=self.s.enable_first_import_scan,
+                        mount_ok=m_ok,
+                        scan_guard_blocked=sg_blocked,
+                        apply_actions=self.apply_mode,
+                        file_exists_fn=_local_media_file_ok,
+                        persist_fn=lambda: self._save_state(force=True),
+                        now=now,
+                    )
+                    summary["tasks"]["first_import_scan"] = fis_res
+                    fis_status = str(fis_res.get("status") or "")
+                    if fis_status == "refresh_failed" or any(
+                        isinstance(sk, dict) and sk.get("reason") in ("backoff", "exhausted")
+                        for sk in (fis_res.get("skipped") or [])
+                    ):
+                        for w_msg in fis_res.get("warnings") or []:
+                            ev = self._emit_card(
+                                f"first_import_scan:{w_msg}",
+                                build_event_card(
+                                    "first_import_scan",
+                                    "Jellyfin first-import scan warning",
+                                    [w_msg],
+                                    severity="warn",
+                                ),
+                                now=now,
+                            )
+                            if ev:
+                                summary["events"].append(ev)
+                except Exception as exc:
+                    summary["errors"].append(f"first_import_scan: {type(exc).__name__}")
 
         # 6. Storage retention safeguard planner (fail-closed, proposal-only by default!)
         if sg_blocked:

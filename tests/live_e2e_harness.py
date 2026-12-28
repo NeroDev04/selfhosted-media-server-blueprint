@@ -906,7 +906,7 @@ def main() -> int:
         if synth_movie_file.is_file():
             orig_movie_bytes = synth_movie_file.read_bytes()
             qs_vf = urllib.parse.urlencode(
-                {"name": "Movies", "collectionType": "movies", "paths": "/data/media/movies", "refreshLibrary": "true"}
+                {"name": "Movies", "collectionType": "movies", "paths": "/data/media/movies", "refreshLibrary": "false"}
             )
             st_vf, _ = _http_req(
                 "POST",
@@ -920,7 +920,58 @@ def main() -> int:
             vf_list = json.loads(body_vf_get)
             mv_libs = [x for x in vf_list if isinstance(x, dict) and str(x.get("CollectionType") or "").lower() == "movies"]
             assert mv_libs and (mv_libs[0].get("LibraryOptions") or {}).get("EnableRealtimeMonitor") is True, mv_libs
+            mv_lib_id = str(mv_libs[0].get("ItemId") or mv_libs[0].get("Id") or "")
+            assert mv_lib_id, mv_libs[0]
             print("JELLYFIN_LIVE_REALTIME_MONITOR_ENABLED_OK")
+
+            # Exercise real empty -> first-import indexing via sync_first_import_scan (NO manual POST /Library/Refresh!)
+            assert jf_client.library_item_count(mv_lib_id, item_types="Movie") == 0, "Expected empty Movies library before first-import scan"
+            from toolkit.sync_first_import_scan import default_first_import_scan_state, run_first_import_scan_task  # noqa: PLC0415
+
+            class _SynthRadarrForFirstImport:
+                configured = True
+
+                def library(self, _path: str) -> list[dict[str, object]]:
+                    return [
+                        {
+                            "id": 1,
+                            "title": "Synthetic Demo",
+                            "path": "/data/media/movies/Synthetic Demo (2025)",
+                            "hasFile": True,
+                            "movieFile": {
+                                "path": "/data/media/movies/Synthetic Demo (2025)/Synthetic Demo (2025).mp4",
+                                "size": len(orig_movie_bytes),
+                            },
+                        }
+                    ]
+
+            fis_state = default_first_import_scan_state()
+            fis_dry = run_first_import_scan_task(
+                jellyfin=jf_client,
+                radarr=_SynthRadarrForFirstImport(),
+                sonarr=None,
+                state=fis_state,
+                enabled=True,
+                mount_ok=True,
+                scan_guard_blocked=False,
+                apply_actions=False,
+                file_exists_fn=lambda p: p.endswith("Synthetic Demo (2025).mp4"),
+            )
+            assert fis_dry["status"] == "planned" and fis_dry["refreshed"] is False, fis_dry
+            assert fis_dry["planned_libraries"] == ["Movies"], fis_dry
+
+            fis_run = run_first_import_scan_task(
+                jellyfin=jf_client,
+                radarr=_SynthRadarrForFirstImport(),
+                sonarr=None,
+                state=fis_state,
+                enabled=True,
+                mount_ok=True,
+                scan_guard_blocked=False,
+                apply_actions=True,
+                file_exists_fn=lambda p: p.endswith("Synthetic Demo (2025).mp4"),
+            )
+            assert fis_run["status"] == "triggered" and fis_run["refreshed"] is True, fis_run
             movies_found = []
             for _ in range(30):
                 st_m, body_m = _http_req(
@@ -931,7 +982,20 @@ def main() -> int:
                     if movies_found:
                         break
                 time.sleep(2.0)
-            assert movies_found, "Jellyfin 12 did not index synthetic movie fixture"
+            assert movies_found, "Jellyfin 12 did not index synthetic movie fixture via first_import_scan"
+            fis_verify = run_first_import_scan_task(
+                jellyfin=jf_client,
+                radarr=_SynthRadarrForFirstImport(),
+                sonarr=None,
+                state=fis_state,
+                enabled=True,
+                mount_ok=True,
+                scan_guard_blocked=False,
+                apply_actions=True,
+                file_exists_fn=lambda p: p.endswith("Synthetic Demo (2025).mp4"),
+            )
+            assert fis_verify["status"] == "verified" and fis_verify["refreshed"] is False, fis_verify
+            print("JELLYFIN_LIVE_FIRST_IMPORT_SCAN_OK (0->1 via module path, 2nd run verified/0 refresh)")
             movie_id = str(movies_found[0]["Id"])
 
             def _wait_jf_scan_idle(timeout_sec: float = 30.0) -> list[str]:

@@ -232,6 +232,13 @@ def _print_doctor_report(report: dict[str, Any], *, schema: dict[str, Any] | Non
                 )
                 b_name = "ok" if mon is True else ("warn" if (lib.get("relevant") and mon is not True) else "info")
                 print(f"  {i18n.badge(b_name, lang)} {lib['name']} ({lib['collection_type']}): {mon_lbl}")
+    fis = report.get("first_import_scan") or {}
+    if fis.get("libraries"):
+        print(i18n.t("doctor_fis_title", lang))
+        for ent in fis["libraries"]:
+            st_f = str(ent.get("status") or "idle")
+            b_name = "ok" if st_f == "verified" else ("warn" if st_f in ("backoff", "exhausted", "pending_verify") else "info")
+            print(f"  {i18n.badge(b_name, lang)} {ent['library_name']} ({ent['collection_type']}): {st_f} (gen={ent['generation']}, attempts={ent['attempts']})")
     if report.get("warnings"):
         print(i18n.t("plan_warnings", lang))
         for w in report["warnings"]:

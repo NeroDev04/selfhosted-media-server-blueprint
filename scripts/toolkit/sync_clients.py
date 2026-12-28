@@ -226,6 +226,26 @@ class JellyfinApiClient(_BaseClient):
             return data["Items"]
         return None
 
+    def library_item_count(self, parent_id: str, *, item_types: str, timeout: float = 6.0) -> Optional[int]:
+        """Return TotalRecordCount strictly scoped to one Jellyfin library (fail-closed)."""
+        pid = str(parent_id or "").strip()
+        if not pid:
+            return None
+        qs = urllib.parse.urlencode(
+            {
+                "ParentId": pid,
+                "Recursive": "true",
+                "IncludeItemTypes": item_types,
+                "Limit": "1",
+            }
+        )
+        data = self._get(f"/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict):
+            total = data.get("TotalRecordCount")
+            if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+                return total
+        return None
+
     def virtual_folders(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
         """Return configured Jellyfin libraries via GET /Library/VirtualFolders (fail-closed)."""
         data = self._get("/Library/VirtualFolders", headers=self._headers(), timeout=timeout)

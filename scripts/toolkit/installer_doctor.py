@@ -26,6 +26,7 @@ from typing import Any
 import healthcheck
 from toolkit import installer_core as ic
 from toolkit.scan_guard import summarize_scan_guard_for_doctor
+from toolkit.sync_first_import_scan import summarize_first_import_scan_for_doctor
 from toolkit.sync_clients import summarize_library_realtime_monitoring
 from toolkit.http_client import HttpClient, sanitize_text
 
@@ -564,7 +565,7 @@ def run_doctor(
                     f"Unable to read Jellyfin libraries via GET /Library/VirtualFolders ({vf_detail}); ensure Jellyfin uses Authorization: MediaBrowser Token authentication."
                 )
 
-    # Read-only inspection of persisted media-sync scan_guard state (no secrets, symlink-safe)
+    # Read-only inspection of persisted media-sync scan_guard & first_import_scan state (no secrets, symlink-safe)
     scan_guard_summary: dict[str, Any] = {
         "active": False,
         "status": "inactive",
@@ -573,6 +574,14 @@ def run_doctor(
         "jellyfin_refresh_paused": False,
         "manual_confirm_required": False,
         "last_errors": [],
+    }
+    first_import_scan_summary: dict[str, Any] = {
+        "status": "inactive",
+        "pending_count": 0,
+        "backoff_count": 0,
+        "exhausted_count": 0,
+        "verified_count": 0,
+        "libraries": [],
     }
     ms_state_raw = (env_map.get("MEDIA_SYNC_STATE_FILE") or "").strip()
     if not ms_state_raw and data_dir:
@@ -587,8 +596,18 @@ def run_doctor(
                     ms_obj = json.loads(ms_path.read_text(encoding="utf-8"))
                     if isinstance(ms_obj, dict) and isinstance(ms_obj.get("scan_guard"), dict):
                         scan_guard_summary = summarize_scan_guard_for_doctor(ms_obj["scan_guard"])
+                    if isinstance(ms_obj, dict) and isinstance(ms_obj.get("first_import_scan"), dict):
+                        first_import_scan_summary = summarize_first_import_scan_for_doctor(ms_obj["first_import_scan"])
             except (OSError, json.JSONDecodeError, ValueError):
                 warnings.append("Unable to read media-sync scan_guard state (check permissions/JSON).")
+    if first_import_scan_summary["status"] == "exhausted":
+        warnings.append(
+            "Jellyfin first-import library scan exhausted retries on one or more empty libraries; inspect paths/permissions or run a manual scan."
+        )
+    elif first_import_scan_summary["status"] == "backoff":
+        warnings.append(
+            "Jellyfin first-import library scan is in retry backoff on one or more empty libraries."
+        )
     if scan_guard_summary["status"] == "outage":
         issues.append("Storage-outage scan guard is ACTIVE (outage) — scans, refreshes, imports, and deletions are paused.")
         if install_state == "healthy":
@@ -657,6 +676,7 @@ def run_doctor(
         "compose_command_display": " ".join(prefix_cmd),
         "recovery": recovery_summary,
         "scan_guard": scan_guard_summary,
+        "first_import_scan": first_import_scan_summary,
         "jellyfin_libraries": jellyfin_libraries,
         "prerequisites": prereqs,
         "healthcheck": hc_result,

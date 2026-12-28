@@ -131,6 +131,7 @@ UI_STRINGS_EN: dict[str, str] = {
     "doctor_jf_rt_on": "EnableRealtimeMonitor=true",
     "doctor_jf_rt_off": "EnableRealtimeMonitor=false (local drives: enable; NFS/SMB: manual/12h fallback)",
     "doctor_jf_rt_unknown": "EnableRealtimeMonitor=unknown",
+    "doctor_fis_title": "\nJellyfin first-import library scan state (read-only):",
     "doctor_issues_title": "\nIssues:",
     "doctor_next_steps_title": "\nSafe manual next steps:",
     "doctor_port_note": "\nNote: Own running services occupying their configured ports are expected and never reported as conflicts.",

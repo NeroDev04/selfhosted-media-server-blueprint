@@ -438,17 +438,21 @@ def build_live_embed_payload(
     fields: list[dict[str, Any]] = []
 
     if use_banner:
-        # Composite cinema banner carries poster, backdrop, eyebrow, title, quality pills, status dot & bar.
-        meta_parts: list[str] = []
+        # Static hero PNG carries backdrop, poster, eyebrow, title/season, and quality pills.
+        # Dynamic stage, progress bar, percentage, size, ETA, and detail stay native Discord Markdown.
+        bar = render_progress_bar(pct, length=_PROGRESS_BAR_LEN, style="slim")
         if stage_key == "unknown":
-            meta_parts.append(f"**{pct_txt}** ({lbl_last})")
-        elif not (stage_key == "failed" and pct <= 0.0):
-            meta_parts.append(f"**{pct_txt}**")
+            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}** ({lbl_last})"]
+        elif stage_key == "failed" and pct <= 0.0:
+            desc_lines = [f"**{stage_display}**"]
+        else:
+            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}**"]
+
+        meta_parts: list[str] = []
         if size_mb > 0:
             meta_parts.append(format_size_mb(size_mb, lang=eff_lang))
         if eta:
             meta_parts.append(f"ETA {sanitize_text(eta)[:24]}")
-        desc_lines: list[str] = []
         if meta_parts:
             desc_lines.append("  ·  ".join(meta_parts))
         if clean_detail:
@@ -459,10 +463,9 @@ def build_live_embed_payload(
         embed: dict[str, Any] = {
             "color": palette.get(stage_key, palette["unknown"]),
             "image": {"url": f"attachment://{BANNER_FILENAME}"},
+            "description": "\n".join(desc_lines)[:3800],
             "footer": {"text": footer_text[:100]},
         }
-        if desc_lines:
-            embed["description"] = "\n".join(desc_lines)[:3800]
     elif style == "modern":
         glyph = _STAGE_GLYPHS.get(stage_key, "●")
         eyebrows = _STAGE_EYEBROWS.get(eff_lang, _STAGE_EYEBROWS["en"])
@@ -1070,8 +1073,6 @@ class LiveCardManager:
                 )
                 b_fp = banner_static_fingerprint(
                     title=item_title,
-                    stage=stage,
-                    progress_pct=item_pct,
                     quality=item_quality,
                     media_type=item_mtype,
                     lang=self.lang,
@@ -1108,8 +1109,6 @@ class LiveCardManager:
                     hero_png = (
                         render_media_banner(
                             title=item_title,
-                            stage=stage,
-                            progress_pct=item_pct,
                             quality=item_quality,
                             media_type=item_mtype,
                             lang=self.lang,
@@ -1177,8 +1176,6 @@ class LiveCardManager:
                 if use_banner and not keep_hero:
                     hero_png = render_media_banner(
                         title=item_title,
-                        stage=stage,
-                        progress_pct=item_pct,
                         quality=item_quality,
                         media_type=item_mtype,
                         lang=self.lang,
@@ -1267,18 +1264,33 @@ class LiveCardManager:
             term_title = str(entry.get("title") or key)
             term_quality = str(entry.get("quality") or "")
             term_mtype = str(entry.get("media_type") or "")
-            term_hero = (
-                render_media_banner(
+            term_bfp = (
+                banner_static_fingerprint(
                     title=term_title,
-                    stage=term_stage,
-                    progress_pct=term_pct,
                     quality=term_quality,
                     media_type=term_mtype,
                     lang=self.lang,
                 )
-                if (apply_actions and self.banners_enabled)
+                if self.banners_enabled
+                else ""
+            )
+            term_keep_hero = bool(
+                apply_actions
+                and self.banners_enabled
+                and entry.get("has_banner")
+                and bool(entry.get("banner_fp"))
+            )
+            term_hero = (
+                render_media_banner(
+                    title=term_title,
+                    quality=term_quality,
+                    media_type=term_mtype,
+                    lang=self.lang,
+                )
+                if (apply_actions and self.banners_enabled and not term_keep_hero)
                 else None
             )
+            term_has_banner = bool(term_hero or term_keep_hero)
             final_payload = build_live_embed_payload(
                 title=term_title,
                 stage=term_stage,
@@ -1287,7 +1299,7 @@ class LiveCardManager:
                 source=self.source,
                 lang=self.lang,
                 card_style=self.card_style,
-                has_banner=bool(term_hero),
+                has_banner=term_has_banner,
             )
             op_name = "complete" if term_key == "completed" else term_key
             summary["actions"].append({"key": key, "op": op_name, "stage": term_stage})
@@ -1297,26 +1309,16 @@ class LiveCardManager:
                     final_payload,
                     image_bytes=term_hero,
                     image_alt=self._banner_alt(term_title, term_stage, term_pct, term_quality) if term_hero else "",
-                    clear_attachments=(not bool(term_hero) and bool(entry.get("has_banner"))),
+                    keep_hero=term_keep_hero,
+                    clear_attachments=(not term_has_banner and bool(entry.get("has_banner"))),
                 )
                 if ok:
-                    term_bfp = (
-                        banner_static_fingerprint(
-                            title=term_title,
-                            stage=term_stage,
-                            progress_pct=term_pct,
-                            quality=term_quality,
-                            media_type=term_mtype,
-                            lang=self.lang,
-                        )
-                        if term_hero
-                        else ""
-                    )
+                    saved_bfp = str(entry.get("banner_fp") or "") if term_keep_hero else (term_bfp if term_hero else "")
                     entry.update(
                         {
-                            "fingerprint": _payload_fingerprint({**final_payload, "_bfp": term_bfp}) if term_hero else _payload_fingerprint(final_payload),
-                            "banner_fp": term_bfp,
-                            "has_banner": bool(term_hero),
+                            "fingerprint": _payload_fingerprint({**final_payload, "_bfp": saved_bfp}) if term_has_banner else _payload_fingerprint(final_payload),
+                            "banner_fp": saved_bfp,
+                            "has_banner": term_has_banner,
                             "stage": term_key,
                             "last_pct": term_pct,
                             "updated_at": now,

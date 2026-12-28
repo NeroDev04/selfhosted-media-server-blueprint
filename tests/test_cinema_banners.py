@@ -60,18 +60,16 @@ class TestCinemaBanners(unittest.TestCase):
         backdrop = _synth_png(1280, 720, (16, 48, 72))
 
         for lang in ("en", "de"):
-            for stage, pct, q, use_art in [
-                ("Downloading", 64.0, "1080p / HEVC", True),
-                ("Importing", 100.0, "1080p / H.264", True),
-                ("Completed", 100.0, "2160p / HDR / HEVC", False),
-                ("Failed", 0.0, "", False),
-                ("Unknown", 42.0, "720p", False),
+            for stage, q, use_art in [
+                ("Downloading", "1080p / HEVC", True),
+                ("Importing", "1080p / H.264", True),
+                ("Completed", "2160p / HDR / HEVC", False),
+                ("Failed", "", False),
+                ("Unknown", "720p", False),
             ]:
                 with self.subTest(lang=lang, stage=stage, art=use_art):
                     raw = render_media_banner(
                         title="Alpine Archive S01E03" if stage == "Importing" else "The Remarkably Extended Synthetic Documentary Series About Historical Navigation (2025)",
-                        stage=stage,
-                        progress_pct=pct,
                         quality=q,
                         media_type="tv" if stage == "Importing" else "movie",
                         lang=lang,
@@ -99,8 +97,6 @@ class TestCinemaBanners(unittest.TestCase):
         # Invalid/corrupt artwork bytes safely fall back to ambient glow banner
         fb_raw = render_media_banner(
             title="Fallback Test",
-            stage="Downloading",
-            progress_pct=25.0,
             poster_bytes=b"not-a-valid-image",
             backdrop_bytes=b"<html>oops</html>",
         )
@@ -133,7 +129,7 @@ class TestCinemaBanners(unittest.TestCase):
             poster = _synth_png(300, 450, (30, 88, 120))
             backdrop = _synth_png(1280, 720, (18, 40, 72))
 
-            # 1. Modern mode: POST multipart hero.png -> PATCH keep_hero (no re-upload) -> PATCH new banner on stage change
+            # 1. Modern mode: POST static hero.png once -> progress/ETA/stage PATCHes reuse attachment via keep_hero=True!
             mgr = LiveCardManager(
                 DiscordLiveTransport(url, allow_loopback_http=True),
                 min_edit_sec=10.0,
@@ -164,31 +160,46 @@ class TestCinemaBanners(unittest.TestCase):
             self.assertEqual(pj["embeds"][0]["image"]["url"], f"attachment://{BANNER_FILENAME}")
             self.assertNotIn("thumbnail", pj["embeds"][0])
             self.assertNotIn("author", pj["embeds"][0])
+            # Dynamic stage, native slim progress bar, %, size, ETA stay in Discord Markdown!
+            self.assertIn("Download läuft", pj["embeds"][0]["description"])
+            self.assertIn("▰", pj["embeds"][0]["description"])
+            self.assertIn("64 %", pj["embeds"][0]["description"])
             self.assertIn("2,00 GiB", pj["embeds"][0]["description"])
             self.assertEqual(pj["attachments"][0]["filename"], BANNER_FILENAME)
             self.assertIn("Example Documentary", pj["attachments"][0]["description"])
 
-            # Edit only ETA (same static banner fingerprint) -> keep_hero JSON PATCH (NO new multipart upload!)
-            item1_eta = {**item1, "eta": "0:09:15"}
-            r2 = mgr.sync([item1_eta], now=120.0, apply_actions=True)
+            # Pure progress + ETA edit -> keep_hero JSON PATCH (ZERO PNG re-render / re-upload!)
+            item1_prog = {**item1, "progress_pct": 82.0, "eta": "0:06:15"}
+            with mock.patch("toolkit.sync_live_cards.render_media_banner") as render_spy:
+                r2 = mgr.sync([item1_prog], now=120.0, apply_actions=True)
+                self.assertEqual(render_spy.call_count, 0)
             self.assertEqual(r2["actions"][0]["op"], "edit")
             self.assertEqual(len(state.multipart_calls), 1)
             self.assertEqual(state.calls[-1][0], "PATCH")
             self.assertEqual(state.calls[-1][2]["embeds"][0]["image"]["url"], f"attachment://{BANNER_FILENAME}")
-            self.assertIn("0:09:15", state.calls[-1][2]["embeds"][0]["description"])
+            self.assertIn("82 %", state.calls[-1][2]["embeds"][0]["description"])
+            self.assertIn("0:06:15", state.calls[-1][2]["embeds"][0]["description"])
 
-            # Stage change Downloading -> Importing -> fresh multipart PATCH with new hero.png
-            item1_imp = {**item1_eta, "stage": "Importing", "progress_pct": 100.0}
-            r3 = mgr.sync([item1_imp], now=135.0, apply_actions=True)
+            # Stage change Downloading -> Importing -> STILL keep_hero JSON PATCH (static banner unchanged!)
+            item1_imp = {**item1_prog, "stage": "Importing", "progress_pct": 100.0}
+            with mock.patch("toolkit.sync_live_cards.render_media_banner") as render_spy:
+                r3 = mgr.sync([item1_imp], now=135.0, apply_actions=True)
+                self.assertEqual(render_spy.call_count, 0)
             self.assertEqual(r3["actions"][0]["op"], "edit")
+            self.assertEqual(len(state.multipart_calls), 1)
+            self.assertIn("Import läuft", state.calls[-1][2]["embeds"][0]["description"])
+
+            # Static metadata change (quality 1080p -> 2160p) -> fresh multipart PATCH replaces hero.png!
+            item1_4k = {**item1_imp, "quality": "2160p / HDR / HEVC"}
+            r3b = mgr.sync([item1_4k], now=150.0, apply_actions=True)
+            self.assertEqual(r3b["actions"][0]["op"], "edit")
             self.assertEqual(len(state.multipart_calls), 2)
             self.assertEqual(state.multipart_calls[1][0], "PATCH")
-            self.assertIn("Import läuft", state.multipart_calls[1][2]["attachments"][0]["description"])
 
             # HTTP 400 on multipart -> graceful single fallback to text-only JSON with attachments: []
             state.return_400_on_multipart_once = True
-            item1_done = {**item1_imp, "stage": "Completed", "progress_pct": 100.0}
-            r4 = mgr.sync([item1_done], now=150.0, apply_actions=True)
+            item1_dv = {**item1_4k, "quality": "2160p / Dolby Vision / HEVC"}
+            r4 = mgr.sync([item1_dv], now=190.0, apply_actions=True)
             self.assertTrue(r4["ok"])
             fb_call = state.calls[-1]
             self.assertEqual(fb_call[0], "PATCH")

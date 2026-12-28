@@ -125,7 +125,7 @@ jobs:
           docker run "${HARDEN[@]}" media-sync-ci:banners python -c '
           from toolkit.sync_banners import banners_available, render_media_banner, render_status_banner
           assert banners_available()
-          m = render_media_banner(title="Example Documentary (2025)", stage="Downloading", progress_pct=64, quality="1080p / HEVC", lang="de")
+          m = render_media_banner(title="Example Documentary (2025)", quality="1080p / HEVC", lang="de")
           s = render_status_banner(eyebrow="SYSTEM STATUS", title="Radarr Import Failed", subtitle="Check local queue", severity="error", lang="en")
           assert m and m[:8] == b"\x89PNG\r\n\x1a\n" and len(m) > 2000
           assert s and s[:8] == b"\x89PNG\r\n\x1a\n" and len(s) > 1000

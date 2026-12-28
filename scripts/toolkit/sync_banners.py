@@ -104,18 +104,6 @@ _BANNER_ACCENTS: dict[str, str] = {
     "error": "#f05264",
 }
 
-_BAR_GRADIENTS: dict[str, tuple[str, str]] = {
-    "downloading": ("#22c5dc", "#38bdf8"),
-    "importing": ("#818cf8", "#a78bfa"),
-    "indexing": ("#f59e0b", "#f5c451"),
-    "completed": ("#10b981", "#25c58c"),
-    "paused": ("#f59e0b", "#f89544"),
-    "failed": ("#e11d48", "#f05264"),
-    "unknown": ("#64748b", "#8292a8"),
-    "queued": ("#64748b", "#8292a8"),
-    "pending": ("#64748b", "#8292a8"),
-}
-
 
 def banners_available() -> bool:
     """Return True when the optional Pillow dependency can be imported."""
@@ -539,27 +527,6 @@ def _draw_pill(
     return pw
 
 
-def _gradient_bar(size: tuple[int, int], c_left: str, c_right: str, radius: int):
-    from PIL import Image
-
-    w, h = max(1, size[0]), max(1, size[1])
-    grad = Image.new("RGBA", (w, 1))
-    px = grad.load()
-    r1, g1, b1 = _hex_rgb(c_left)
-    r2, g2, b2 = _hex_rgb(c_right)
-    for x in range(w):
-        t = x / max(1, w - 1)
-        px[x, 0] = (
-            int(r1 + (r2 - r1) * t),
-            int(g1 + (g2 - g1) * t),
-            int(b1 + (b2 - b1) * t),
-            255,
-        )
-    bar = grad.resize((w, h), Image.Resampling.BILINEAR)
-    bar.putalpha(_rounded_mask((w, h), radius))
-    return bar
-
-
 def _quality_pills(quality: str) -> list[str]:
     if not quality:
         return []
@@ -570,15 +537,18 @@ def _quality_pills(quality: str) -> list[str]:
 def banner_static_fingerprint(
     *,
     title: str,
-    stage: str,
-    progress_pct: float = 0.0,
     quality: str = "",
     media_type: str = "",
     lang: str = "en",
     poster_bytes: Optional[bytes] = None,
     backdrop_bytes: Optional[bytes] = None,
 ) -> str:
-    """Stable SHA-256 fingerprint for skipping redundant hero PNG re-uploads on PATCH."""
+    """Stable SHA-256 of ONLY static hero banner metadata (matches original ``banner_fingerprint``).
+
+    Dynamic download progress, stage, ETA, speed, and storage stay native Discord
+    embed Markdown so pure progress PATCHes reuse ``attachment://hero.png`` via
+    ``keep_hero=True`` without re-rendering or re-uploading PNG bytes.
+    """
     p_hash = hashlib.sha256(poster_bytes).hexdigest()[:16] if poster_bytes else ""
     b_hash = hashlib.sha256(backdrop_bytes).hexdigest()[:16] if backdrop_bytes else ""
     data = json.dumps(
@@ -586,8 +556,6 @@ def banner_static_fingerprint(
             MEDIA_BANNER_SIZE,
             BANNER_FILENAME,
             _clean_plain(title),
-            stage.strip().lower(),
-            int(round(max(0.0, min(100.0, float(progress_pct))))),
             _quality_pills(quality),
             media_type.strip().lower(),
             lang if lang in ("en", "de") else "en",
@@ -602,8 +570,6 @@ def banner_static_fingerprint(
 def render_media_banner(
     *,
     title: str,
-    stage: str,
-    progress_pct: float = 0.0,
     quality: str = "",
     media_type: str = "",
     lang: str = "en",
@@ -611,14 +577,21 @@ def render_media_banner(
     poster_bytes: Optional[bytes] = None,
     backdrop_bytes: Optional[bytes] = None,
 ) -> Optional[bytes]:
-    """Render a 960x268 rounded cinema-hero PNG banner (returns ``None`` if Pillow is absent)."""
+    """Render a static 960x268 rounded cinema-hero PNG banner (strictly static metadata).
+
+    Contains ONLY: darkened backdrop (or ambient glow fallback), left rounded
+    poster with drop shadow/hairline rim, neutral category eyebrow, large title
+    (+ optional season/episode subtitle), and quality pills. Dynamic progress,
+    stage, ETA, speed, and storage remain native Discord embed Markdown.
+    Returns ``None`` when the optional Pillow dependency is unavailable.
+    """
     if not banners_available():
         return None
     from PIL import ImageDraw
 
     eff_lang = lang if lang in ("en", "de") else "en"
-    stage_key = _clean_plain(stage or "downloading").lower()
-    accent = _accent_hex(stage_key, color_int)
+    # Static neutral cinema cyan accent when no backdrop artwork is provided.
+    accent = _accent_hex("downloading", color_int) if color_int is not None else "#38bdf8"
     w, h = MEDIA_BANNER_SIZE
 
     hero = _fit_backdrop(backdrop_bytes)
@@ -636,26 +609,9 @@ def render_media_banner(
 
     cat_key, display_title, season_sub = _parse_title_and_subtitle(title, media_type, eff_lang)
     cat_lbl = _CATEGORY_LABELS[eff_lang][cat_key]
-    status_lbl = _STATUS_PILL_LABELS[eff_lang].get(stage_key, stage_key.upper()[:16])
 
-    # Top-right glowing semantic status pill (never overlaps eyebrow or title).
-    s_fnt = _font(14, True)
-    s_w = _pill_width(status_lbl, s_fnt, dot_color=accent, px=13)
-    _draw_pill(
-        banner,
-        (w - 26 - s_w, 24),
-        status_lbl,
-        s_fnt,
-        _rgba(_tint(accent, 0.25), 220),
-        WHITE_HEX,
-        border_rgba=_rgba(accent, 215),
-        dot_color=accent,
-        px=13,
-        py=6,
-    )
-
-    # Top-left neutral category eyebrow (zero private branding).
-    draw.text((tx, 33), cat_lbl, fill=MUTED_HEX, font=_font(16, True), anchor="lt")
+    # Top-left neutral category eyebrow (zero private branding, zero dynamic status pill).
+    draw.text((tx, 34), cat_lbl, fill=MUTED_HEX, font=_font(16, True), anchor="lt")
 
     # Large hero title (+ optional season/episode subtitle).
     max_tw = w - tx - 28
@@ -664,25 +620,23 @@ def render_media_banner(
         title_fnt = f36
         step_y = 42
     else:
-        title_fnt = _font(32, True)
-        step_y = 38
+        title_fnt = _font(34, True)
+        step_y = 40
     title_lines = _wrap(display_title, title_fnt, max_tw, max_lines=1 if season_sub else 2)
-    ty = 68
+    ty = 64
     for line in title_lines:
         draw.text((tx, ty), line, fill=WHITE_HEX, font=title_fnt, anchor="lt")
         ty += step_y
     if season_sub:
-        draw.text((tx, ty + 4), season_sub, fill=SUB_HEX, font=_font(22, False), anchor="lt")
+        draw.text((tx, ty + 2), season_sub, fill=SUB_HEX, font=_font(22, False), anchor="lt")
 
-    # Bottom row: quality pills (left) and subtle rounded progress track along bottom edge.
-    pct = max(0.0, min(100.0, float(progress_pct)))
-    show_bar = not (stage_key == "failed" and pct <= 0.0)
-    pill_y = h - (74 if show_bar else 64)
+    # Bottom row: static quality pills only (no dynamic progress bar on image).
+    pill_y = h - 64
     qx = tx
-    pill_fnt = _font(16, True)
+    pill_fnt = _font(17, True)
     for lbl in _quality_pills(quality):
         pw = _pill_width(lbl, pill_fnt, px=14)
-        if qx + pw > w - 26:
+        if qx + pw > w - 24:
             break
         qx += (
             _draw_pill(
@@ -694,18 +648,10 @@ def render_media_banner(
                 TEXT_HEX,
                 border_rgba=(148, 163, 184, 95),
                 px=14,
-                py=6,
+                py=7,
             )
             + 10
         )
-
-    if show_bar:
-        bx, by, bw, bh = tx, h - 22, w - tx - 26, 6
-        _draw_aa_rect(banner, (bx, by, bx + bw, by + bh), 3, (30, 41, 59, 230))
-        if pct > 0.0:
-            fill_w = max(8, int(bw * (pct / 100.0)))
-            c0, c1 = _BAR_GRADIENTS.get(stage_key, (accent, accent))
-            banner.alpha_composite(_gradient_bar((fill_w, bh), c0, c1, 3), (bx, by))
 
     banner.putalpha(_rounded_mask(MEDIA_BANNER_SIZE, 14))
     out = BytesIO()

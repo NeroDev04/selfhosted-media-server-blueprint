@@ -104,6 +104,23 @@ def _make_synthetic_poster(seed: int = 0) -> bytes:
     return out.getvalue()
 
 
+def _draw_caption_with_bars(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font) -> None:
+    """Render native Discord caption lines, drawing crisp mini rectangles for ▰/▱ glyphs."""
+    cx = x
+    parts = [p for p in text.split(" ") if p != ""]
+    for i, raw_tok in enumerate(parts):
+        if set(raw_tok) <= {"▰", "▱"} and raw_tok:
+            for ch in raw_tok:
+                col = (56, 189, 248, 255) if ch == "▰" else (78, 80, 88, 255)
+                draw.rounded_rectangle((cx, y + 5, cx + 10, y + 13), radius=2, fill=col)
+                cx += 12
+            cx += 6
+        else:
+            s = raw_tok + (" " if i < len(parts) - 1 else "")
+            draw.text((cx, y), s, fill=(219, 222, 225, 255), font=font, anchor="lt")
+            cx += int(font.getlength(s))
+
+
 def _embed_card(banner_png: bytes, color_int: int, caption: str, footer: str, hint: str = "") -> Image.Image:
     """Wrap a rendered hero PNG inside an authentic dark Discord embed frame."""
     pad = 16
@@ -118,9 +135,10 @@ def _embed_card(banner_png: bytes, color_int: int, caption: str, footer: str, hi
     f_hint_v = _ui_font(14, False)
     f_foot = _ui_font(13, False)
 
+    lines = [ln.replace("**", "").replace("`", "") for ln in caption.splitlines() if ln.strip()]
     extra_h = 0
-    if caption:
-        extra_h += 28
+    if lines:
+        extra_h += 22 * len(lines) + 8
     if hint:
         extra_h += 48
     extra_h += 30  # footer
@@ -135,9 +153,11 @@ def _embed_card(banner_png: bytes, color_int: int, caption: str, footer: str, hi
 
     card.alpha_composite(b_scaled, (pad + 4, pad))
     cy = pad + bh + 10
-    if caption:
-        draw.text((pad + 4, cy), caption, fill=(219, 222, 225, 255), font=f_cap, anchor="lt")
-        cy += 28
+    for ln in lines:
+        _draw_caption_with_bars(draw, pad + 4, cy, ln, f_cap)
+        cy += 22
+    if lines:
+        cy += 8
     if hint:
         draw.text((pad + 4, cy), hint.split(":", 1)[0], fill=(181, 186, 193, 255), font=f_hint_k, anchor="lt")
         draw.text((pad + 4, cy + 18), hint.split(":", 1)[1].strip(), fill=(226, 232, 240, 255), font=f_hint_v, anchor="lt")
@@ -154,8 +174,6 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
             "label": "Film · Download mit Poster & Backdrop" if is_de else "Movie · Downloading with poster & backdrop",
             "png": render_media_banner(
                 title="Example Documentary (2025)",
-                stage="Downloading",
-                progress_pct=64.0,
                 quality="1080p / HEVC",
                 media_type="movie",
                 lang=lang,
@@ -168,8 +186,6 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
             "label": "Serie S01E03 · Import läuft (Poster & Backdrop)" if is_de else "Series S01E03 · Importing (poster & backdrop)",
             "png": render_media_banner(
                 title="Alpine Archive S01E03",
-                stage="Importing",
-                progress_pct=100.0,
                 quality="1080p / H.264",
                 media_type="tv",
                 lang=lang,
@@ -182,8 +198,6 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
             "label": "Langer Titel · Ohne Artwork (Ambient-Fallback)" if is_de else "Long title · No artwork (ambient fallback)",
             "png": render_media_banner(
                 title="The Remarkably Extended Synthetic Documentary Series About Historical Cartography And Oceanic Navigation (2025)",
-                stage="Completed",
-                progress_pct=100.0,
                 quality="2160p / Dolby Vision / HEVC",
                 media_type="movie",
                 lang=lang,
@@ -194,8 +208,6 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
             "label": "Fehler · Import blockiert (Fallback-Banner)" if is_de else "Failed · Import blocked (fallback banner)",
             "png": render_media_banner(
                 title="Signal Drift (2025)",
-                stage="Failed",
-                progress_pct=0.0,
                 quality="1080p / HEVC",
                 media_type="movie",
                 lang=lang,
@@ -206,8 +218,6 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
             "label": "Unbekannt · API nicht erreichbar" if is_de else "Unknown · API unavailable",
             "png": render_media_banner(
                 title="Northern Lights Study (2023)",
-                stage="Unknown",
-                progress_pct=64.0,
                 media_type="movie",
                 lang=lang,
             ),
@@ -230,7 +240,7 @@ def _build_sheet(lang: str, poster_a: bytes, backdrop_a: bytes, poster_b: bytes,
     cards = []
     for c in cases:
         m = c["meta"]
-        cap = (m.get("description") or "").replace("**", "")
+        cap = m.get("description") or ""
         hint = ""
         if m.get("fields"):
             hint = f"{m['fields'][0]['name']}: {m['fields'][0]['value']}"

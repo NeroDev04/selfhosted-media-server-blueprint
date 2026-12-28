@@ -1694,7 +1694,7 @@ def run_deletion_sync_task(
             conflict_found = False
             for req in seerr_requests:
                 rid_norm = parse_positive_id_str(req.get("id"))
-                if not rid_norm or rid_norm in seen_req_ids:
+                if rid_norm and rid_norm in seen_req_ids:
                     continue
                 matched = False
                 for app, _c, _e, it, _t, _d in pending_targets:

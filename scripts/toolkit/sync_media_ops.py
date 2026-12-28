@@ -561,9 +561,18 @@ def match_seerr_request_identity(
     if not t_tmdb_ok or not r_tmdb_ok:
         return "invalid"
 
+    def _validate_matched_ids() -> str:
+        # Never confuse a valid media.id with a missing/invalid request id (e.g. bool/0/negative/text).
+        if not parse_positive_id_str(req.get("id")):
+            return "invalid"
+        rm_id_ok, _rm_id = _inspect_optional_positive_id(rm.get("id"))
+        if not rm_id_ok:
+            return "invalid"
+        return "match"
+
     if expected_type == "movie":
         if t_tmdb and r_tmdb:
-            return "match" if t_tmdb == r_tmdb else "no_match"
+            return _validate_matched_ids() if t_tmdb == r_tmdb else "no_match"
         return "no_match"
 
     t_tvdb_ok, t_tvdb = _inspect_optional_positive_id(target_tvdb)
@@ -580,7 +589,7 @@ def match_seerr_request_identity(
     if tmdb_diff or tvdb_diff:
         return "no_match"
     if tmdb_eq or tvdb_eq:
-        return "match"
+        return _validate_matched_ids()
     return "no_match"
 
 

@@ -724,5 +724,370 @@ class TestPipelineCardRenderingAndBehavior(unittest.TestCase):
             srv.server_close()
 
 
+class TestPipelineRegressionFixes(unittest.TestCase):
+    """Regression suite for fixes (A) backdrop URL, (B) keep_hero before fetch,
+    (C) static banner timestamp sanitization, (D) season-pack overlap dedup,
+    plus real-schema series tvdbId requester & queue.kbpersec verification.
+    """
+
+    @unittest.skipUnless(banners_available(), "Pillow not installed")
+    def test_a_and_b_backdrop_fanart_url_and_keep_hero_skips_artwork_fetch(self) -> None:
+        from toolkit import sync_pipeline_cards as spc
+
+        state = _MockDiscordState()
+        srv, url = _start_mock_discord(state)
+        try:
+            now_ep = 1_798_416_000.0
+            poster_a = _tiny_png_bytes((20, 80, 140), (64, 96))
+            poster_b = _tiny_png_bytes((140, 40, 60), (64, 96))
+            backdrop_a = _tiny_png_bytes((30, 50, 70), (160, 90))
+            fetch_log: list[str] = []
+
+            def _fake_fetch(img_url: str, **_kw):
+                fetch_log.append(img_url)
+                if "poster-b" in img_url:
+                    return poster_b
+                if "poster" in img_url:
+                    return poster_a
+                if "fanart" in img_url:
+                    return backdrop_a
+                return None
+
+            sonarr = _FakeSonarr(
+                series_list=[{"id": 1, "title": "Ridge", "tvdbId": 501, "seasons": [{"seasonNumber": 1, "monitored": True}]}],
+                episodes_by_id={1: [
+                    {"id": 10, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": False,
+                     "airDateUtc": datetime.datetime.fromtimestamp(now_ep - 86400, tz=UTC).isoformat()},
+                ]},
+            )
+            jf = _FakeJellyfin(series_items=[{"Id": "jf-1", "Name": "Ridge", "ProviderIds": {"Tvdb": "501"}}], eps_by_series={"jf-1": []})
+            mgr = PipelineCardManager(
+                DiscordLiveTransport(url, allow_loopback_http=True),
+                jellyfin=jf,
+                sonarr=sonarr,
+                lang="de",
+                card_style="modern",
+                banners_enabled=True,
+                minimize_data=False,
+            )
+
+            # (A) Compat fallback: direct dict with only banner_url still resolves backdrop bytes
+            with mock.patch.object(spc, "fetch_safe_artwork_bytes", side_effect=_fake_fetch):
+                p_b, b_b = mgr._resolve_artwork_bytes({"banner_url": "https://artworks.thetvdb.com/fanart-only.jpg"})
+            self.assertIsNone(p_b)
+            self.assertEqual(b_b, backdrop_a)
+            self.assertEqual(fetch_log, ["https://artworks.thetvdb.com/fanart-only.jpg"])
+            fetch_log.clear()
+
+            # (A) _collect_groups populates backdrop_url + banner_url from fanart image
+            sq = [{
+                "downloadId": "dl-r1", "seriesId": 1, "title": "Ridge.S01E01.1080p.H264",
+                "series": {
+                    "id": 1, "title": "Ridge", "tvdbId": 501,
+                    "images": [
+                        {"coverType": "poster", "remoteUrl": "https://artworks.thetvdb.com/poster-a.jpg"},
+                        {"coverType": "fanart", "remoteUrl": "https://artworks.thetvdb.com/fanart-a.jpg"},
+                    ],
+                },
+                "episode": {"seasonNumber": 1, "episodeNumber": 1},
+                "status": "downloading", "trackedDownloadState": "downloading", "trackedDownloadStatus": "ok",
+            }]
+            sab_q = {"queue": {"kbpersec": "10240", "slots": [
+                {"nzo_id": "dl-r1", "status": "Downloading", "mb": "1000", "mbleft": "800"},
+            ]}}
+            render_calls = 0
+            orig_render = spc.render_media_banner
+
+            def _spy_render(*args, **kwargs):
+                nonlocal render_calls
+                render_calls += 1
+                return orig_render(*args, **kwargs)
+
+            with mock.patch.object(spc, "fetch_safe_artwork_bytes", side_effect=_fake_fetch), \
+                 mock.patch.object(spc, "render_media_banner", side_effect=_spy_render):
+                # Dry-run makes ZERO artwork fetches and ZERO renders
+                mgr.sync(now_epoch=now_ep, apply_actions=False, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+                self.assertEqual(fetch_log, [])
+                self.assertEqual(render_calls, 0)
+
+                # Initial POST fetches both poster + fanart backdrop exactly once
+                mgr.sync(now_epoch=now_ep, apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+                self.assertEqual(len(fetch_log), 2)
+                self.assertIn("https://artworks.thetvdb.com/poster-a.jpg", fetch_log)
+                self.assertIn("https://artworks.thetvdb.com/fanart-a.jpg", fetch_log)
+                self.assertEqual(render_calls, 1)
+                self.assertEqual(len(state.multipart_calls), 1)
+                self.assertEqual(mgr.export()["series_1_s1"]["backdrop_url"], "https://artworks.thetvdb.com/fanart-a.jpg")
+
+                # (B) Pure progress/speed/ETA PATCHes: ZERO additional artwork requests, renders, or uploads!
+                sab_q["queue"]["kbpersec"] = "18432"
+                sab_q["queue"]["slots"][0]["mbleft"] = "400"
+                mgr.sync(now_epoch=now_ep + 45, apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+                self.assertEqual(len(fetch_log), 2)
+                self.assertEqual(render_calls, 1)
+                self.assertEqual(len(state.multipart_calls), 1)
+
+                # (B) Quality change triggers re-fetch, re-render, and re-upload
+                sq[0]["title"] = "Ridge.S01E01.2160p.HEVC"
+                mgr.sync(now_epoch=now_ep + 90, apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+                self.assertEqual(len(fetch_log), 4)
+                self.assertEqual(render_calls, 2)
+                self.assertEqual(len(state.multipart_calls), 2)
+
+                # (B) Artwork URL change triggers re-fetch, re-render, and re-upload
+                sq[0]["series"]["images"][0]["remoteUrl"] = "https://artworks.thetvdb.com/poster-b.jpg"
+                mgr.sync(now_epoch=now_ep + 140, apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+                self.assertEqual(len(fetch_log), 6)
+                self.assertEqual(render_calls, 3)
+                self.assertEqual(len(state.multipart_calls), 3)
+
+            # (A) minimize_data=True never fetches remote artwork URLs
+            fetch_log.clear()
+            mgr_min = PipelineCardManager(
+                DiscordLiveTransport(url, allow_loopback_http=True),
+                jellyfin=jf, sonarr=sonarr, lang="de", banners_enabled=True, minimize_data=True,
+            )
+            with mock.patch.object(spc, "fetch_safe_artwork_bytes", side_effect=_fake_fetch):
+                mgr_min.sync(now_epoch=now_ep + 200, apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+            self.assertEqual(fetch_log, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_c_status_banner_replaces_discord_timestamp_and_keeps_native_embed_markup(self) -> None:
+        import tempfile
+        import media_sync as ms_mod
+        from toolkit.sync_banners import _clean_plain, render_status_banner
+        from toolkit.sync_cards import build_event_card
+
+        raw_de = "Suche pausiert · Nächste Prüfung frühestens <t:1798443000:R>"
+        raw_en = "Search paused · next check <t:1798443000:R>"
+        clean_de = _clean_plain(raw_de, lang="de")
+        clean_en = _clean_plain(raw_en, lang="en")
+        self.assertNotIn("<t:", clean_de)
+        self.assertNotIn(":R>", clean_de)
+        self.assertIn("28.12.2026 07:30 UTC", clean_de)
+        self.assertNotIn("<t:", clean_en)
+        self.assertNotIn(":R>", clean_en)
+        self.assertIn("2026-12-28 07:30 UTC", clean_en)
+        self.assertIn("später", _clean_plain("Bad <t:99999999999999999:R>", lang="de"))
+
+        if banners_available():
+            drawn_texts: list[str] = []
+            from PIL import ImageDraw
+
+            orig_text = ImageDraw.ImageDraw.text
+
+            def _spy_text(self_draw, xy, text, *args, **kwargs):
+                drawn_texts.append(str(text))
+                return orig_text(self_draw, xy, text, *args, **kwargs)
+
+            with tempfile.TemporaryDirectory() as td:
+                s = SyncSettings(
+                    data_dir=td, media_dir=td, require_separate_device=False,
+                    state_file=str(Path(td) / "st.json"), heartbeat_file=str(Path(td) / "hb"),
+                    dry_run=False, notify_format="discord", discord_card_style="modern",
+                    notify_webhook_url="https://discord.com/api/webhooks/1/tok",
+                )
+                daemon = ms_mod.MediaSyncRuntime(s, apply=True)
+                daemon.notifier.lang = "de"
+                sent: list[tuple[str, list[str], bytes | None]] = []
+                daemon.notifier.send = lambda title, lines, **_kw: (sent.append((title, list(lines), _kw.get("banner_bytes"))), (True, "sent"))[1]  # type: ignore[method-assign]
+                with mock.patch.object(ImageDraw.ImageDraw, "text", new=_spy_text):
+                    card = build_event_card("SERIENSUCHE", "Harbor Log", [raw_de], severity="warn")
+                    daemon._emit_card("backlog_lockout:sonarr:1", card, now=100.0)
+                self.assertEqual(len(sent), 1)
+                # Native embed lines MUST still carry the live Discord relative timestamp!
+                self.assertIn("<t:1798443000:R>", sent[0][1][0])
+                # Static PNG banner MUST NOT contain raw Discord timestamp markup!
+                self.assertIsInstance(sent[0][2], bytes)
+                self.assertTrue(any("28.12.2026 07:30 UTC" in t for t in drawn_texts))
+                self.assertFalse(any("<t:" in t for t in drawn_texts))
+                # Direct render_status_banner call also sanitizes timestamps
+                drawn_texts.clear()
+                with mock.patch.object(ImageDraw.ImageDraw, "text", new=_spy_text):
+                    self.assertIsInstance(render_status_banner(eyebrow="SEARCH", title="Series", subtitle=raw_en, lang="en"), bytes)
+                self.assertTrue(any("2026-12-28 07:30 UTC" in t for t in drawn_texts))
+                self.assertFalse(any("<t:" in t for t in drawn_texts))
+
+    def test_d_season_pack_overlap_deduplication_and_independent_jobs(self) -> None:
+        now_dt = datetime.datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+        past = (now_dt - datetime.timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        eps = [{"id": i, "seasonNumber": 1, "episodeNumber": i, "monitored": True, "hasFile": False, "airDateUtc": past} for i in range(1, 7)]
+
+        def _rec(dl_id: str, ep_num: int | None, status: str = "queued") -> dict:
+            rec: dict = {
+                "downloadId": dl_id, "seriesId": 1, "title": f"Series.{dl_id}.1080p.H264",
+                "series": {"id": 1, "title": "Series"},
+                "status": status, "trackedDownloadState": "downloading", "trackedDownloadStatus": "ok",
+            }
+            if ep_num is not None:
+                rec["episode"] = {"seasonNumber": 1, "episodeNumber": ep_num}
+            return rec
+
+        base_group = {
+            "m_type": "tv", "id": 1, "title": "Series", "season": 1,
+            "season_eps": eps, "aired_eps": eps, "verified_nums": set(), "active_target_ep": 1,
+        }
+
+        # Case 1: Pack (E01-E05, 5000 MiB) + E04 (1800 MiB) + E05 (1900 MiB), pack is top_nzo
+        # -> NO double-counted 8700 MiB (8.50 GiB) summary line!
+        sab1 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "15360", "slots": [
+            {"nzo_id": "dl-pack", "status": "Downloading", "mb": "6000", "mbleft": "5000"},
+            {"nzo_id": "dl-e04", "status": "Downloading", "mb": "2000", "mbleft": "1800"},
+            {"nzo_id": "dl-e05", "status": "Downloading", "mb": "2000", "mbleft": "1900"},
+        ]}})
+        recs1 = [_rec("dl-pack", n, "downloading") for n in range(1, 6)] + [_rec("dl-e04", 4), _rec("dl-e05", 5)]
+        emb1 = render_pipeline_tv_card({**base_group, "queue_records": recs1}, sab1, lang="de", now_dt=now_dt)["payload"]["embeds"][0]
+        self.assertNotIn("Offene Downloads dieser Staffel", json.dumps(emb1, ensure_ascii=False))
+
+        # Case 2: Same overlap, but E04 is currently top_nzo -> sum shows ONLY pack (5000 MiB = 4,88 GiB), NOT 8,50 GiB!
+        sab2 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "15360", "slots": [
+            {"nzo_id": "dl-e04", "status": "Downloading", "mb": "2000", "mbleft": "1800"},
+            {"nzo_id": "dl-e05", "status": "Queued", "mb": "2000", "mbleft": "1900"},
+            {"nzo_id": "dl-pack", "status": "Queued", "mb": "6000", "mbleft": "5000"},
+        ]}})
+        emb2 = render_pipeline_tv_card({**base_group, "queue_records": recs1}, sab2, lang="de", now_dt=now_dt)["payload"]["embeds"][0]
+        blob2 = json.dumps(emb2, ensure_ascii=False)
+        self.assertIn("4,88 GiB übrig", blob2)
+        self.assertNotIn("8,50 GiB", blob2)
+        self.assertNotIn("überlappung", blob2.lower())
+
+        # Case 3: Pack (E01-E05, 5000 MiB) + E04 (1800 MiB) + E05 (1900 MiB) + INDEPENDENT E06 (600 MiB)
+        # -> exact sum = 5000 + 600 = 5600 MiB = 5,47 GiB (E06 MUST be kept!)
+        sab3 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "15360", "slots": [
+            {"nzo_id": "dl-pack", "status": "Downloading", "mb": "6000", "mbleft": "5000"},
+            {"nzo_id": "dl-e04", "status": "Queued", "mb": "2000", "mbleft": "1800"},
+            {"nzo_id": "dl-e05", "status": "Queued", "mb": "2000", "mbleft": "1900"},
+            {"nzo_id": "dl-e06", "status": "Queued", "mb": "700", "mbleft": "600"},
+        ]}})
+        recs3 = recs1 + [_rec("dl-e06", 6)]
+        emb3 = render_pipeline_tv_card({**base_group, "queue_records": recs3}, sab3, lang="de", now_dt=now_dt)["payload"]["embeds"][0]
+        blob3 = json.dumps(emb3, ensure_ascii=False)
+        self.assertIn("5,47 GiB übrig", blob3)
+        self.assertNotIn("9,08 GiB", blob3)
+
+        # Case 4: Exact duplicate grabs for E04 -> active kept, duplicate dropped (no 2,00 GiB line)
+        sab4 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "10240", "slots": [
+            {"nzo_id": "dl-e04-a", "status": "Downloading", "mb": "1024", "mbleft": "1024"},
+            {"nzo_id": "dl-e04-b", "status": "Queued", "mb": "1024", "mbleft": "1024"},
+        ]}})
+        emb4 = render_pipeline_tv_card(
+            {**base_group, "queue_records": [_rec("dl-e04-a", 4, "downloading"), _rec("dl-e04-b", 4, "queued")]},
+            sab4, lang="de", now_dt=now_dt,
+        )["payload"]["embeds"][0]
+        self.assertNotIn("Offene Downloads dieser Staffel", json.dumps(emb4, ensure_ascii=False))
+
+        # Case 5: Partial non-subset overlap ({1,2,3} + {2,3,4}) keeps both and annotates overlap honestly
+        sab5 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "10240", "slots": [
+            {"nzo_id": "dl-pa", "status": "Downloading", "mb": "2500", "mbleft": "2000"},
+            {"nzo_id": "dl-pb", "status": "Queued", "mb": "2500", "mbleft": "2000"},
+        ]}})
+        recs5 = [_rec("dl-pa", n) for n in (1, 2, 3)] + [_rec("dl-pb", n) for n in (2, 3, 4)]
+        emb5 = render_pipeline_tv_card({**base_group, "queue_records": recs5}, sab5, lang="de", now_dt=now_dt)["payload"]["embeds"][0]
+        self.assertIn("3,91 GiB übrig (inkl. Überlappung)", json.dumps(emb5, ensure_ascii=False))
+
+        # Case 6: Independent record missing episodeNumber is NOT treated as an empty subset of a pack!
+        sab6 = PipelineSabSnapshot.from_queue({"queue": {"kbpersec": "10240", "slots": [
+            {"nzo_id": "dl-pack", "status": "Downloading", "mb": "6000", "mbleft": "5000"},
+            {"nzo_id": "dl-noep", "status": "Queued", "mb": "500", "mbleft": "500"},
+        ]}})
+        recs6 = [_rec("dl-pack", n) for n in (1, 2, 3)] + [_rec("dl-noep", None)]
+        emb6 = render_pipeline_tv_card({**base_group, "queue_records": recs6}, sab6, lang="de", now_dt=now_dt)["payload"]["embeds"][0]
+        self.assertIn("5,37 GiB übrig", json.dumps(emb6, ensure_ascii=False))
+
+    def test_series_requester_via_tvdb_only_and_sab_queue_level_speed_schema(self) -> None:
+        # Real Seerr schema: TV request matched strictly by tvdbId (tmdbId absent/None)
+        class _FakeSeerrHttp:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def request(self, method, url, **_kw):
+                self.calls += 1
+                return 200, {
+                    "pageInfo": {"results": 1},
+                    "results": [{
+                        "id": 99,
+                        "status": 2,
+                        "type": "tv",
+                        "media": {"tmdbId": None, "tvdbId": 777444, "status": 3},
+                        "requestedBy": {"displayName": "Jordan"},
+                    }],
+                }, None
+
+        seerr_http = _FakeSeerrHttp()
+        seerr_cli = RequestClient("http://127.0.0.1:5055", "k", http=seerr_http)
+        now_dt = datetime.datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+        past = (now_dt - datetime.timedelta(days=1)).isoformat().replace("+00:00", "Z")
+        eps = [
+            {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": False, "airDateUtc": past},
+            {"id": 2, "seasonNumber": 1, "episodeNumber": 2, "monitored": True, "hasFile": False, "airDateUtc": past},
+        ]
+
+        # Real SABnzbd schema: speed lives strictly in queue.kbpersec (NO kbpersec inside slots[])
+        sab_q = {
+            "queue": {
+                "kbpersec": "15360.0",
+                "paused": False,
+                "slots": [
+                    {"nzo_id": "dl-tv-1", "status": "Downloading", "mb": "2048.0", "mbleft": "1024.0"},
+                    {"nzo_id": "dl-tv-2", "status": "Downloading", "mb": "1024.0", "mbleft": "1024.0"},
+                ],
+            }
+        }
+        sonarr = _FakeSonarr(
+            series_list=[{"id": 11, "title": "Beacon Line", "tvdbId": 777444, "tmdbId": None, "seasons": [{"seasonNumber": 1, "monitored": True}]}],
+            episodes_by_id={11: eps},
+        )
+        jf = _FakeJellyfin(series_items=[{"Id": "jf-11", "Name": "Beacon Line", "ProviderIds": {"Tvdb": "777444"}}], eps_by_series={"jf-11": []})
+        sq = [
+            {
+                "downloadId": "dl-tv-1", "seriesId": 11, "title": "Beacon.Line.S01E01.1080p.H264",
+                "series": {"id": 11, "title": "Beacon Line", "tvdbId": 777444, "tmdbId": None},
+                "episode": {"seasonNumber": 1, "episodeNumber": 1},
+                "status": "downloading", "trackedDownloadState": "downloading", "trackedDownloadStatus": "ok",
+            },
+            {
+                "downloadId": "dl-tv-2", "seriesId": 11, "title": "Beacon.Line.S01E02.1080p.H264",
+                "series": {"id": 11, "title": "Beacon Line", "tvdbId": 777444, "tmdbId": None},
+                "episode": {"seasonNumber": 1, "episodeNumber": 2},
+                "status": "downloading", "trackedDownloadState": "downloading", "trackedDownloadStatus": "ok",
+            },
+        ]
+
+        state = _MockDiscordState()
+        srv, url = _start_mock_discord(state)
+        try:
+            # Opt-out: ZERO Seerr API calls, no requester, speed still read from queue.kbpersec!
+            mgr_off = PipelineCardManager(
+                DiscordLiveTransport(url, allow_loopback_http=True),
+                jellyfin=jf, sonarr=sonarr, seerr=seerr_cli,
+                lang="de", banners_enabled=False, show_requester=False,
+            )
+            mgr_off.sync(now_epoch=now_dt.timestamp(), apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+            self.assertEqual(seerr_http.calls, 0)
+            emb_off = [c for c in state.calls if c[0] == "POST"][-1][2]["embeds"][0]
+            self.assertNotIn("Jordan", json.dumps(emb_off, ensure_ascii=False))
+            self.assertNotIn("Anfrage genehmigt", json.dumps(emb_off, ensure_ascii=False))
+            tempo_field = next(f for f in emb_off["fields"] if f["name"] == "Tempo")
+            self.assertEqual(tempo_field["value"], "15,0 MiB/s")
+
+            # Opt-in: Seerr matched strictly via tvdbId (tmdbId=None), displays requester + real status!
+            mgr_on = PipelineCardManager(
+                DiscordLiveTransport(url, allow_loopback_http=True),
+                jellyfin=jf, sonarr=sonarr, seerr=seerr_cli,
+                lang="de", banners_enabled=False, show_requester=True,
+            )
+            mgr_on.sync(now_epoch=now_dt.timestamp(), apply_actions=True, sab_queue=sab_q, sonarr_queue=sq, radarr_queue=[])
+            self.assertEqual(seerr_http.calls, 1)
+            emb_on = [c for c in state.calls if c[0] == "POST"][-1][2]["embeds"][0]
+            self.assertIn("Anfrage genehmigt", emb_on["description"])
+            self.assertTrue(any(f["name"] == "Angefragt von Jordan" for f in emb_on["fields"]))
+            self.assertIn("Wartet auf E01", next(f["value"] for f in emb_on["fields"] if f["name"] == "Folgen"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

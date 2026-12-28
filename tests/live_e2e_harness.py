@@ -655,9 +655,10 @@ def main() -> int:
         miss_json = json.loads(ms_miss.stdout)
         assert miss_json["mount_ok"] is False
         assert miss_json["retention"]["blocked"] is True
-        assert miss_json["tasks"]["auto_import_radarr"]["blocked"] is True
-        assert miss_json["tasks"]["deletion_sync"]["blocked"] is True
-        print("MEDIA_SYNC_MISSING_MOUNT_OK (fail-closed across retention + tasks)")
+        assert miss_json["tasks"]["mount_guard"]["blocked"] is True
+        assert "auto_import_radarr" not in miss_json["tasks"]
+        assert "deletion_sync" not in miss_json["tasks"]
+        print("MEDIA_SYNC_MISSING_MOUNT_OK (fail-closed across retention + skipped Section 7 tasks)")
 
         # 4. Live SABnzbd mutation via DownloaderClient + dry-run guard + restore
         # Note: mode=config&name=speedlimit updates the runtime speedlimit visible in mode=queue

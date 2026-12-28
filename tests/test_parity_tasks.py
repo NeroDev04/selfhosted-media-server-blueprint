@@ -83,16 +83,20 @@ class _StubMaintainerr:
 
 
 class _StubJellyfin:
-    def __init__(self, users=None, ep_favs=None) -> None:
+    def __init__(self, users=None, ep_favs=None, items_by_id=None) -> None:
         self.configured = True
         self._users = users or []
         self._ep_favs = ep_favs or {}
+        self._items_by_id = items_by_id or {}
 
     def users(self):
         return self._users
 
     def user_episode_favorites(self, uid: str):
         return self._ep_favs.get(uid, [])
+
+    def items_by_ids(self, ids: list[str], **_kw):
+        return [self._items_by_id[i] for i in ids if i in self._items_by_id]
 
 
 class _StubSab:
@@ -151,8 +155,8 @@ class TestParityTasks(unittest.TestCase):
         sonarr = _StubArr(items=[], tags={}, base_url="http://sonarr.local")
         seerr = _StubSeerr()
         seerr_reqs = [
-            {"id": 55, "media": {"tmdbId": 101}},
-            {"id": 99, "media": {"tmdbId": 999}},
+            {"id": 55, "type": "movie", "media": {"tmdbId": 101}},
+            {"id": 99, "type": "movie", "media": {"tmdbId": 999}},
         ]
         sessions = [{"NowPlayingItem": {"ProviderIds": {"Tmdb": "202"}}}]
         plan_seen: dict[str, float] = {}
@@ -251,7 +255,11 @@ class TestParityTasks(unittest.TestCase):
         sonarr = _StubArr(items=[{"id": 10, "title": "Fav Show", "tmdbId": 33, "mediaServerId": "jf-33", "tags": [], "added": "2025-01-01T00:00:00Z"}])
         jf = _StubJellyfin(
             users=[{"Id": "u1", "Name": "viewer"}, {"Id": "u2", "Name": "svc"}],
-            ep_favs={"u1": [{"SeriesName": "Fav Show"}], "u2": [{"SeriesName": "Ignored"}]},
+            ep_favs={
+                "u1": [{"Type": "Episode", "SeriesId": "jf-33", "SeriesName": "Fav Show"}],
+                "u2": [{"Type": "Episode", "SeriesId": "jf-ign", "SeriesName": "Ignored"}],
+            },
+            items_by_id={"jf-33": {"Id": "jf-33", "Type": "Series", "ProviderIds": {"Tmdb": "33"}}},
         )
         maint = _StubMaintainerr()
         res = run_maintainerr_guard_task(

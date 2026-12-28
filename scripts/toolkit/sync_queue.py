@@ -64,6 +64,8 @@ def compute_cpu_iowait(prev: Optional[tuple[int, ...]], curr: Optional[tuple[int
     return round(busy_pct, 1), round(iowait_pct, 1)
 
 
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
 _RFC1918_AND_ULA = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -75,7 +77,7 @@ _RFC1918_AND_ULA = (
 def _is_local_ip(raw_endpoint: Any, extra_local_cidrs: tuple[str, ...] = ()) -> bool:
     text = str(raw_endpoint or "").strip()
     if not text:
-        return True
+        return False
     if text.startswith("["):
         end = text.find("]")
         if end != -1:
@@ -85,6 +87,10 @@ def _is_local_ip(raw_endpoint: Any, extra_local_cidrs: tuple[str, ...] = ()) -> 
     try:
         addr = ipaddress.ip_address(text)
     except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT:
         return False
     if addr.is_loopback or addr.is_link_local:
         return True
@@ -114,13 +120,27 @@ def classify_jellyfin_sessions(
     for sess in sessions:
         if not isinstance(sess, dict) or not sess.get("NowPlayingItem"):
             continue
+        play_state = sess.get("PlayState") if isinstance(sess.get("PlayState"), dict) else {}
+        if play_state.get("IsPaused", False):
+            continue
         any_active = True
         if not _is_local_ip(sess.get("RemoteEndPoint"), extra_local_cidrs):
             remote_active = True
-        trans = sess.get("TranscodingInfo") or {}
+        trans = sess.get("TranscodingInfo")
+        play_method = str(play_state.get("PlayMethod") or "").strip().lower()
         if isinstance(trans, dict) and trans.get("IsVideoDirect") is False:
             video_transcode = True
+        elif play_method == "transcode" and not (isinstance(trans, dict) and trans.get("IsVideoDirect") is True):
+            video_transcode = True
     return SessionState(any_active=any_active, remote_active=remote_active, video_transcode=video_transcode)
+
+
+def _limit_for_tier(tier: int, settings: SyncSettings) -> str:
+    if tier == TIER_HEAVY:
+        return settings.sab_throttle_heavy_limit
+    if tier == TIER_MODERATE:
+        return settings.sab_throttle_moderate_limit
+    return "0"
 
 
 def plan_throttle_tier(
@@ -129,24 +149,54 @@ def plan_throttle_tier(
     cpu_pct: Optional[float],
     iowait_pct: Optional[float],
     settings: SyncSettings,
+    *,
+    high_load_streak: int = 2,
+    cooldown_elapsed: bool = True,
 ) -> ThrottleDecision:
-    """Determine downloader bandwidth tier with hysteresis (never mutates API itself)."""
+    """Determine downloader bandwidth tier with hysteresis and cooldown (never mutates API itself)."""
+    has_load = cpu_pct is not None or iowait_pct is not None
     cpu_val = cpu_pct if cpu_pct is not None else 0.0
     io_val = iowait_pct if iowait_pct is not None else 0.0
 
-    if sessions.video_transcode:
-        return ThrottleDecision(TIER_HEAVY, settings.sab_throttle_heavy_limit, "active_video_transcode")
-    if cpu_val >= settings.throttle_cpu_critical or io_val >= settings.throttle_iowait_critical:
-        return ThrottleDecision(TIER_HEAVY, settings.sab_throttle_heavy_limit, "critical_host_load")
-    if sessions.remote_active:
-        return ThrottleDecision(TIER_MODERATE, settings.sab_throttle_moderate_limit, "active_remote_stream")
-    if cpu_val >= settings.throttle_cpu_high or io_val >= settings.throttle_iowait_high:
-        return ThrottleDecision(TIER_MODERATE, settings.sab_throttle_moderate_limit, "elevated_host_load")
+    high_load = has_load and (
+        (cpu_pct is not None and cpu_val >= settings.throttle_cpu_high)
+        or (iowait_pct is not None and io_val >= settings.throttle_iowait_high)
+    )
+    critical_load = has_load and (
+        (cpu_pct is not None and cpu_val >= settings.throttle_cpu_critical)
+        or (iowait_pct is not None and io_val >= settings.throttle_iowait_critical)
+    )
+    calm_load = (not has_load) or (
+        (cpu_pct is None or cpu_val < settings.throttle_cpu_low)
+        and (iowait_pct is None or io_val < settings.throttle_iowait_low)
+    )
 
-    # Release hysteresis to prevent oscillation
-    if current_tier > TIER_UNLIMITED and cpu_val > settings.throttle_cpu_low:
-        return ThrottleDecision(TIER_MODERATE, settings.sab_throttle_moderate_limit, "cooldown_hysteresis")
-    return ThrottleDecision(TIER_UNLIMITED, "", "idle")
+    desired_tier = TIER_UNLIMITED
+    reason = "idle"
+    if sessions.video_transcode:
+        desired_tier = TIER_HEAVY
+        reason = "active_video_transcode"
+    elif critical_load:
+        desired_tier = TIER_HEAVY
+        reason = "critical_host_load"
+    elif sessions.remote_active:
+        desired_tier = TIER_MODERATE
+        reason = "active_remote_stream"
+    elif high_load and high_load_streak >= 2:
+        desired_tier = TIER_MODERATE
+        reason = "elevated_host_load"
+
+    if desired_tier > current_tier:
+        return ThrottleDecision(desired_tier, _limit_for_tier(desired_tier, settings), reason)
+    if desired_tier < current_tier:
+        if not cooldown_elapsed:
+            return ThrottleDecision(current_tier, _limit_for_tier(current_tier, settings), "cooldown_hold")
+        if desired_tier == TIER_UNLIMITED and not calm_load:
+            return ThrottleDecision(current_tier, _limit_for_tier(current_tier, settings), "cooldown_hysteresis")
+        if desired_tier == TIER_MODERATE and critical_load:
+            return ThrottleDecision(current_tier, _limit_for_tier(current_tier, settings), "cooldown_hysteresis")
+        return ThrottleDecision(desired_tier, _limit_for_tier(desired_tier, settings), reason)
+    return ThrottleDecision(desired_tier, _limit_for_tier(desired_tier, settings), reason)
 
 
 def desired_sab_misc_config(current: dict[str, Any]) -> tuple[tuple[str, str], ...]:

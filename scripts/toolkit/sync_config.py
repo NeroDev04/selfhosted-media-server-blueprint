@@ -149,8 +149,10 @@ class SyncSettings:
     throttle_cpu_high: float = 80.0
     throttle_cpu_low: float = 60.0
     throttle_cpu_critical: float = 90.0
+    throttle_iowait_low: float = 12.0
     throttle_iowait_high: float = 25.0
     throttle_iowait_critical: float = 40.0
+    sab_throttle_cooldown_sec: float = 60.0
     extra_local_cidrs: tuple[str, ...] = ()
 
     # Protected tags & excluded service usernames (no hardcoded personal names)
@@ -295,8 +297,10 @@ class SyncSettings:
             throttle_cpu_high=env_float("THROTTLE_CPU_HIGH", 80.0),
             throttle_cpu_low=env_float("THROTTLE_CPU_LOW", 60.0),
             throttle_cpu_critical=env_float("THROTTLE_CPU_CRITICAL", 90.0),
+            throttle_iowait_low=env_float("THROTTLE_IOWAIT_LOW", 12.0),
             throttle_iowait_high=env_float("THROTTLE_IOWAIT_HIGH", 25.0),
             throttle_iowait_critical=env_float("THROTTLE_IOWAIT_CRITICAL", 40.0),
+            sab_throttle_cooldown_sec=env_float("SAB_THROTTLE_COOLDOWN_SEC", 60.0),
             extra_local_cidrs=cidrs,
             protected_tags=env_csv_frozenset("MEDIA_SYNC_PROTECTED_TAGS", DEFAULT_PROTECTED_TAGS),
             service_usernames=env_csv_frozenset("MEDIA_SYNC_SERVICE_USERS", frozenset()),
@@ -398,8 +402,10 @@ class SyncSettings:
             errors.append("Storage trigger percentages must strictly increase across stages 1, 2, and 3.")
         if not (self.throttle_cpu_low < self.throttle_cpu_high <= self.throttle_cpu_critical <= 100.0):
             errors.append("CPU throttle thresholds must satisfy low < high <= critical <= 100.")
-        if not (0.0 <= self.throttle_iowait_high <= self.throttle_iowait_critical <= 100.0):
-            errors.append("I/O wait throttle thresholds must satisfy 0 <= high <= critical <= 100.")
+        if not (0.0 <= self.throttle_iowait_low <= self.throttle_iowait_high <= self.throttle_iowait_critical <= 100.0):
+            errors.append("I/O wait throttle thresholds must satisfy 0 <= low <= high <= critical <= 100.")
+        if self.sab_throttle_cooldown_sec < 0.0:
+            errors.append("SAB_THROTTLE_COOLDOWN_SEC must be >= 0.0.")
         if self.usenet_cleanup_max_age_hours < 1.0:
             errors.append("MEDIA_SYNC_USENET_CLEANUP_MAX_AGE_HOURS must be >= 1.0.")
         if self.incomplete_max_age_hours < 1.0:

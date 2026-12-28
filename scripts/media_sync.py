@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -36,7 +37,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from toolkit.http_client import HttpClient, ServiceHealth  # noqa: E402
+from toolkit.http_client import HttpClient, ServiceHealth, sanitize_text  # noqa: E402
 from toolkit.notify import WebhookNotifier  # noqa: E402
 from toolkit.state import JsonStore  # noqa: E402
 from toolkit.storage import StorageGuard  # noqa: E402
@@ -258,6 +259,10 @@ class MediaSyncRuntime:
         self._backlog_fresh_state: dict[str, float] = {}
         self._prev_cpu = read_proc_stat()
         self._throttle_tier = TIER_UNLIMITED
+        self._throttle_applied_limit: Optional[str] = None
+        self._throttle_last_escalated_mono: float = -1e9
+        self._throttle_high_load_streak: int = 0
+        self._throttle_reconciled: bool = False
         self._storage_stage = 0
         self._scan_guard_state: dict[str, Any] = default_scan_guard_state()
         self._first_import_scan_state: dict[str, Any] = default_first_import_scan_state()
@@ -311,14 +316,36 @@ class MediaSyncRuntime:
 
     def _state_dir_safe_to_write(self) -> bool:
         """Never create directories inside an unmounted/missing DATA_ROOT during a storage outage."""
-        if not self.s.enable_scan_guard:
-            return True
-        st_path = Path(self.s.state_file).resolve()
-        data_root = Path(self.s.data_dir).resolve() if self.s.data_dir else None
-        if data_root is not None and (st_path == data_root or data_root in st_path.parents):
-            if not os.path.isdir(self.s.data_dir) or not os.path.isfile(self.guard.data_canary_path):
-                return False
+        try:
+            st_path = Path(self.s.state_file).resolve()
+            data_root = Path(self.s.data_dir).resolve() if self.s.data_dir else None
+            if data_root is not None and (st_path == data_root or data_root in st_path.parents):
+                if not os.path.isdir(self.s.data_dir) or not os.path.isfile(self.guard.data_canary_path):
+                    return False
+        except OSError:
+            return False
         return True
+
+    def _redact_log(self, message: str) -> str:
+        text = sanitize_text(message)
+        for secret in (
+            self.s.jellyfin_key,
+            self.s.radarr_key,
+            self.s.sonarr_key,
+            self.s.sabnzbd_key,
+            self.s.seerr_key,
+            self.s.notify_webhook_url,
+        ):
+            if secret:
+                text = text.replace(secret, "***")
+        return text
+
+    def _drain_store_warnings(self, summary: dict[str, Any]) -> None:
+        if not self.store.warnings:
+            return
+        while self.store.warnings:
+            warn = self.store.warnings.pop(0)
+            summary["errors"].append(f"state_store: {self._redact_log(warn)}")
 
     def _save_state(self, *, force: bool = False) -> bool:
         if not self.apply_mode:
@@ -475,6 +502,7 @@ class MediaSyncRuntime:
                     )
                     self.notifier.send(payload.get("title", sg_card["title"]), sg_card.get("lines", []), severity=sg_card["severity"])
         summary["mount_ok"] = m_ok
+        storage_blocked = bool(sg_blocked or not m_ok)
         if not m_ok:
             summary["errors"].extend(f"mount_guard: {e}" for e in m_errs)
 
@@ -527,17 +555,74 @@ class MediaSyncRuntime:
         cpu_pct, io_pct = compute_cpu_iowait(self._prev_cpu, curr_cpu)
         self._prev_cpu = curr_cpu
         if self.s.sab_throttle_enabled:
-            if not (sab_queue and (sab_queue.get("slots") or [])) and self.sab.is_throttled(sab_queue) and not sess_state.remote_active and not sess_state.video_transcode:
-                self._throttle_tier = TIER_UNLIMITED
-                summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "startup_reconcile_idle"}
-                if self.apply_mode and self.sab.configured:
-                    self.sab.set_speedlimit("0")
+            if not self.sab.configured or sab_queue is None or (self.jellyfin.configured and jf_sessions is None):
+                summary["throttle"] = {"tier": self._throttle_tier, "limit": None, "reason": "fail_safe_unavailable"}
             else:
-                decision = plan_throttle_tier(self._throttle_tier, sess_state, cpu_pct, io_pct, self.s)
-                self._throttle_tier = decision.tier
-                summary["throttle"] = {"tier": decision.tier, "limit": decision.limit, "reason": decision.reason}
-                if self.apply_mode and self.sab.configured:
-                    self.sab.set_speedlimit(decision.limit)
+                sab_active = bool(sab_queue.get("slots") or [])
+                if not sab_active:
+                    self._throttle_high_load_streak = 0
+                    if not self._throttle_reconciled:
+                        if self.sab.is_throttled(sab_queue):
+                            if sess_state.video_transcode:
+                                self._throttle_tier = TIER_HEAVY
+                                self._throttle_applied_limit = self.s.sab_throttle_heavy_limit
+                                self._throttle_last_escalated_mono = now_mono
+                                self._throttle_reconciled = True
+                                summary["throttle"] = {"tier": TIER_HEAVY, "limit": self._throttle_applied_limit, "reason": "startup_reconcile_transcode"}
+                            elif sess_state.remote_active:
+                                self._throttle_tier = TIER_MODERATE
+                                self._throttle_applied_limit = self.s.sab_throttle_moderate_limit
+                                self._throttle_last_escalated_mono = now_mono
+                                self._throttle_reconciled = True
+                                summary["throttle"] = {"tier": TIER_MODERATE, "limit": self._throttle_applied_limit, "reason": "startup_reconcile_remote"}
+                            else:
+                                summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "startup_reconcile_idle"}
+                                if self.apply_mode:
+                                    if self.sab.set_speedlimit("0"):
+                                        self._throttle_tier = TIER_UNLIMITED
+                                        self._throttle_applied_limit = "0"
+                                        self._throttle_reconciled = True
+                                else:
+                                    self._throttle_reconciled = True
+                        else:
+                            self._throttle_tier = TIER_UNLIMITED
+                            self._throttle_applied_limit = "0"
+                            self._throttle_reconciled = True
+                            summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "idle"}
+                    elif self._throttle_tier > TIER_UNLIMITED:
+                        summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "idle_restore"}
+                        if self.apply_mode:
+                            if self.sab.set_speedlimit("0"):
+                                self._throttle_tier = TIER_UNLIMITED
+                                self._throttle_applied_limit = "0"
+                    else:
+                        summary["throttle"] = {"tier": TIER_UNLIMITED, "limit": "0", "reason": "idle"}
+                else:
+                    self._throttle_reconciled = True
+                    has_load = cpu_pct is not None or io_pct is not None
+                    high_load = has_load and (
+                        (cpu_pct is not None and cpu_pct >= self.s.throttle_cpu_high)
+                        or (io_pct is not None and io_pct >= self.s.throttle_iowait_high)
+                    )
+                    self._throttle_high_load_streak = (self._throttle_high_load_streak + 1) if high_load else 0
+                    cooldown_elapsed = (now_mono - self._throttle_last_escalated_mono) >= self.s.sab_throttle_cooldown_sec
+                    decision = plan_throttle_tier(
+                        self._throttle_tier,
+                        sess_state,
+                        cpu_pct,
+                        io_pct,
+                        self.s,
+                        high_load_streak=self._throttle_high_load_streak,
+                        cooldown_elapsed=cooldown_elapsed,
+                    )
+                    summary["throttle"] = {"tier": decision.tier, "limit": decision.limit, "reason": decision.reason}
+                    if self.apply_mode and (self._throttle_tier != decision.tier or self._throttle_applied_limit != decision.limit):
+                        if self.sab.set_speedlimit(decision.limit):
+                            prev_t = self._throttle_tier
+                            self._throttle_tier = decision.tier
+                            self._throttle_applied_limit = decision.limit
+                            if decision.tier > TIER_UNLIMITED and decision.tier > prev_t:
+                                self._throttle_last_escalated_mono = now_mono
 
         # 3. ARR queue health classification (read-only) & cached queue data
         sab_status_now = (
@@ -684,17 +769,18 @@ class MediaSyncRuntime:
                     summary["errors"].append(f"first_import_scan: {type(exc).__name__}")
 
         # 6. Storage retention safeguard planner (fail-closed, proposal-only by default!)
-        if sg_blocked:
+        if storage_blocked:
+            blk_reason = f"scan_guard:{summary['scan_guard']['status']}" if sg_blocked else "mount_guard_failed"
             summary["retention"] = {
                 "stage": self._storage_stage,
                 "blocked": True,
-                "block_reasons": [f"scan_guard:{summary['scan_guard']['status']}"],
+                "block_reasons": [blk_reason],
                 "applied_deletions": 0,
                 "dry_run": not self.apply_mode,
             }
-            summary["tasks"]["scan_guard"] = {
+            summary["tasks"]["scan_guard" if sg_blocked else "mount_guard"] = {
                 "blocked": True,
-                "reason": f"scan_guard:{summary['scan_guard']['status']}",
+                "reason": blk_reason,
             }
         elif force_all or self._retention_cadence.due(now_mono):
             combined_items: Optional[list[dict[str, Any]]] = None
@@ -939,6 +1025,39 @@ class MediaSyncRuntime:
                                 for rec in q_recs:
                                     if isinstance(rec, dict) and rec.get("title"):
                                         ar_terms.add(str(rec["title"]))
+                        def _refresh_ar_terms() -> Optional[set[str]]:
+                            fresh_terms: set[str] = set()
+                            try:
+                                if self.sab.configured:
+                                    q_sab = self.sab.queue()
+                                    if q_sab is None:
+                                        return None
+                                    for slot in q_sab.get("slots") or []:
+                                        if isinstance(slot, dict) and slot.get("filename"):
+                                            fresh_terms.add(str(slot["filename"]))
+                                for _app_n, _cli in (("radarr", self.radarr), ("sonarr", self.sonarr)):
+                                    if not _cli.configured:
+                                        continue
+                                    q_recs = _cli.queue()
+                                    if q_recs is None:
+                                        return None
+                                    for rec in q_recs:
+                                        if isinstance(rec, dict) and rec.get("title"):
+                                            fresh_terms.add(str(rec["title"]))
+                            except Exception:
+                                return None
+                            return fresh_terms
+
+                        def _refresh_seerr_reqs() -> Optional[list[dict[str, Any]]]:
+                            if not self.seerr.configured:
+                                return []
+                            try:
+                                if hasattr(self.seerr, "all_requests_cached"):
+                                    return self.seerr.all_requests_cached(ttl=0.0, max_pages=20)
+                                return self.seerr.requests()
+                            except Exception:
+                                return None
+
                         ar_res = run_auto_retention_task(
                             radarr=self.radarr,
                             sonarr=self.sonarr,
@@ -958,6 +1077,8 @@ class MediaSyncRuntime:
                             apply_actions=self.apply_mode,
                             now_ts=now,
                             sab_queue=sab_queue,
+                            refresh_active_terms_fn=_refresh_ar_terms,
+                            refresh_seerr_requests_fn=_refresh_seerr_reqs,
                         )
                         summary["tasks"]["auto_retention"] = ar_res
                         eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
@@ -1037,9 +1158,11 @@ class MediaSyncRuntime:
                         summary["errors"].append(f"auto_retention: {type(exc).__name__}")
 
         # 7. Optional opt-in task loops (all disabled by default; triple opt-in for mutations!)
-        if sg_blocked:
+        if storage_blocked:
+            self._drain_store_warnings(summary)
             self._write_heartbeat()
             self._save_state()
+            self._drain_store_warnings(summary)
             return summary
 
         if self.s.enable_auto_import:
@@ -1701,6 +1824,7 @@ class MediaSyncRuntime:
 
         self._write_heartbeat()
         self._save_state()
+        self._drain_store_warnings(summary)
         return summary
 
     def shutdown(self) -> dict[str, bool]:
@@ -1797,10 +1921,20 @@ def main(argv: list[str] | None = None) -> int:
         stop_ev = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop_ev.set())
+        if not logging.getLogger().handlers:
+            logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        log = logging.getLogger("media_sync")
 
         try:
             while not stop_ev.is_set():
-                res = runtime.run_cycle()
+                try:
+                    res = runtime.run_cycle()
+                except Exception as exc:
+                    log.error("%s", runtime._redact_log(f"Cycle failed ({type(exc).__name__}): {exc}"))
+                    stop_ev.wait(settings.poll_interval_idle)
+                    continue
+                for err_msg in res.get("errors") or ():
+                    log.warning("%s", runtime._redact_log(str(err_msg)))
                 wait_sec = settings.poll_interval_active if res["active_work"] else settings.poll_interval_idle
                 stop_ev.wait(wait_sec)
         finally:

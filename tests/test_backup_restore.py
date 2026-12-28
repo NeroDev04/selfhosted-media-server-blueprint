@@ -291,6 +291,388 @@ class BackupRestoreTests(unittest.TestCase):
             )
             self.assertNotEqual(cp_res.returncode, 0)
 
+    def test_backup_dry_run_skips_logs_db_and_lean_caches_and_handles_special_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            src.mkdir()
+            cfg = src / "cfg.v1,test"
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            _make_wal_sqlite(cfg / "demo" / "app#1.db", "special-uri")
+            _make_wal_sqlite(cfg / "demo" / "logs.db", "skip-logs")
+            _make_wal_sqlite(cfg / "recyclarr" / "resources" / "repo.db", "skip-recyclarr")
+            _make_wal_sqlite(cfg / "bazarr" / "backup" / "old.db", "skip-bazarr")
+            _make_wal_sqlite(cfg / "sonarr" / "Backups" / "old.db", "skip-sonarr")
+            (cfg / "radarr" / "MediaCover").mkdir(parents=True)
+            (cfg / "radarr" / "MediaCover" / "poster.jpg").write_bytes(b"img")
+            (cfg / "jellyfin" / "introskipper").mkdir(parents=True)
+            (cfg / "jellyfin" / "introskipper" / "cache.bin").write_bytes(b"tmp")
+            (cfg / "recyclarr" / "resources" / "cache.yml").write_text("x: 1\n", encoding="utf-8")
+            (cfg / "bazarr" / "backup" / "bazarr.zip").write_bytes(b"zip")
+            (cfg / "demo" / "config.xml").write_text("<Config/>\n", encoding="utf-8")
+            (cfg / "demo" / "login.settings.json").write_text("{\"ok\":true}\n", encoding="utf-8")
+            (cfg / "demo" / "app.log.1").write_text("log\n", encoding="utf-8")
+            (cfg / "demo" / "dangling.conf").symlink_to("/nonexistent/target")
+
+            env = {**self._base_env(t), "CONFIG_DIR": str(cfg), "MIN_SQLITE_DBS": "1"}
+            cp_dry = subprocess.run([str(BACKUP_SH), "--dry-run"], env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertIn("Found 1 SQLite database(s)", cp_dry.stdout)
+
+            # Real run must fail closed if MIN_SQLITE_DBS=2 (logs.db excluded in both dry-run and real run)
+            cp_min = subprocess.run(
+                [str(BACKUP_SH), "--dry-run"],
+                env={**env, "MIN_SQLITE_DBS": "2"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_min.returncode, 0)
+
+            cp_bak = subprocess.run([str(BACKUP_SH)], env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(cp_bak.returncode, 0, cp_bak.stderr + cp_bak.stdout)
+            self.assertIn("Skipped 1 symlink/special", cp_bak.stdout + cp_bak.stderr)
+            archives = list((t / "bak").glob("mediaserver_configs_*.tar.gz"))
+            self.assertEqual(len(archives), 1)
+            with tarfile.open(archives[0], "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("sqlite_snapshots/config/demo/app#1.db", names)
+            self.assertNotIn("sqlite_snapshots/config/demo/logs.db", names)
+            self.assertIn("config/demo/config.xml", names)
+            self.assertIn("config/demo/login.settings.json", names)
+            self.assertNotIn("config/demo/app.log.1", names)
+            self.assertNotIn("config/demo/dangling.conf", names)
+            self.assertFalse(any("MediaCover" in n or "introskipper" in n or "recyclarr/resources" in n or "bazarr/backup" in n or "sonarr/Backups" in n for n in names))
+
+            # Archive created by backup_configs.sh must pass restore_from_backup.sh --dry-run
+            cp_res = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(archives[0])],
+                env={**os.environ, "MIN_SQLITE_DBS": "1"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_res.returncode, 0, cp_res.stderr + cp_res.stdout)
+
+    def test_backup_rejects_source_symlink_before_committing_archive_and_cleans_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            (src / "scripts").mkdir(parents=True)
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            outside = t / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+            os.symlink(outside, src / "scripts" / "evil_link.sh")
+
+            cp = subprocess.run([str(BACKUP_SH)], env=self._base_env(t), text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(cp.returncode, 0)
+            self.assertIn("Disallowed symlink", cp.stderr + cp.stdout)
+            bak = t / "bak"
+            self.assertEqual(list(bak.glob("*.tar.gz")), [])
+            self.assertEqual(list(bak.glob("*.tmp")), [])
+
+    def test_backup_mirror_checks_mirror_dir_device_and_symlinks_and_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            src.mkdir()
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+            # 1) MEDIA_DIR on separate device (9999), MIRROR_DIR accidentally on root device (4242)
+            media = t / "media"
+            media.mkdir()
+            (media / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            mirror_on_root = t / "mirror_root"
+            mirror_on_root.mkdir()
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            real_stat = "/usr/bin/stat" if Path("/usr/bin/stat").exists() else "stat"
+            fake_stat = fake_bin / "stat"
+            fake_stat.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-c" ] && [ "$2" = "%d" ]; then\n'
+                f'  if [ "$3" = "{media}" ]; then echo 9999; exit 0; fi\n'
+                f'  if [ "$3" = "/" ] || [ "$3" = "{mirror_on_root}" ]; then echo 4242; exit 0; fi\n'
+                "fi\n"
+                f'exec {real_stat} "$@"\n',
+                encoding="utf-8",
+            )
+            fake_stat.chmod(0o755)
+            env_split = {
+                **self._base_env(t),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "MEDIA_DIR": str(media),
+                "MIRROR_DIR": str(mirror_on_root / "sub"),
+                "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",
+            }
+            cp_split = subprocess.run([str(BACKUP_SH)], env=env_split, text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(cp_split.returncode, 0)
+            self.assertIn("Mirror target", cp_split.stderr + cp_split.stdout)
+            self.assertFalse((mirror_on_root / "sub").exists())
+
+            # 2) Symlinked BACKUP_DIR and MIRROR_DIR (with trailing slash) refused
+            real_dir = t / "real_dir"
+            real_dir.mkdir()
+            sym_dir = t / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+            cp_sym_bak = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**self._base_env(t), "BACKUP_DIR": str(sym_dir) + "/"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_sym_bak.returncode, 0)
+            self.assertIn("BACKUP_DIR is a symlink", cp_sym_bak.stderr + cp_sym_bak.stdout)
+
+            cp_sym_mir = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**self._base_env(t), "MIRROR_DIR": str(sym_dir) + "/"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_sym_mir.returncode, 0)
+            self.assertIn("MIRROR_DIR is a symlink", cp_sym_mir.stderr + cp_sym_mir.stdout)
+
+            # 3) Non-positive retention days refused when pruning is enabled
+            cp_ret = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**self._base_env(t), "BACKUP_PRUNE_ENABLED": "true", "BACKUP_RETENTION_DAYS": "0"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_ret.returncode, 0)
+            self.assertIn("BACKUP_RETENTION_DAYS", cp_ret.stderr + cp_ret.stdout)
+
+    def test_backup_rclone_validation_and_verify_before_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            src.mkdir()
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            call_log = t / "rclone_calls.log"
+            fake_rclone = fake_bin / "rclone"
+            fake_rclone.write_text(
+                "#!/bin/sh\n"
+                f'echo "$@" >> "{call_log}"\n'
+                'case "$1" in\n'
+                '  listremotes) echo "cryptbak:"; exit 0 ;;\n'
+                '  copy) exit 0 ;;\n'
+                '  lsf)\n'
+                '    if [ "${FAKE_LSF_EMPTY:-0}" = "1" ]; then exit 0; fi\n'
+                '    shift\n'
+                '    for a in "$@"; do last="$a"; done\n'
+                '    echo "$last"; exit 0 ;;\n'
+                '  delete) exit 0 ;;\n'
+                'esac\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_rclone.chmod(0o755)
+            base = {
+                **self._base_env(t),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "OFFSITE_RCLONE_REMOTE": "cryptbak",
+                "OFFSITE_RCLONE_FOLDER": "safe-backups",
+                "OFFSITE_PRUNE_ENABLED": "true",
+                "OFFSITE_RETENTION_DAYS": "7",
+            }
+
+            # Unsafe folder traversal rejected before invoking rclone
+            cp_bad = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**base, "OFFSITE_RCLONE_FOLDER": "../escape"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_bad.returncode, 0)
+            self.assertFalse(call_log.exists())
+
+            # Upload missing from rclone lsf -> fail closed BEFORE rclone delete
+            cp_miss = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**base, "FAKE_LSF_EMPTY": "1"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_miss.returncode, 0)
+            self.assertIn("verification failed", cp_miss.stderr + cp_miss.stdout)
+            calls_miss = call_log.read_text(encoding="utf-8")
+            self.assertIn("copy ", calls_miss)
+            self.assertIn("lsf ", calls_miss)
+            self.assertNotIn("delete ", calls_miss)
+
+            # Upload verified by rclone lsf -> proceeds to rclone delete
+            call_log.unlink()
+            cp_ok = subprocess.run([str(BACKUP_SH)], env=base, text=True, capture_output=True, timeout=30)
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr + cp_ok.stdout)
+            calls_ok = call_log.read_text(encoding="utf-8")
+            self.assertIn("delete ", calls_ok)
+
+    def test_restore_rejects_system_dir_symlinks_and_protects_unrelated_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            db = t / "ok.db"
+            _make_wal_sqlite(db, "safe-row")
+            arch = t / "good.tar.gz"
+            with tempfile.TemporaryDirectory() as s:
+                sdir = Path(s)
+                (sdir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+                (sdir / ".env").write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+                snap = sdir / "sqlite_snapshots" / "config" / "app" / "app.db"
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                snap.write_bytes(db.read_bytes())
+                ds = sdir / "data_states"
+                ds.mkdir()
+                (ds / "media_sync_state.json").write_text("{\"ok\":true}\n", encoding="utf-8")
+                with tarfile.open(arch, "w:gz") as tf:
+                    for item in sdir.rglob("*"):
+                        tf.add(item, arcname=str(item.relative_to(sdir)), recursive=False)
+
+            # 1) Dangerous system directory rejected
+            cp_sys = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(arch)],
+                env={**os.environ, "TARGET_DIR": "/etc", "CONFIG_DIR": str(t / "cfg")},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_sys.returncode, 0)
+            self.assertIn("unsafe system directory", cp_sys.stderr + cp_sys.stdout)
+
+            # 2) Symlinked archive path rejected
+            sym_arch = t / "link.tar.gz"
+            os.symlink(arch, sym_arch)
+            cp_sym_arch = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(sym_arch)],
+                env={**os.environ, "TARGET_DIR": str(t / "tgt"), "CONFIG_DIR": str(t / "tgt" / "config")},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_sym_arch.returncode, 0)
+            self.assertIn("symlink archive", cp_sym_arch.stderr + cp_sym_arch.stdout)
+
+            # 3) Dry-run explicitly reports skipped .env when --restore-env not set
+            tgt = t / "tgt"
+            data_dir = t / "data"
+            cp_dry = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(tgt), "CONFIG_DIR": str(tgt / "config"), "DATA_DIR": str(data_dir)},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertIn(".env (skipped", cp_dry.stdout)
+
+            # 4) Destination symlink under CONFIG_DIR aborts with zero external overwrite
+            outside = t / "outside.db"
+            outside.write_bytes(b"KEEP-ME")
+            (tgt / "config" / "app").mkdir(parents=True)
+            os.symlink(outside, tgt / "config" / "app" / "app.db")
+            cp_dst_sym = subprocess.run(
+                [str(RESTORE_SH), "--yes", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(tgt), "CONFIG_DIR": str(tgt / "config")},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp_dst_sym.returncode, 0)
+            self.assertIn("destination symlink", cp_dst_sym.stderr + cp_dst_sym.stdout)
+            self.assertEqual(outside.read_bytes(), b"KEEP-ME")
+            self.assertFalse((tgt / "docker-compose.yml").exists())
+
+            # 5) Clean apply with --restore-env & --restore-data-states keeps unrelated JSON mode untouched
+            (tgt / "config" / "app" / "app.db").unlink()
+            data_dir.mkdir()
+            unrelated = data_dir / "other.json"
+            unrelated.write_text("{\"keep\":true}\n", encoding="utf-8")
+            unrelated.chmod(0o644)
+            cp_ok = subprocess.run(
+                [str(RESTORE_SH), "--yes", "--restore-env", "--restore-data-states", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(tgt), "CONFIG_DIR": str(tgt / "config"), "DATA_DIR": str(data_dir)},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr + cp_ok.stdout)
+            self.assertEqual((tgt / ".env").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((data_dir / "media_sync_state.json").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(unrelated.stat().st_mode & 0o777, 0o644)
+
+    def test_restore_blocks_running_containers_unless_stop_containers_passed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            db = t / "ok.db"
+            _make_wal_sqlite(db, "after-stop")
+            arch = t / "good.tar.gz"
+            _make_archive(arch, db.read_bytes())
+            target = t / "stack"
+            target.mkdir()
+            (target / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (target / "marker.txt").write_text("before", encoding="utf-8")
+            (target / "config" / "app").mkdir(parents=True)
+            (target / "config" / "app" / "app.db").write_bytes(b"OLD")
+
+            state_flag = t / "stopped.flag"
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                'for arg in "$@"; do\n'
+                '  if [ "$arg" = "stop" ]; then touch "' + str(state_flag) + '"; exit 0; fi\n'
+                '  if [ "$arg" = "ps" ]; then\n'
+                '    if [ -f "' + str(state_flag) + '" ]; then exit 0; fi\n'
+                '    echo "deadbeef1234"; exit 0\n'
+                '  fi\n'
+                'done\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "TARGET_DIR": str(target),
+                "CONFIG_DIR": str(target / "config"),
+            }
+
+            # Dry-run warns about running container without modifying anything
+            cp_dry = subprocess.run([str(RESTORE_SH), "--dry-run", str(arch)], env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertIn("Running container(s) detected", cp_dry.stdout)
+            self.assertFalse(state_flag.exists())
+
+            # Apply without --stop-containers fails closed
+            cp_refuse = subprocess.run([str(RESTORE_SH), "--yes", str(arch)], env=env, text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(cp_refuse.returncode, 0)
+            self.assertIn("Refusing to overwrite live SQLite", cp_refuse.stderr + cp_refuse.stdout)
+            self.assertEqual((target / "config" / "app" / "app.db").read_bytes(), b"OLD")
+
+            # Apply with --stop-containers stops container, re-verifies, and restores
+            cp_stop = subprocess.run(
+                [str(RESTORE_SH), "--yes", "--stop-containers", str(arch)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_stop.returncode, 0, cp_stop.stderr + cp_stop.stdout)
+            self.assertTrue(state_flag.exists())
+            con = sqlite3.connect(str(target / "config" / "app" / "app.db"))
+            try:
+                self.assertEqual(con.execute("SELECT label FROM items").fetchone(), ("after-stop",))
+            finally:
+                con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

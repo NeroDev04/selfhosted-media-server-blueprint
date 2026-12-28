@@ -347,26 +347,35 @@ class HttpClient:
                     status = int(resp.status)
                     raw = resp.read().decode("utf-8", errors="replace") if method_u != "HEAD" else ""
             except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                retryable = status in TRANSIENT_STATUS_CODES and (idempotent or status == 429)
-                if retryable and attempt < max_retries:
-                    delay = backoff(attempt)
-                    ra = exc.headers.get("Retry-After") if exc.headers else None
-                    delay = parse_retry_after(ra, default=delay, min_sec=0.0, max_sec=15.0)
-                    self._sleep(delay)
-                    continue
-                if status != 404:
-                    self.health.record(service, False)
-                raw_err = b""
+                retry_delay: Optional[float] = None
                 try:
-                    raw_err = exc.read(4096)
-                except Exception:
-                    raw_err = b""
-                cause = _classify_safe_http_error_detail(status, raw_err)
-                msg = f"HTTP {status} for {sanitize_url(url)}"
-                if cause:
-                    msg = f"{msg} ({cause})"
-                return status, None, msg
+                    status = int(exc.code)
+                    retryable = status in TRANSIENT_STATUS_CODES and (idempotent or status == 429)
+                    if retryable and attempt < max_retries:
+                        delay = backoff(attempt)
+                        ra = exc.headers.get("Retry-After") if exc.headers else None
+                        retry_delay = parse_retry_after(ra, default=delay, min_sec=0.0, max_sec=15.0)
+                    else:
+                        if status != 404:
+                            self.health.record(service, False)
+                        raw_err = b""
+                        try:
+                            raw_err = exc.read(4096)
+                        except Exception:
+                            raw_err = b""
+                        cause = _classify_safe_http_error_detail(status, raw_err)
+                        msg = f"HTTP {status} for {sanitize_url(url)}"
+                        if cause:
+                            msg = f"{msg} ({cause})"
+                        return status, None, msg
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                if retry_delay is not None:
+                    self._sleep(retry_delay)
+                    continue
             except Exception as exc:
                 if idempotent and attempt < max_retries:
                     self._sleep(backoff(attempt))
@@ -415,8 +424,14 @@ class HttpClient:
                 raw = resp.read(max_bytes).decode("utf-8", errors="replace") if method_u != "HEAD" else ""
                 return status, ctype, raw, None
         except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            return status, "", "", f"HTTP {status} for {sanitize_url(url)}"
+            try:
+                status = int(exc.code)
+                return status, "", "", f"HTTP {status} for {sanitize_url(url)}"
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
         except Exception as exc:
             return None, "", "", f"{type(exc).__name__}: {sanitize_text(exc)}"
 

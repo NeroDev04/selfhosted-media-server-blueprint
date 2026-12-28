@@ -496,6 +496,13 @@ class JellyfinApiClient(_BaseClient):
         return items if isinstance(items, list) else None
 
 
+def _strict_positive_tag_id(raw: Any) -> Optional[int]:
+    """Return a strict positive JSON integer tag ID, rejecting bool, float, NaN/Inf, strings, zero, and negatives."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw > 0 else None
+
+
 class ArrApiClient(_BaseClient):
     """Generic v3 API client compatible with Sonarr and Radarr."""
 
@@ -533,11 +540,24 @@ class ArrApiClient(_BaseClient):
         data = self._get("/api/v3/tag", headers=self._headers(), timeout=timeout)
         if not isinstance(data, list):
             return None
-        return {
-            int(t["id"]): str(t.get("label", ""))
-            for t in data
-            if isinstance(t, dict) and "id" in t
-        }
+        parsed: dict[int, str] = {}
+        seen_labels: dict[str, int] = {}
+        for entry in data:
+            if not isinstance(entry, dict) or "id" not in entry:
+                return None
+            tid = _strict_positive_tag_id(entry["id"])
+            if tid is None or tid in parsed:
+                return None
+            raw_label = entry.get("label", "")
+            if not isinstance(raw_label, str):
+                return None
+            norm_label = raw_label.strip().lower()
+            if norm_label:
+                if norm_label in seen_labels and seen_labels[norm_label] != tid:
+                    return None
+                seen_labels[norm_label] = tid
+            parsed[tid] = raw_label
+        return parsed
 
     def library(self, endpoint: str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
         data = self._get(endpoint, headers=self._headers(), timeout=timeout)
@@ -581,9 +601,11 @@ class ArrApiClient(_BaseClient):
         if existing is None:
             return None
         target = label.strip().lower()
-        for tid, tlabel in existing.items():
-            if tlabel.strip().lower() == target:
-                return tid
+        matches = [tid for tid, tlabel in existing.items() if tlabel.strip().lower() == target]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return None
         status, payload, err = self.http.request(
             "POST",
             f"{self.base_url}/api/v3/tag",
@@ -594,7 +616,14 @@ class ArrApiClient(_BaseClient):
             max_retries=0,
         )
         if err is None and status is not None and 200 <= status < 300 and isinstance(payload, dict) and "id" in payload:
-            return int(payload["id"])
+            tid = _strict_positive_tag_id(payload["id"])
+            if tid is None:
+                return None
+            if "label" in payload:
+                raw_label = payload["label"]
+                if not isinstance(raw_label, str) or raw_label.strip().lower() != target:
+                    return None
+            return tid
         return None
 
     def update_item(self, endpoint: str, item: dict[str, Any], *, timeout: float = 10.0) -> bool:

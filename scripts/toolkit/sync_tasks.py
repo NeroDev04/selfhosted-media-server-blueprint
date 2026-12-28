@@ -1891,6 +1891,7 @@ def run_deletion_sync_task(
     favorite_keys: Optional[set[str]] = None,
     require_favorites: bool = False,
     active_terms: Optional[set[str]] = None,
+    active_queue_keys: Optional[set[str]] = None,
     require_active_terms: bool = False,
     media_dir: str = "",
     guard: Any = None,
@@ -1961,6 +1962,7 @@ def run_deletion_sync_task(
                 active_keys.update(identity_keys(sess["NowPlayingItem"]))
     fav_keys = set(favorite_keys or set())
     dl_terms = set(active_terms or set())
+    active_q_keys = set(active_queue_keys or set())
 
     pending_targets: list[tuple[str, Any, str, dict[str, Any], str, str]] = []
     title_counts: dict[tuple[str, str], int] = {}
@@ -2017,7 +2019,8 @@ def run_deletion_sync_task(
             if not title_raw or not nt or title_counts.get((app_name, nt), 0) > 1:
                 result["skipped_protected"] += 1
                 continue
-            if dl_terms and _matches_any_title(title_raw, dl_terms):
+            q_key = f"arr_queue:{app_name}:{item['id']}"
+            if (active_q_keys and q_key in active_q_keys) or (dl_terms and _matches_any_title(title_raw, dl_terms)):
                 result["skipped_protected"] += 1
                 if missing_tracker is not None:
                     missing_tracker.observe(mkey, present=True, now=ts)
@@ -2172,7 +2175,8 @@ def run_deletion_sync_task(
                 result["ok"] = False
                 break
             ik_item = identity_keys(item)
-            if (pv_active and (ik_item & pv_active)) or (pv_favs and (ik_item & pv_favs)) or (pv_terms and _matches_any_title(str(item.get("title") or title), pv_terms)):
+            q_key = f"arr_queue:{app_name}:{item.get('id')}"
+            if (pv_active and ((ik_item & pv_active) or q_key in pv_active)) or (pv_favs and (ik_item & pv_favs)) or (pv_terms and _matches_any_title(str(item.get("title") or title), pv_terms)):
                 result["errors"].append(f"item_protected_before_delete:{app_name}:{item.get('id')}")
                 result["failed_items"].append({"service": app_name, "id": item.get("id")})
                 result["ok"] = False
@@ -3768,8 +3772,9 @@ def run_sab_tuning_apply_task(
     apply_actions: bool,
 ) -> dict[str, Any]:
     """Optional read-before-write SABnzbd misc tuning apply with rollback backup snapshot."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "errors": [], "blocked": False}
+    result: dict[str, Any] = {"enabled": True, "ok": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "errors": [], "blocked": False}
     if not getattr(sab, "configured", False) or not isinstance(misc_cfg, dict):
+        result["ok"] = False
         result["blocked"] = True
         result["reason"] = "sabnzbd misc config unavailable"
         return result
@@ -3782,6 +3787,7 @@ def run_sab_tuning_apply_task(
             if sab.set_misc_config(key, target_val):
                 result["applied"].append({"keyword": key, "to": target_val})
             else:
+                result["ok"] = False
                 result["errors"].append(f"set_misc_failed:{key}")
     return result
 

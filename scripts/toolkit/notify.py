@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .http_client import _NO_REDIRECT_NO_PROXY_OPENER, parse_retry_after, sanitize_text
+from .http_client import _NO_REDIRECT_NO_PROXY_OPENER, extract_http_retry_after, sanitize_text
 
 RATE_LIMIT_MAX_COOLDOWN_SEC = 60.0
 
@@ -150,24 +150,14 @@ class WebhookNotifier:
                 if 300 <= exc.code < 400:
                     return False, "redirect_rejected"
                 if exc.code == 429:
-                    raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                    body_ra = None
-                    try:
-                        raw_body = exc.read(4096).decode("utf-8", errors="ignore")
-                        parsed_body = json.loads(raw_body) if raw_body.strip() else None
-                        if isinstance(parsed_body, dict):
-                            body_ra = parsed_body.get("retry_after")
-                    except Exception:
-                        body_ra = None
-                    retry_after = parse_retry_after(
-                        raw_ra,
+                    retry_after = extract_http_retry_after(
+                        exc,
                         default=5.0,
                         min_sec=1.0,
                         max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                        body_retry_after=body_ra,
                     )
                     with self._lock:
-                        self._cooldown_until = time.monotonic() + retry_after
+                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
                     return False, "http_429"
                 if exc.code not in (400, 413):
                     return False, f"http_{exc.code}"
@@ -191,24 +181,14 @@ class WebhookNotifier:
             if 300 <= exc.code < 400:
                 return False, "redirect_rejected"
             if exc.code == 429:
-                raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                body_ra = None
-                try:
-                    raw_body = exc.read(4096).decode("utf-8", errors="ignore")
-                    parsed_body = json.loads(raw_body) if raw_body.strip() else None
-                    if isinstance(parsed_body, dict):
-                        body_ra = parsed_body.get("retry_after")
-                except Exception:
-                    body_ra = None
-                retry_after = parse_retry_after(
-                    raw_ra,
+                retry_after = extract_http_retry_after(
+                    exc,
                     default=5.0,
                     min_sec=1.0,
                     max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                    body_retry_after=body_ra,
                 )
                 with self._lock:
-                    self._cooldown_until = time.monotonic() + retry_after
+                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
                 return False, "http_429"
             return False, f"http_{exc.code}"
         except Exception as exc:

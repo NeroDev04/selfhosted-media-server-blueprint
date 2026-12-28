@@ -1273,6 +1273,26 @@ def render_pipeline_movie_card(
     }
 
 
+def _banner_meta_fp(
+    title: str,
+    quality_tag: str,
+    media_type: str,
+    lang: str,
+    poster_url: str,
+    backdrop_url: str,
+    poster_bytes: Optional[bytes],
+    backdrop_bytes: Optional[bytes],
+) -> str:
+    """Compute a deterministic fingerprint for static banner inputs before artwork fetches."""
+    return hashlib.sha256(
+        (
+            f"{title}|{quality_tag}|{media_type}|{lang}|{poster_url}|{backdrop_url}|"
+            f"{hashlib.sha256(poster_bytes).hexdigest()[:16] if poster_bytes else ''}|"
+            f"{hashlib.sha256(backdrop_bytes).hexdigest()[:16] if backdrop_bytes else ''}"
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 def _render_indexing_payload(
     card: dict[str, Any],
     *,
@@ -1286,6 +1306,9 @@ def _render_indexing_payload(
     show_requester: bool,
     show_storage: bool,
     minimize_data: bool,
+    allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+    resolve_poster_dns: bool = True,
+    poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
 ) -> dict[str, Any]:
     eff_lang = lang if lang in ("en", "de") else "en"
     cat_word = ("Serie" if eff_lang == "de" else "Series") if card.get("m_type") == "tv" else ("Film" if eff_lang == "de" else "Movie")
@@ -1307,6 +1330,9 @@ def _render_indexing_payload(
         color=COLOR_INDEXING,
         footer=f"{src_label}  ·  {footer_txt}",
         poster_url="" if minimize_data else str(card.get("poster_url") or ""),
+        allowed_poster_hosts=allowed_poster_hosts,
+        resolve_poster_dns=resolve_poster_dns,
+        poster_resolver_fn=poster_resolver_fn,
         card_style=card_style,
         has_banner=has_banner,
     )
@@ -1327,6 +1353,9 @@ def _render_failed_payload(
     show_requester: bool,
     show_storage: bool,
     minimize_data: bool,
+    allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+    resolve_poster_dns: bool = True,
+    poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
 ) -> dict[str, Any]:
     eff_lang = lang if lang in ("en", "de") else "en"
     cat_word = ("Serie" if eff_lang == "de" else "Series") if card.get("m_type") == "tv" else ("Film" if eff_lang == "de" else "Movie")
@@ -1350,6 +1379,9 @@ def _render_failed_payload(
         color=COLOR_ERROR,
         footer=f"{src_label}  ·  {author_txt}",
         poster_url="" if minimize_data else str(card.get("poster_url") or ""),
+        allowed_poster_hosts=allowed_poster_hosts,
+        resolve_poster_dns=resolve_poster_dns,
+        poster_resolver_fn=poster_resolver_fn,
         card_style=card_style,
         has_banner=has_banner,
     )
@@ -1372,6 +1404,9 @@ def _render_success_payload(
     show_requester: bool,
     show_storage: bool,
     minimize_data: bool,
+    allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
+    resolve_poster_dns: bool = True,
+    poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
 ) -> dict[str, Any]:
     eff_lang = lang if lang in ("en", "de") else "en"
     is_tv = card.get("m_type", "tv") == "tv"
@@ -1418,6 +1453,9 @@ def _render_success_payload(
         footer=f"{src_label}  ·  {footer_txt}",
         item_url=item_url,
         poster_url="" if minimize_data else str(card.get("poster_url") or ""),
+        allowed_poster_hosts=allowed_poster_hosts,
+        resolve_poster_dns=resolve_poster_dns,
+        poster_resolver_fn=poster_resolver_fn,
         card_style=card_style,
         has_banner=has_banner,
     )
@@ -1938,13 +1976,16 @@ class PipelineCardManager:
         eff_poster_url = "" if self.minimize_data else str(group.get("poster_url") or "")
         eff_backdrop_url = "" if self.minimize_data else str(group.get("backdrop_url") or group.get("banner_url") or "")
         meta_fp = (
-            hashlib.sha256(
-                (
-                    f"{eff_banner_title}|{quality_tag}|{m_type}|{self.lang}|{eff_poster_url}|{eff_backdrop_url}|"
-                    f"{hashlib.sha256(raw_poster_b).hexdigest()[:16] if raw_poster_b else ''}|"
-                    f"{hashlib.sha256(raw_backdrop_b).hexdigest()[:16] if raw_backdrop_b else ''}"
-                ).encode("utf-8")
-            ).hexdigest()
+            _banner_meta_fp(
+                eff_banner_title,
+                quality_tag,
+                m_type,
+                self.lang,
+                eff_poster_url,
+                eff_backdrop_url,
+                raw_poster_b,
+                raw_backdrop_b,
+            )
             if self.banners_enabled
             else ""
         )
@@ -2356,6 +2397,9 @@ class PipelineCardManager:
                     show_requester=self.show_requester,
                     show_storage=self.show_storage,
                     minimize_data=self.minimize_data,
+                    allowed_poster_hosts=self.allowed_poster_hosts,
+                    resolve_poster_dns=self.resolve_poster_dns,
+                    poster_resolver_fn=self.poster_resolver_fn,
                 )
                 alt = static_banner_alt(
                     str(card.get("display_header") or title),
@@ -2439,6 +2483,9 @@ class PipelineCardManager:
                 show_requester=self.show_requester,
                 show_storage=self.show_storage,
                 minimize_data=self.minimize_data,
+                allowed_poster_hosts=self.allowed_poster_hosts,
+                resolve_poster_dns=self.resolve_poster_dns,
+                poster_resolver_fn=self.poster_resolver_fn,
             )
             alt = static_banner_alt(
                 str(card.get("display_header") or card.get("title") or "Media item"),
@@ -2506,12 +2553,15 @@ class PipelineCardManager:
             if not apply_actions:
                 return
             req_info = card.get("req_info") if self.show_requester else None
+            b_title = str(card.get("display_header") or card.get("title") or "Media item")
+            b_quality = str(card.get("quality_tag") or "")
+            b_type = str(card.get("m_type") or "tv")
             keep_hero = bool(self.banners_enabled and card.get("has_banner") and card.get("banner_fp"))
             hero_png = (
                 render_media_banner(
-                    title=str(card.get("display_header") or card.get("title") or "Media item"),
-                    quality=str(card.get("quality_tag") or ""),
-                    media_type=str(card.get("m_type") or "tv"),
+                    title=b_title,
+                    quality=b_quality,
+                    media_type=b_type,
                     lang=self.lang,
                 )
                 if (self.banners_enabled and not keep_hero)
@@ -2530,11 +2580,14 @@ class PipelineCardManager:
                 show_requester=self.show_requester,
                 show_storage=self.show_storage,
                 minimize_data=self.minimize_data,
+                allowed_poster_hosts=self.allowed_poster_hosts,
+                resolve_poster_dns=self.resolve_poster_dns,
+                poster_resolver_fn=self.poster_resolver_fn,
             )
             alt = static_banner_alt(
-                str(card.get("display_header") or card.get("title") or "Media item"),
-                str(card.get("quality_tag") or ""),
-                media_type=str(card.get("m_type") or "tv"),
+                b_title,
+                b_quality,
+                media_type=b_type,
                 lang=self.lang,
             ) if hero_png else ""
             ok, status = self.transport.edit_message(
@@ -2546,12 +2599,28 @@ class PipelineCardManager:
                 clear_attachments=(not has_b and bool(card.get("has_banner"))),
             )
             if ok:
+                if keep_hero:
+                    b_fp = str(card.get("banner_fp") or "")
+                    b_meta_fp = str(card.get("banner_meta_fp") or "")
+                elif hero_png:
+                    b_fp = banner_static_fingerprint(
+                        title=b_title,
+                        quality=b_quality,
+                        media_type=b_type,
+                        lang=self.lang,
+                    )
+                    b_meta_fp = _banner_meta_fp(b_title, b_quality, b_type, self.lang, "", "", None, None)
+                else:
+                    b_fp = ""
+                    b_meta_fp = ""
                 card.update(
                     {
                         "last_stage": STAGE_INDEXING,
                         "last_pct": 95,
                         "last_update": now_epoch,
                         "has_banner": has_b,
+                        "banner_fp": b_fp,
+                        "banner_meta_fp": b_meta_fp,
                     }
                 )
             elif status == "http_404":

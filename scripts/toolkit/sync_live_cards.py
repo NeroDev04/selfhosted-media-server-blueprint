@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .http_client import parse_retry_after, sanitize_text
+from .http_client import extract_http_retry_after, sanitize_text
 from .media_titles import extract_canonical_title, normalize_title
 from .sync_banners import (
     BANNER_FILENAME,
@@ -813,23 +813,13 @@ class DiscordLiveTransport:
                 self._apply_error_backoff()
                 return status, None, "redirect_rejected"
             if status == 429:
-                raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                body_ra = None
-                try:
-                    raw_body = exc.read(4096).decode("utf-8", errors="ignore")
-                    parsed_body = json.loads(raw_body) if raw_body.strip() else None
-                    if isinstance(parsed_body, dict):
-                        body_ra = parsed_body.get("retry_after")
-                except Exception:
-                    body_ra = None
-                retry_after = parse_retry_after(
-                    raw_ra,
+                retry_after = extract_http_retry_after(
+                    exc,
                     default=5.0,
                     min_sec=1.0,
                     max_sec=RATE_LIMIT_MAX_COOLDOWN_SEC,
-                    body_retry_after=body_ra,
                 )
-                self._cooldown_until = self._time() + retry_after
+                self._cooldown_until = max(self._cooldown_until, self._time() + retry_after)
                 return 429, None, "http_429"
             if status >= 500:
                 self._apply_error_backoff()

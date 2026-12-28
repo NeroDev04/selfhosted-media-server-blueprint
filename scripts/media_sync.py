@@ -74,6 +74,7 @@ from toolkit.sync_media_ops import (  # noqa: E402
     check_library_consistency,
     classify_queue_record,
     evaluate_failed_requests,
+    is_delayed_queue_record,
     queue_tracker_key,
     sab_status_map,
 )
@@ -593,23 +594,10 @@ class MediaSyncRuntime:
             summary["scan_guard"] = {k: v for k, v in sg_res.items() if k != "cards"}
             if sg_blocked:
                 m_errs = list(sg_res["errors"]) or [f"scan_guard:{sg_res['status']}"]
-            for _dedup_k, sg_card in sg_res["cards"]:
+            for dedup_k, sg_card in sg_res["cards"]:
                 summary["events"].append(sg_card)
-                if self.s.scan_guard_alerts_enabled and self.apply_mode and self.notifier.enabled:
-                    eff_lang = self.notifier.lang if self.notifier.lang in ("en", "de") else "en"
-                    payload = card_to_webhook_payload(
-                        sg_card,
-                        notify_format=self.s.notify_format,
-                        source="media-sync",
-                        lang=eff_lang,
-                        card_style=self.s.discord_card_style,
-                    )
-                    self.notifier.send(
-                        payload.get("title", sg_card["title"]),
-                        sg_card.get("lines", []),
-                        severity=sg_card["severity"],
-                        lang=eff_lang,
-                    )
+                if self.s.scan_guard_alerts_enabled:
+                    self._emit_card(dedup_k, sg_card, now=now)
         summary["mount_ok"] = m_ok
         storage_blocked = bool(sg_blocked or not m_ok)
         if not m_ok:
@@ -754,7 +742,7 @@ class MediaSyncRuntime:
                 if records is None:
                     summary["errors"].append(f"{app_name}: queue unavailable")
                     continue
-                if records:
+                if any(isinstance(r, dict) and not is_delayed_queue_record(r) for r in records):
                     summary["active_work"] = True
                 active_tkeys: set[str] = set()
                 for rec in records:

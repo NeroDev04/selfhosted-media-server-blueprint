@@ -77,7 +77,9 @@ done
 
 TIMESTAMP="$(date -u +"%Y%m%d_%H%M%S")"
 BACKUP_FILE="${BACKUP_DIR}/${ARCHIVE_PREFIX}_${TIMESTAMP}.tar.gz"
+MIRROR_FILE=""
 SNAPSHOT_STAGE=""
+BACKUP_PHASE="preflight"
 
 log() {
     echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] $*"
@@ -88,6 +90,10 @@ is_true() {
         1|true|TRUE|yes|YES|on|ON) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+is_positive_int() {
+    [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
 }
 
 send_failure_alert() {
@@ -118,17 +124,80 @@ on_exit() {
     if [ -n "${SNAPSHOT_STAGE:-}" ]; then
         rm -rf "$SNAPSHOT_STAGE"
     fi
+    if [ -n "${BACKUP_FILE:-}" ]; then
+        rm -f "${BACKUP_FILE}.tmp"
+    fi
+    if [ -n "${MIRROR_FILE:-}" ]; then
+        rm -f "${MIRROR_FILE}.tmp"
+    fi
     if [ "$rc" -ne 0 ] && [ "$DRY_RUN" = false ]; then
-        send_failure_alert "$rc" "backup_configs.sh failed for configured SOURCE_DIR."
+        send_failure_alert "$rc" "backup_configs.sh failed during phase '${BACKUP_PHASE}'."
     fi
 }
 trap on_exit EXIT
 
 log "Starting configuration backup (dry-run=${DRY_RUN})..."
 
+strip_trailing_slashes() {
+    local p="$1"
+    while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
+
+BACKUP_DIR="$(strip_trailing_slashes "$BACKUP_DIR")"
+CONFIG_DIR="$(strip_trailing_slashes "$CONFIG_DIR")"
+if [ -n "$DATA_DIR" ]; then
+    DATA_DIR="$(strip_trailing_slashes "$DATA_DIR")"
+fi
+if [ -n "$MIRROR_DIR" ]; then
+    MIRROR_DIR="$(strip_trailing_slashes "$MIRROR_DIR")"
+fi
+
 if [ ! -f "${SOURCE_DIR}/docker-compose.yml" ]; then
     log "ERROR: docker-compose.yml not found in ${SOURCE_DIR}" >&2
     exit 1
+fi
+if [ -L "$BACKUP_DIR" ]; then
+    log "ERROR: BACKUP_DIR is a symlink: ${BACKUP_DIR}. Refusing backup write." >&2
+    exit 1
+fi
+if [ -L "$CONFIG_DIR" ]; then
+    log "ERROR: CONFIG_DIR is a symlink: ${CONFIG_DIR}. Refusing backup." >&2
+    exit 1
+fi
+if [ -n "$MIRROR_DIR" ] && [ -L "$MIRROR_DIR" ]; then
+    log "ERROR: MIRROR_DIR is a symlink: ${MIRROR_DIR}. Refusing mirror write." >&2
+    exit 1
+fi
+if ! [[ "${MIN_SQLITE_DBS:-0}" =~ ^[0-9]+$ ]]; then
+    log "ERROR: MIN_SQLITE_DBS must be a non-negative integer (got '${MIN_SQLITE_DBS}')." >&2
+    exit 1
+fi
+if is_true "$BACKUP_PRUNE_ENABLED"; then
+    if ! is_positive_int "$BACKUP_RETENTION_DAYS"; then
+        log "ERROR: BACKUP_RETENTION_DAYS must be a positive integer >= 1." >&2
+        exit 1
+    fi
+    if [ -n "$MIRROR_DIR" ] && ! is_positive_int "$MIRROR_RETENTION_DAYS"; then
+        log "ERROR: MIRROR_RETENTION_DAYS must be a positive integer >= 1." >&2
+        exit 1
+    fi
+fi
+if [ -n "$OFFSITE_RCLONE_REMOTE" ]; then
+    if ! [[ "$OFFSITE_RCLONE_REMOTE" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+        log "ERROR: Invalid OFFSITE_RCLONE_REMOTE name (use remote name without ':' or path characters)." >&2
+        exit 1
+    fi
+    if [ -z "$OFFSITE_RCLONE_FOLDER" ] || [[ "$OFFSITE_RCLONE_FOLDER" == /* ]] || [[ "$OFFSITE_RCLONE_FOLDER" == */ ]] || [[ "$OFFSITE_RCLONE_FOLDER" == *\\* ]] || [[ "$OFFSITE_RCLONE_FOLDER" == *".."* ]] || [[ "$OFFSITE_RCLONE_FOLDER" =~ [[:cntrl:]] ]]; then
+        log "ERROR: Invalid OFFSITE_RCLONE_FOLDER (must be a safe relative folder path)." >&2
+        exit 1
+    fi
+    if is_true "$OFFSITE_PRUNE_ENABLED" && ! is_positive_int "$OFFSITE_RETENTION_DAYS"; then
+        log "ERROR: OFFSITE_RETENTION_DAYS must be a positive integer >= 1." >&2
+        exit 1
+    fi
 fi
 
 if [ "$DRY_RUN" = true ]; then
@@ -136,12 +205,24 @@ if [ "$DRY_RUN" = true ]; then
         DB_COUNT="$(python3 - "$CONFIG_DIR" << 'PYEOF'
 import os, sys
 root_dir = sys.argv[1]
-skip_dirs = {"metadata", "trickplay", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
+SKIP_DIRS = {"metadata", "trickplay", "MediaCover", "introskipper", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
+SKIP_FILES = {"logs.db"}
 count = 0
 for root, dirs, files in os.walk(root_dir):
-    dirs[:] = [d for d in dirs if d not in skip_dirs]
+    rel_dir = os.path.relpath(root, root_dir)
+    rel_parts = () if rel_dir == "." else tuple(rel_dir.split(os.sep))
+    def _skip_dir(d: str) -> bool:
+        if d in SKIP_DIRS:
+            return True
+        sub = rel_parts + (d,)
+        return (
+            sub[:2] == ("recyclarr", "resources")
+            or sub[:2] == ("bazarr", "backup")
+            or (len(sub) >= 2 and sub[0] in ("sonarr", "radarr", "prowlarr") and sub[1].lower() == "backups")
+        )
+    dirs[:] = [d for d in dirs if not _skip_dir(d)]
     for name in files:
-        if not name.endswith((".db", ".sqlite", ".sqlite3")):
+        if name in SKIP_FILES or not name.endswith((".db", ".sqlite", ".sqlite3")):
             continue
         p = os.path.join(root, name)
         if os.path.islink(p):
@@ -170,6 +251,7 @@ PYEOF
     exit 0
 fi
 
+BACKUP_PHASE="sqlite_snapshot"
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 SNAPSHOT_STAGE="$(mktemp -d "${BACKUP_DIR}/.sqlite_stage_${TIMESTAMP}_XXXXXX")"
@@ -179,12 +261,13 @@ python3 - "$CONFIG_DIR" "$SNAPSHOT_STAGE" "$MIN_SQLITE_DBS" << 'PYEOF'
 import os
 import sqlite3
 import sys
+from urllib.parse import quote
 
 config_root = sys.argv[1]
 stage_dir = sys.argv[2]
 min_dbs = int(sys.argv[3])
 
-SKIP_DIRS = {"metadata", "trickplay", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
+SKIP_DIRS = {"metadata", "trickplay", "MediaCover", "introskipper", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
 SKIP_FILES = {"logs.db"}
 
 snap_root = os.path.join(stage_dir, "sqlite_snapshots")
@@ -194,23 +277,42 @@ count = 0
 errors = 0
 if os.path.isdir(config_root):
     for root, dirs, files in os.walk(config_root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        rel_dir = os.path.relpath(root, config_root)
+        rel_parts = () if rel_dir == "." else tuple(rel_dir.split(os.sep))
+        def _skip_dir(d: str) -> bool:
+            if d in SKIP_DIRS:
+                return True
+            sub = rel_parts + (d,)
+            return (
+                sub[:2] == ("recyclarr", "resources")
+                or sub[:2] == ("bazarr", "backup")
+                or (len(sub) >= 2 and sub[0] in ("sonarr", "radarr", "prowlarr") and sub[1].lower() == "backups")
+            )
+        dirs[:] = [d for d in dirs if not _skip_dir(d)]
         for name in files:
             if name in SKIP_FILES or not name.endswith((".db", ".sqlite", ".sqlite3")):
                 continue
             src_path = os.path.join(root, name)
-            if os.path.islink(src_path) or os.path.getsize(src_path) == 0:
+            if os.path.islink(src_path):
                 continue
-            with open(src_path, "rb") as fh:
-                if fh.read(16) != b"SQLite format 3\x00":
-                    continue
             rel_path = os.path.relpath(src_path, config_root)
+            try:
+                if os.path.getsize(src_path) == 0:
+                    continue
+                with open(src_path, "rb") as fh:
+                    if fh.read(16) != b"SQLite format 3\x00":
+                        continue
+            except OSError as exc:
+                errors += 1
+                print(f"[ERROR] Could not read config/{rel_path}: {exc}", file=sys.stderr)
+                continue
             dst_path = os.path.join(snap_root, "config", rel_path)
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
             src_conn = None
             dst_conn = None
             try:
-                src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=15.0)
+                src_uri = f"file:{quote(os.path.abspath(src_path), safe='/')}?mode=ro"
+                src_conn = sqlite3.connect(src_uri, uri=True, timeout=15.0)
                 dst_conn = sqlite3.connect(dst_path)
                 with dst_conn:
                     src_conn.backup(dst_conn)
@@ -239,6 +341,7 @@ if count < min_dbs:
 print(f"Snapshotted {count} SQLite database(s) cleanly.")
 PYEOF
 
+BACKUP_PHASE="tar_archive"
 ITEMS=("docker-compose.yml")
 for optional_item in compose scripts host README.md; do
     if [ -e "${SOURCE_DIR}/${optional_item}" ]; then
@@ -246,13 +349,13 @@ for optional_item in compose scripts host README.md; do
     fi
 done
 
-if is_true "$BACKUP_INCLUDE_ENV" && [ -f "${SOURCE_DIR}/.env" ]; then
+if is_true "$BACKUP_INCLUDE_ENV" && [ -f "${SOURCE_DIR}/.env" ] && [ ! -L "${SOURCE_DIR}/.env" ]; then
     log "WARN: BACKUP_INCLUDE_ENV=true - archive will contain secrets (.env). Store securely and encrypt off-site."
     ITEMS+=(".env")
 fi
 
 # Capture optional external DATA_DIR JSON state files
-if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
+if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then
     mkdir -p "${SNAPSHOT_STAGE}/data_states"
     find "$DATA_DIR" -maxdepth 1 -type f -name '*.json' -exec cp -p {} "${SNAPSHOT_STAGE}/data_states/" \;
 fi
@@ -261,6 +364,8 @@ TMP_TAR="${SNAPSHOT_STAGE}/backup.tar"
 COMMON_EXCLUDES=(
     --exclude="*/metadata*"
     --exclude="*/trickplay*"
+    --exclude="*/MediaCover*"
+    --exclude="*/introskipper*"
     --exclude="*/cache*"
     --exclude="*/Cache*"
     --exclude="*/logs*"
@@ -303,21 +408,93 @@ elif [ "$TAR_RC" -eq 1 ]; then
     log "WARN: Live file changed during archive creation (SQLite DBs snapshotted consistently)."
 fi
 
-# Append config directory separately (supports CONFIG_DIR outside SOURCE_DIR)
+# Append config directory via Python tarfile (supports CONFIG_DIR outside SOURCE_DIR
+# without fragile --transform regexes, skips symlinks/specials so restores stay valid).
 if [ -d "$CONFIG_DIR" ]; then
-    CONFIG_PARENT="$(dirname "$CONFIG_DIR")"
-    CONFIG_BASE="$(basename "$CONFIG_DIR")"
-    CONFIG_TAR_RC=0
-    tar --warning=no-file-changed \
-        --transform="s,^${CONFIG_BASE},config," \
-        "${COMMON_EXCLUDES[@]}" \
-        -rf "$TMP_TAR" \
-        -C "$CONFIG_PARENT" \
-        "$CONFIG_BASE" || CONFIG_TAR_RC=$?
-    if [ "$CONFIG_TAR_RC" -gt 1 ]; then
-        log "ERROR: Failed archiving CONFIG_DIR (exit ${CONFIG_TAR_RC})." >&2
-        exit "$CONFIG_TAR_RC"
-    fi
+    python3 - "$TMP_TAR" "$CONFIG_DIR" << 'PYEOF'
+import os
+import sys
+import tarfile
+
+tmp_tar, config_root = sys.argv[1], sys.argv[2]
+
+SKIP_DIRS = {
+    "metadata", "trickplay", "MediaCover", "introskipper",
+    "cache", "Cache", "logs", "log", "tailscale",
+    "backups", "Backups", "__pycache__",
+}
+EXCLUDED_SUFFIXES = (
+    ".sock", ".pyc",
+    ".db", ".db-wal", ".db-shm", ".db-journal",
+    ".sqlite", ".sqlite-wal", ".sqlite-shm",
+    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+    ".mkv", ".mp4", ".avi", ".part",
+)
+
+def _should_skip_dir(rel_parts: tuple[str, ...], d: str) -> bool:
+    if d in SKIP_DIRS or "transcode" in d:
+        return True
+    if d.startswith(("metadata", "trickplay", "MediaCover", "introskipper", "cache", "Cache", "logs", "backups", "Backups", "__pycache__")):
+        return True
+    sub = rel_parts + (d,)
+    if sub[:2] == ("recyclarr", "resources"):
+        return True
+    if sub[:2] == ("bazarr", "backup"):
+        return True
+    if len(sub) >= 2 and sub[0] in ("sonarr", "radarr", "prowlarr") and sub[1].lower() == "backups":
+        return True
+    return False
+
+def _should_skip_file(name: str) -> bool:
+    if name.endswith(".log") or ".log." in name or name.endswith(EXCLUDED_SUFFIXES) or "transcode" in name:
+        return True
+    return False
+
+skipped_special = 0
+with tarfile.open(tmp_tar, "a") as tf:
+    root_info = tf.gettarinfo(config_root, arcname="config")
+    root_info.mode = root_info.mode & 0o755
+    tf.addfile(root_info)
+    for root, dirs, files in os.walk(config_root, followlinks=False):
+        rel_dir = os.path.relpath(root, config_root)
+        rel_parts = () if rel_dir == "." else tuple(rel_dir.split(os.sep))
+        kept_dirs = []
+        for d in sorted(dirs):
+            full_d = os.path.join(root, d)
+            if os.path.islink(full_d):
+                skipped_special += 1
+                continue
+            if _should_skip_dir(rel_parts, d):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for d in dirs:
+            full_d = os.path.join(root, d)
+            arc = "config/" + "/".join(rel_parts + (d,))
+            info = tf.gettarinfo(full_d, arcname=arc)
+            info.mode = info.mode & 0o755
+            tf.addfile(info)
+        for name in sorted(files):
+            full_f = os.path.join(root, name)
+            if os.path.islink(full_f):
+                skipped_special += 1
+                continue
+            if _should_skip_file(name):
+                continue
+            try:
+                info = tf.gettarinfo(full_f, arcname="config/" + "/".join(rel_parts + (name,)))
+                if not info.isfile():
+                    skipped_special += 1
+                    continue
+                info.mode = info.mode & 0o755
+                with open(full_f, "rb") as fh:
+                    tf.addfile(info, fh)
+            except OSError as exc:
+                print(f"[WARN] Skipped unreadable live file during config archive: {exc}", file=sys.stderr)
+
+if skipped_special > 0:
+    print(f"WARN: Skipped {skipped_special} symlink/special entry(ies) under CONFIG_DIR so archive stays restore-safe.")
+PYEOF
 fi
 
 tar -rf "$TMP_TAR" -C "$SNAPSHOT_STAGE" sqlite_snapshots
@@ -325,40 +502,60 @@ if [ -d "${SNAPSHOT_STAGE}/data_states" ] && [ -n "$(ls -A "${SNAPSHOT_STAGE}/da
     tar -rf "$TMP_TAR" -C "$SNAPSHOT_STAGE" data_states
 fi
 
+BACKUP_PHASE="archive_validation"
 gzip -c "$TMP_TAR" > "${BACKUP_FILE}.tmp"
+chmod 600 "${BACKUP_FILE}.tmp"
 if [ ! -s "${BACKUP_FILE}.tmp" ] || ! gzip -t "${BACKUP_FILE}.tmp"; then
     log "ERROR: Compressed archive failed gzip integrity test." >&2
     rm -f "${BACKUP_FILE}.tmp"
     exit 1
 fi
-mv -f "${BACKUP_FILE}.tmp" "$BACKUP_FILE"
-chmod 600 "$BACKUP_FILE"
 
-python3 - "$BACKUP_FILE" "$MIN_SQLITE_DBS" << 'PYEOF'
-import sys, tarfile
+# Validate structure and restore-safety BEFORE committing .tmp into place.
+python3 - "${BACKUP_FILE}.tmp" "$MIN_SQLITE_DBS" << 'PYEOF'
+import posixpath
+import sys
+import tarfile
+
 archive_path = sys.argv[1]
 min_dbs = int(sys.argv[2])
 with tarfile.open(archive_path, "r:gz") as tf:
     members = tf.getmembers()
-names = {m.name for m in members if m.isfile()}
+names = set()
+for m in members:
+    name = m.name
+    if not name or name.startswith("/") or "\\" in name:
+        raise SystemExit(f"[ERROR] Unsafe path in created archive: {name!r}")
+    norm = posixpath.normpath(name)
+    if norm in (".", ""):
+        continue
+    if norm == ".." or norm.startswith("../") or "/../" in norm:
+        raise SystemExit(f"[ERROR] Path traversal in created archive: {name!r}")
+    if not (m.isfile() or m.isdir()):
+        raise SystemExit(f"[ERROR] Disallowed symlink/hardlink/special entry in created archive: {name!r}")
+    if m.isfile():
+        names.add(norm)
 if "docker-compose.yml" not in names:
     raise SystemExit("[ERROR] docker-compose.yml missing from archive.")
 snaps = [
     m for m in members
     if m.isfile()
-    and m.name.startswith("sqlite_snapshots/")
-    and m.name.endswith((".db", ".sqlite", ".sqlite3"))
+    and posixpath.normpath(m.name).startswith("sqlite_snapshots/")
+    and posixpath.normpath(m.name).endswith((".db", ".sqlite", ".sqlite3"))
     and m.size > 0
 ]
 if len(snaps) < min_dbs:
     raise SystemExit(f"[ERROR] Expected >= {min_dbs} SQLite snapshots, found {len(snaps)}.")
-print(f"Archive validated: docker-compose.yml + {len(snaps)} SQLite snapshot(s).")
+print(f"Archive validated: docker-compose.yml + {len(snaps)} SQLite snapshot(s) (restore-safe).")
 PYEOF
 
+mv -f "${BACKUP_FILE}.tmp" "$BACKUP_FILE"
+chmod 600 "$BACKUP_FILE"
 log "Backup created: ${BACKUP_FILE}"
 
-# Optional mirror copy (fail-closed mount & separate-device check)
+# Optional mirror copy (fail-closed mount & separate-device check on both GUARD_BASE and MIRROR_DIR)
 if [ -n "$MIRROR_DIR" ]; then
+    BACKUP_PHASE="mirror_copy"
     if is_true "$REQUIRE_SEPARATE_MIRROR_MOUNT"; then
         GUARD_BASE="${MEDIA_DIR:-$(dirname "$MIRROR_DIR")}"
         if [ ! -d "$GUARD_BASE" ] || [ ! -r "${GUARD_BASE}/${CANARY_NAME}" ]; then
@@ -369,6 +566,15 @@ if [ -n "$MIRROR_DIR" ]; then
         GUARD_DEV="$(stat -c '%d' "$GUARD_BASE")"
         if [ "$ROOT_DEV" = "$GUARD_DEV" ]; then
             log "ERROR: Mirror base (${GUARD_BASE}) shares device ID with /. Refusing mirror write." >&2
+            exit 1
+        fi
+        MIRROR_CHECK_PATH="$MIRROR_DIR"
+        while [ ! -e "$MIRROR_CHECK_PATH" ] && [ "$MIRROR_CHECK_PATH" != "/" ]; do
+            MIRROR_CHECK_PATH="$(dirname "$MIRROR_CHECK_PATH")"
+        done
+        MIRROR_DEV="$(stat -c '%d' "$MIRROR_CHECK_PATH")"
+        if [ "$ROOT_DEV" = "$MIRROR_DEV" ]; then
+            log "ERROR: Mirror target (${MIRROR_CHECK_PATH}) shares device ID with /. Refusing mirror write." >&2
             exit 1
         fi
     fi
@@ -384,11 +590,13 @@ if [ -n "$MIRROR_DIR" ]; then
     fi
     mv -f "${MIRROR_FILE}.tmp" "$MIRROR_FILE"
     chmod 600 "$MIRROR_FILE"
-    log "Mirror backup created: ${MIRROR_FILE}"
+    MIRROR_FILE=""
+    log "Mirror backup created under ${MIRROR_DIR}."
 fi
 
 # Opt-in retention pruning (disabled by default)
 if is_true "$BACKUP_PRUNE_ENABLED"; then
+    BACKUP_PHASE="retention_prune"
     log "Pruning local backups older than ${BACKUP_RETENTION_DAYS} days (explicitly enabled)..."
     find "$BACKUP_DIR" -maxdepth 1 -type f -name "${ARCHIVE_PREFIX}_*.tar.gz" -mtime +"$BACKUP_RETENTION_DAYS" -delete
     if [ -n "$MIRROR_DIR" ] && [ -d "$MIRROR_DIR" ]; then
@@ -400,6 +608,7 @@ fi
 
 # Optional generic off-site sync via rclone (disabled unless OFFSITE_RCLONE_REMOTE is set)
 if [ -n "$OFFSITE_RCLONE_REMOTE" ]; then
+    BACKUP_PHASE="rclone_sync"
     if ! command -v rclone >/dev/null 2>&1; then
         log "ERROR: OFFSITE_RCLONE_REMOTE is set, but rclone is not installed." >&2
         exit 1
@@ -409,8 +618,14 @@ if [ -n "$OFFSITE_RCLONE_REMOTE" ]; then
         exit 1
     fi
     DEST="${OFFSITE_RCLONE_REMOTE}:${OFFSITE_RCLONE_FOLDER}"
+    BASE_NAME="$(basename "$BACKUP_FILE")"
     log "Copying backup to configured rclone remote (${DEST}/)..."
     rclone copy --transfers 1 --retries 3 --low-level-retries 5 "$BACKUP_FILE" "${DEST}/"
+    REMOTE_FOUND="$(rclone lsf --files-only "${DEST}/" --include "$BASE_NAME" 2>/dev/null || true)"
+    if ! printf '%s\n' "$REMOTE_FOUND" | grep -Fqx "$BASE_NAME"; then
+        log "ERROR: Off-site upload verification failed (${BASE_NAME} not found at ${DEST}/). Refusing remote pruning." >&2
+        exit 1
+    fi
     if is_true "$OFFSITE_PRUNE_ENABLED"; then
         log "Pruning remote backups older than ${OFFSITE_RETENTION_DAYS} days (explicitly enabled)..."
         rclone delete "$DEST" --include "${ARCHIVE_PREFIX}_*.tar.gz" --min-age "${OFFSITE_RETENTION_DAYS}d"

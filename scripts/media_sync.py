@@ -184,6 +184,7 @@ class MediaSyncRuntime:
             settings.notify_webhook_url,
             notify_format=settings.notify_format,
             source="media-sync",
+            card_style=settings.discord_card_style,
         )
         self.cards = CardTracker(dedup_ttl_sec=settings.card_dedup_ttl_sec)
         self.breaker = RetryCircuitBreaker(
@@ -200,6 +201,7 @@ class MediaSyncRuntime:
             delete_on_complete=settings.live_cards_delete_on_complete,
             allowed_poster_hosts=settings.live_cards_poster_hosts,
             source="media-sync",
+            card_style=settings.discord_card_style,
         )
         self._access_snapshots: list[dict[str, Any]] = []
         self._access_plan_seen: dict[str, float] = {}
@@ -315,7 +317,12 @@ class MediaSyncRuntime:
         if not self.cards.should_emit(dedup_key, now=now):
             return None
         if self.apply_mode and self.notifier.enabled:
-            payload = card_to_webhook_payload(card, notify_format=self.s.notify_format, source="media-sync")
+            payload = card_to_webhook_payload(
+                card,
+                notify_format=self.s.notify_format,
+                source="media-sync",
+                card_style=self.s.discord_card_style,
+            )
             self.notifier.send(payload.get("title", card["title"]), card.get("lines", []), severity=card["severity"])
         return card
 
@@ -371,7 +378,12 @@ class MediaSyncRuntime:
             for _dedup_k, sg_card in sg_res["cards"]:
                 summary["events"].append(sg_card)
                 if self.s.scan_guard_alerts_enabled and self.apply_mode and self.notifier.enabled:
-                    payload = card_to_webhook_payload(sg_card, notify_format=self.s.notify_format, source="media-sync")
+                    payload = card_to_webhook_payload(
+                        sg_card,
+                        notify_format=self.s.notify_format,
+                        source="media-sync",
+                        card_style=self.s.discord_card_style,
+                    )
                     self.notifier.send(payload.get("title", sg_card["title"]), sg_card.get("lines", []), severity=sg_card["severity"])
         summary["mount_ok"] = m_ok
         if not m_ok:

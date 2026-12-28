@@ -72,16 +72,17 @@ send_failure_alert() {
     local rc="$1"
     local webhook="${NOTIFY_WEBHOOK_URL:-}"
     local fmt="${NOTIFY_FORMAT:-generic}"
+    local style="${DISCORD_CARD_STYLE:-modern}"
     if [ -z "$webhook" ]; then
         return 0
     fi
     PYTHONPATH="${SCRIPT_ROOT}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
-        python3 - "$webhook" "$fmt" "$rc" "$ERRORS" << 'PYEOF' >/dev/null 2>&1 || true
+        python3 - "$webhook" "$fmt" "$style" "$rc" "$ERRORS" << 'PYEOF' >/dev/null 2>&1 || true
 import sys
 from toolkit.notify import WebhookNotifier
 
-webhook, fmt, rc, errors = sys.argv[1:5]
-WebhookNotifier(webhook, notify_format=fmt, source="docker_maintenance").send(
+webhook, fmt, style, rc, errors = sys.argv[1:6]
+WebhookNotifier(webhook, notify_format=fmt, source="docker_maintenance", card_style=style).send(
     "Docker Maintenance Failed",
     [f"Exit code: {rc}", f"Errors: {errors}"],
     severity="error",

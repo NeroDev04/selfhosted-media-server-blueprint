@@ -85,16 +85,18 @@ def _load_current_toolkit() -> tuple[Any, Any]:
     return sc, slc
 
 
-def _build_cases(sc: Any, slc: Any, *, lang: str, is_after: bool) -> list[dict[str, Any]]:
+def _build_cases(sc: Any, slc: Any, *, lang: str, is_after: bool, card_style: str = "modern") -> list[dict[str, Any]]:
     is_de = lang == "de"
     cases: list[dict[str, Any]] = []
 
     def _live(key: str, label: str, **kw: Any) -> None:
+        extra: dict[str, Any] = {"card_style": card_style} if is_after else {}
         payload = slc.build_live_embed_payload(
             source="media-sync",
             lang=lang,
             resolve_poster_dns=True,
             poster_resolver_fn=MOCK_PUBLIC_DNS,
+            **extra,
             **kw,
         )
         assert payload["allowed_mentions"] == {"parse": []}
@@ -119,7 +121,7 @@ def _build_cases(sc: Any, slc: Any, *, lang: str, is_after: bool) -> list[dict[s
         progress_pct=100.0,
         size_mb=1480.0,
         quality="1080p / H.264",
-        detail="Import läuft." if is_de else "Import in progress.",
+        detail="Wird in die Bibliothek übernommen." if is_de else "Moving into media library.",
     )
     _live(
         "completed",
@@ -185,14 +187,35 @@ def _build_cases(sc: Any, slc: Any, *, lang: str, is_after: bool) -> list[dict[s
         ],
         severity="warn",
     )
-    ev_kwargs: dict[str, Any] = {"notify_format": "discord", "source": "media-sync"}
+    ev_kwargs: dict[str, Any] = {"notify_format": "discord", "source": "media-sync", "lang": lang}
     if is_after:
-        ev_kwargs["lang"] = lang
+        ev_kwargs["card_style"] = card_style
     ev_payload = sc.card_to_webhook_payload(ev_card, **ev_kwargs)
     assert ev_payload["allowed_mentions"] == {"parse": []}
     cases.append({"key": "status_event", "label": "Status-/Ereigniskarte" if is_de else "Status / Event card", "payload": ev_payload})
 
-    if is_after and hasattr(slc, "build_panorama_embed_payload"):
+    # Reproduces real-world notify EN/DE error card with 3 KV lines & long values.
+    err_lines = (
+        [
+            "Dienst: radarr",
+            "Ursache: Import wegen fehlendem Schreibrecht blockiert",
+            "Maßnahme: Lokalen Container-Status und Warteschlange prüfen",
+        ]
+        if is_de
+        else [
+            "Service: radarr",
+            "Reason: Import blocked due to unreadable mount target",
+            "Action: Verify local container health and queue status",
+        ]
+    )
+    err_title = "Radarr-Import fehlgeschlagen" if is_de else "Radarr Import Failed"
+    err_extra: dict[str, Any] = {"card_style": card_style} if is_after else {}
+    err_payload = sc._format_discord_status_embed(err_title, err_lines, severity="error", source="media-sync", lang=lang, **err_extra)
+    assert err_payload["allowed_mentions"] == {"parse": []}
+    cases.append({"key": "notify_error", "label": "Fehler-Benachrichtigung (3 KV)" if is_de else "Notify error alert (3 KV)", "payload": err_payload})
+
+    if hasattr(slc, "build_panorama_embed_payload"):
+        pano_extra: dict[str, Any] = {"card_style": card_style} if is_after else {}
         pano_payload = slc.build_panorama_embed_payload(
             [
                 {"title": "Example Documentary (2025)", "stage": "Downloading", "progress_pct": 64.0, "size_mb": 2048.0},
@@ -203,6 +226,7 @@ def _build_cases(sc: Any, slc: Any, *, lang: str, is_after: bool) -> list[dict[s
             ],
             lang=lang,
             source="media-sync",
+            **pano_extra,
         )
         assert pano_payload["allowed_mentions"] == {"parse": []}
         cases.append({"key": "panorama", "label": "Panorama-Übersicht" if is_de else "Panorama overview", "payload": pano_payload})
@@ -250,7 +274,8 @@ def _render_embed_html(payload: dict[str, Any] | None, *, absent_note: str = "")
     if emb.get("author", {}).get("name"):
         author_html = f'<div class="e-author">{html.escape(emb["author"]["name"])}</div>'
     title_html = f'<div class="e-title">{html.escape(emb.get("title", ""))}</div>'
-    desc_html = f'<div class="e-desc">{_md_to_html(emb.get("description", ""))}</div>'
+    desc_raw = emb.get("description", "")
+    desc_html = f'<div class="e-desc">{_md_to_html(desc_raw)}</div>' if desc_raw else ""
 
     fields_html = ""
     fields = emb.get("fields") or []
@@ -323,13 +348,14 @@ body {
 .e-desc code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
   font-size: 12px;
-  line-height: 1;
+  line-height: 1.1;
   background: #1e1f22;
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 3px;
-  color: #f2f3f5;
-  letter-spacing: 0;
+  color: #38bdf8;
+  letter-spacing: 0.04em;
   font-variant-numeric: tabular-nums;
+  vertical-align: baseline;
 }
 .e-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; margin-top: 10px; }
 .field.full { grid-column: 1 / -1; }
@@ -357,7 +383,7 @@ def _wrap_page(inner: str, *, width: int) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render Before/After Discord embed PNG previews from real Python renderers.")
-    parser.add_argument("--before-ref", default="fc38fb4", help="Git commit/ref for BEFORE payloads.")
+    parser.add_argument("--before-ref", default="8df685e", help="Git commit/ref for BEFORE payloads.")
     parser.add_argument("--out-dir", type=Path, default=Path("card-previews"), help="Directory for output PNGs & JSON report.")
     parser.add_argument("--docs-preview-dir", type=Path, default=None, help="Optional dir to save compact showcase PNGs (discord-cards-en.png / -de.png).")
     args = parser.parse_args(argv)
@@ -388,7 +414,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 for lang in ("en", "de"):
                     before_cases = _build_cases(b_sc, b_slc, lang=lang, is_after=False)
-                    after_cases = _build_cases(a_sc, a_slc, lang=lang, is_after=True)
+                    after_cases = _build_cases(a_sc, a_slc, lang=lang, is_after=True, card_style="modern")
+                    classic_cases = _build_cases(a_sc, a_slc, lang=lang, is_after=True, card_style="classic")
                     rows_html: list[str] = []
 
                     for bc, ac in zip(before_cases, after_cases):
@@ -397,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
                             f'<div class="compare-grid">'
                             f'<div class="discord-bg"><div class="col-tag">BEFORE ({html.escape(args.before_ref[:7])})</div>'
                             f'{_render_embed_html(bc["payload"], absent_note=bc.get("absent_note", ""))}</div>'
-                            f'<div class="discord-bg"><div class="col-tag after">AFTER (this PR)</div>'
+                            f'<div class="discord-bg"><div class="col-tag after">AFTER modern (default)</div>'
                             f'{_render_embed_html(ac["payload"])}</div>'
                             f'</div>'
                         )
@@ -409,14 +436,35 @@ def main(argv: list[str] | None = None) -> int:
                         generated.append({"file": cmp_path.name, "bytes": cmp_path.stat().st_size})
 
                     title = "Discord-Karten: Vorher / Nachher (DE, synthetische Daten)" if lang == "de" else "Discord Cards: Before / After (EN, synthetic fixtures)"
-                    sub = f"Gerendert aus echten Python-Embed-Payloads · Basis {args.before_ref[:7]} vs. Arbeitsstand · 0 externe Requests" if lang == "de" else f"Rendered from real Python embed payloads · Base {args.before_ref[:7]} vs. working tree · 0 external requests"
+                    sub = f"Gerendert aus echten Python-Embed-Payloads · Basis {args.before_ref[:7]} vs. modern (Standard) · 0 externe Requests" if lang == "de" else f"Rendered from real Python embed payloads · Base {args.before_ref[:7]} vs. modern (default) · 0 external requests"
                     sheet_html = f'<h1 class="sheet-title">{html.escape(title)}</h1><p class="sheet-sub">{html.escape(sub)}</p>{"".join(rows_html)}'
                     page.set_content(_wrap_page(sheet_html, width=1140), wait_until="load")
                     ov_path = args.out_dir / f"overview_compare_{lang}.png"
                     page.screenshot(path=str(ov_path), full_page=True)
                     generated.append({"file": ov_path.name, "bytes": ov_path.stat().st_size})
 
-                    # Representative compact showcase (AFTER only: downloading, failed, unknown, panorama)
+                    # Side-by-side comparison of DISCORD_CARD_STYLE=modern (default) vs. classic (opt-in)
+                    mc_keys = ("downloading", "importing", "failed", "unknown", "notify_error", "panorama")
+                    mod_by = {ac["key"]: ac for ac in after_cases}
+                    cls_by = {cc["key"]: cc for cc in classic_cases}
+                    mc_rows = "".join(
+                        f'<div class="row-head">{html.escape(mod_by[k]["label"])}</div>'
+                        f'<div class="compare-grid">'
+                        f'<div class="discord-bg"><div class="col-tag after">DISCORD_CARD_STYLE=modern (default)</div>'
+                        f'{_render_embed_html(mod_by[k]["payload"])}</div>'
+                        f'<div class="discord-bg"><div class="col-tag">DISCORD_CARD_STYLE=classic (opt-in)</div>'
+                        f'{_render_embed_html(cls_by[k]["payload"])}</div>'
+                        f'</div>'
+                        for k in mc_keys
+                    )
+                    mc_title = "Discord-Kartenstile: modern vs. classic (DE)" if lang == "de" else "Discord Card Styles: modern vs. classic (EN)"
+                    mc_sub = "Beide Stile nutzen dieselbe Sicherheits- und Statuslogik · 0 externe Requests" if lang == "de" else "Both styles share identical safety and status logic · 0 external requests"
+                    page.set_content(_wrap_page(f'<h1 class="sheet-title">{html.escape(mc_title)}</h1><p class="sheet-sub">{html.escape(mc_sub)}</p>{mc_rows}', width=1140), wait_until="load")
+                    mc_path = args.out_dir / f"modern_vs_classic_{lang}.png"
+                    page.screenshot(path=str(mc_path), full_page=True)
+                    generated.append({"file": mc_path.name, "bytes": mc_path.stat().st_size})
+
+                    # Representative compact showcase (modern default: downloading, failed, unknown, panorama)
                     pick_keys = ("downloading", "failed", "unknown", "panorama")
                     by_key = {ac["key"]: ac for ac in after_cases}
                     sh_cards = "".join(
@@ -424,8 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                         f'{_render_embed_html(by_key[k]["payload"])}</div>'
                         for k in pick_keys
                     )
-                    sh_title = "Discord-Karten-Beispiele (DE, synthetische Daten)" if lang == "de" else "Discord Card Previews (EN, synthetic fixtures)"
-                    sh_sub = "Echte Renderer-Ausgaben · Platzhalter-Grafik nur lokal · allowed_mentions: none" if lang == "de" else "Real renderer output · Local SVG placeholder only · allowed_mentions: none"
+                    sh_title = "Discord-Karten-Beispiele – modern (DE, synthetische Daten)" if lang == "de" else "Discord Card Previews – modern (EN, synthetic fixtures)"
+                    sh_sub = "Standardstil modern (optional: DISCORD_CARD_STYLE=classic) · Platzhalter-Grafik nur lokal · allowed_mentions: none" if lang == "de" else "Default style modern (optional: DISCORD_CARD_STYLE=classic) · Local SVG placeholder only · allowed_mentions: none"
                     sh_html = f'<h1 class="sheet-title">{html.escape(sh_title)}</h1><p class="sheet-sub">{html.escape(sh_sub)}</p><div class="showcase-grid">{sh_cards}</div>'
                     page.set_content(_wrap_page(sh_html, width=1060), wait_until="load")
                     target_dir = args.docs_preview_dir or args.out_dir

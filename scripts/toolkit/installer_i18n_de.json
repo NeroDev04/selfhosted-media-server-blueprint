@@ -346,6 +346,12 @@
       "prerequisites": ["NOTIFY_WEBHOOK_URL lokal in .env eintragen, um Alerts tatsächlich zu senden."],
       "impact": "Solange NOTIFY_WEBHOOK_URL leer ist, werden keine Alerts gesendet."
     },
+    "discord_card_style": {
+      "title": "Discord-Kartenstil",
+      "description": "Wählt modern (Standard: schlanke Fortschrittsbalken, abgestimmte Farbpalette, Punkt-Metadaten) oder classic (Blockbalken, schlichtes Feldlayout) für Live-, Panorama- und Statuskarten.",
+      "prerequisites": ["`notify_format=discord` (reiner Darstellungsstil)."],
+      "impact": "Ändert ausschließlich die Embed-Darstellung; aktiviert niemals Webhooks, Poster oder externe Aufrufe."
+    },
     "service_alert_fail_threshold": {
       "title": "Ausfall-Schwelle für Service-Alerts",
       "description": "Aufeinanderfolgende API-Fehler bis zum Alert (0 deaktiviert Ausfallmeldungen).",

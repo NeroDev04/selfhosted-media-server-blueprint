@@ -30,7 +30,14 @@ import urllib.request
 
 from .http_client import sanitize_text
 from .media_titles import extract_canonical_title, normalize_title
-from .sync_cards import extract_quality_label, format_size_mb, render_progress_bar, truncate_card_title
+from .sync_cards import (
+    DEFAULT_DISCORD_CARD_STYLE,
+    extract_quality_label,
+    format_size_mb,
+    normalize_discord_card_style,
+    render_progress_bar,
+    truncate_card_title,
+)
 
 RATE_LIMIT_MAX_COOLDOWN_SEC = 60.0
 ERROR_BACKOFF_BASE_SEC = 5.0
@@ -54,6 +61,18 @@ DEFAULT_ALLOWED_POSTER_HOSTS: frozenset[str] = frozenset(
 
 _STAGE_COLORS: dict[str, int] = {
     "downloading": 0x22C5DC,
+    "queued": 0x8292A8,
+    "pending": 0x8292A8,
+    "paused": 0xF89544,
+    "importing": 0xA78BFA,
+    "indexing": 0xF5C451,
+    "completed": 0x25C58C,
+    "failed": 0xF05264,
+    "unknown": 0x8292A8,
+}
+
+_CLASSIC_STAGE_COLORS: dict[str, int] = {
+    "downloading": 0x22C5DC,
     "queued": 0x64748B,
     "pending": 0x64748B,
     "paused": 0xF59E0B,
@@ -76,28 +95,29 @@ _STAGE_GLYPHS: dict[str, str] = {
     "unknown": "?",
 }
 
+# Keep author eyebrows strictly distinct from stage labels to avoid repetition.
 _STAGE_EYEBROWS: dict[str, dict[str, str]] = {
     "en": {
-        "downloading": "DOWNLOADING  ·  ACTIVE",
-        "queued": "QUEUED  ·  WAITING",
-        "pending": "PENDING  ·  WAITING",
-        "paused": "PAUSED  ·  ON HOLD",
-        "importing": "IMPORTING  ·  PROCESSING",
-        "indexing": "INDEXING  ·  PROCESSING",
-        "completed": "COMPLETED  ·  DONE",
-        "failed": "FAILED  ·  ACTION NEEDED",
-        "unknown": "UNKNOWN  ·  API UNAVAILABLE",
+        "downloading": "LIVE",
+        "queued": "QUEUE",
+        "pending": "PIPELINE",
+        "paused": "HOLD",
+        "importing": "PIPELINE",
+        "indexing": "LIBRARY",
+        "completed": "READY",
+        "failed": "ACTION NEEDED",
+        "unknown": "STATUS CHECK",
     },
     "de": {
-        "downloading": "DOWNLOAD LÄUFT  ·  AKTIV",
-        "queued": "WARTESCHLANGE  ·  WARTET",
-        "pending": "AUSSTEHEND  ·  WARTET",
-        "paused": "PAUSIERT  ·  ANGEHALTEN",
-        "importing": "IMPORTIERT  ·  VERARBEITUNG",
-        "indexing": "INDIZIERUNG  ·  VERARBEITUNG",
-        "completed": "ABGESCHLOSSEN  ·  FERTIG",
-        "failed": "FEHLGESCHLAGEN  ·  PRÜFUNG NÖTIG",
-        "unknown": "UNBEKANNT  ·  API NICHT ERREICHBAR",
+        "downloading": "LIVE",
+        "queued": "EINGEREIHT",
+        "pending": "PIPELINE",
+        "paused": "ANGEHALTEN",
+        "importing": "PIPELINE",
+        "indexing": "BIBLIOTHEK",
+        "completed": "BEREIT",
+        "failed": "PRÜFUNG NÖTIG",
+        "unknown": "STATUS-PRÜFUNG",
     },
 }
 
@@ -112,7 +132,8 @@ _ACTION_HINTS: dict[str, dict[str, str]] = {
     },
 }
 
-_PROGRESS_BAR_LEN = 16
+_PROGRESS_BAR_LEN = 12
+_CLASSIC_PROGRESS_BAR_LEN = 16
 _PANORAMA_BAR_LEN = 10
 
 _STAGE_LABELS: dict[str, dict[str, str]] = {
@@ -132,7 +153,7 @@ _STAGE_LABELS: dict[str, dict[str, str]] = {
         "queued": "Warteschlange",
         "pending": "Ausstehend",
         "paused": "Pausiert",
-        "importing": "Importiert",
+        "importing": "Import läuft",
         "indexing": "Indizierung",
         "completed": "Abgeschlossen",
         "failed": "Fehlgeschlagen",
@@ -147,7 +168,7 @@ _DETAIL_LABELS: dict[str, dict[str, str]] = {
         "sab_pending": "Download post-processing pending.",
         "arr_failed": "Import failed or blocked (check local *arr queue).",
         "arr_pending": "Import pending review in *arr queue.",
-        "arr_importing": "Import in progress.",
+        "arr_importing": "Moving into media library.",
         "api_unavailable": "Queue API unavailable; status unknown.",
     },
     "de": {
@@ -156,7 +177,7 @@ _DETAIL_LABELS: dict[str, dict[str, str]] = {
         "sab_pending": "Download-Nachbearbeitung ausstehend.",
         "arr_failed": "Import fehlgeschlagen oder blockiert (lokale *arr-Warteschlange prüfen).",
         "arr_pending": "Import wartet auf Prüfung in der *arr-Warteschlange.",
-        "arr_importing": "Import läuft.",
+        "arr_importing": "Wird in die Bibliothek übernommen.",
         "api_unavailable": "Warteschlangen-API nicht erreichbar; Status unbekannt.",
     },
 }
@@ -382,63 +403,93 @@ def build_live_embed_payload(
     poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
     source: str = "media-sync",
     lang: str = "en",
+    card_style: str = DEFAULT_DISCORD_CARD_STYLE,
 ) -> dict[str, Any]:
     """Render a neutral, data-minimal, hierarchically structured Discord live card."""
+    style = normalize_discord_card_style(card_style)
     eff_lang = lang if lang in ("en", "de") else "en"
     pct = max(0.0, min(100.0, float(progress_pct)))
     stage_clean = sanitize_text(stage or "Downloading")[:48]
     stage_key = stage_clean.lower()
     stage_display = _localize_stage(stage_clean, eff_lang)
-    glyph = _STAGE_GLYPHS.get(stage_key, "●")
-    eyebrows = _STAGE_EYEBROWS.get(eff_lang, _STAGE_EYEBROWS["en"])
-    eyebrow = f"{glyph} {eyebrows.get(stage_key, stage_display.upper())}"
+    palette = _STAGE_COLORS if style == "modern" else _CLASSIC_STAGE_COLORS
 
     if eff_lang == "de":
-        lbl_stage, lbl_prog, lbl_last, lbl_size, lbl_hint = "Status", "Fortschritt", "Zuletzt bekannt", "Größe", "Hinweis"
-        footer_text = f"{sanitize_text(source)[:64]}  ·  Live-Status"
+        lbl_stage, lbl_size, lbl_last, lbl_hint = "Status", "Größe", "zuletzt bekannt", "Hinweis"
+        footer_text = f"{sanitize_text(source)[:64]}{'  ·  ' if style == 'modern' else ' · '}Live-Status"
     else:
-        lbl_stage, lbl_prog, lbl_last, lbl_size, lbl_hint = "Stage", "Progress", "Last Known", "Size", "Next Step"
-        footer_text = f"{sanitize_text(source)[:64]}  ·  Live Status"
+        lbl_stage, lbl_size, lbl_last, lbl_hint = "Stage", "Size", "last known", "Next Step"
+        footer_text = f"{sanitize_text(source)[:64]}{'  ·  ' if style == 'modern' else ' · '}Live Status"
 
     pct_txt = _format_pct(pct, eff_lang)
-    bar = render_progress_bar(pct, length=_PROGRESS_BAR_LEN, style="block")
-    desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}**"]
-
-    meta_parts: list[str] = []
-    if size_mb > 0:
-        meta_parts.append(f"{lbl_size}: **{format_size_mb(size_mb)}**")
-    if meta_parts:
-        desc_lines.append("  ·  ".join(meta_parts))
-
     clean_detail = sanitize_text(detail)[:240]
-    if clean_detail:
-        desc_lines.append(f"> {clean_detail}")
-
-    fields: list[dict[str, Any]] = []
     hint_msg = _ACTION_HINTS.get(eff_lang, _ACTION_HINTS["en"]).get(stage_key, "")
-    if hint_msg:
-        # Error / unknown cards stay calm and focused: hero bar + blockquote + one clear action hint.
+    fields: list[dict[str, Any]] = []
+
+    if style == "modern":
+        glyph = _STAGE_GLYPHS.get(stage_key, "●")
+        eyebrows = _STAGE_EYEBROWS.get(eff_lang, _STAGE_EYEBROWS["en"])
+        eyebrow = f"{glyph} {eyebrows.get(stage_key, 'LIVE')}"
+        bar = render_progress_bar(pct, length=_PROGRESS_BAR_LEN, style="slim")
         if stage_key == "unknown":
-            fields.append({"name": lbl_last, "value": pct_txt, "inline": True})
-        fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
+            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}** ({lbl_last})"]
+        elif stage_key == "failed" and pct <= 0.0:
+            desc_lines = [f"**{stage_display}**"]
+        else:
+            desc_lines = [f"**{stage_display}**  ·  `{bar}`  **{pct_txt}**"]
+
+        meta_parts: list[str] = []
+        if size_mb > 0:
+            meta_parts.append(format_size_mb(size_mb, lang=eff_lang))
+        if quality:
+            meta_parts.append(sanitize_text(quality)[:64])
+        if eta:
+            meta_parts.append(f"ETA {sanitize_text(eta)[:24]}")
+        if meta_parts:
+            desc_lines.append("  ·  ".join(meta_parts))
+        if clean_detail:
+            desc_lines.append(f"> {clean_detail}")
+        if hint_msg:
+            fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
+
+        embed: dict[str, Any] = {
+            "author": {"name": eyebrow[:256]},
+            "title": truncate_card_title(title or "Media item")[:256] or "Media item",
+            "description": "\n".join(desc_lines)[:3800],
+            "color": palette.get(stage_key, palette["unknown"]),
+            "footer": {"text": footer_text[:100]},
+        }
     else:
-        # Keep inline metadata strictly <= 3 balanced columns (zero orphan 4th row).
+        # Classic plain style: block bar + compact structured fields, zero repetition.
+        bar = render_progress_bar(pct, length=_CLASSIC_PROGRESS_BAR_LEN, style="block")
+        desc_lines = []
+        if stage_key == "unknown":
+            desc_lines.append(f"`{bar}`  **{pct_txt}** ({lbl_last})")
+        elif not (stage_key == "failed" and pct <= 0.0):
+            desc_lines.append(f"`{bar}`  **{pct_txt}**")
+        if size_mb > 0:
+            desc_lines.append(f"{lbl_size}: **{format_size_mb(size_mb, lang=eff_lang)}**")
+        if clean_detail:
+            desc_lines.append(clean_detail)
+
         fields.append({"name": lbl_stage, "value": stage_display, "inline": True})
         if eta:
             fields.append({"name": "ETA", "value": sanitize_text(eta)[:24], "inline": True})
-        else:
-            fields.append({"name": lbl_prog, "value": pct_txt, "inline": True})
         if quality:
             fields.append({"name": "Format", "value": sanitize_text(quality)[:64], "inline": True})
+        if hint_msg:
+            fields.append({"name": lbl_hint, "value": hint_msg, "inline": False})
 
-    embed: dict[str, Any] = {
-        "author": {"name": eyebrow[:256]},
-        "title": truncate_card_title(title or "Media item")[:256] or "Media item",
-        "description": "\n".join(desc_lines)[:3800],
-        "color": _STAGE_COLORS.get(stage_key, 0x8B95A5),
-        "fields": fields,
-        "footer": {"text": footer_text[:100]},
-    }
+        embed = {
+            "title": truncate_card_title(title or "Media item")[:256] or "Media item",
+            "color": palette.get(stage_key, palette["unknown"]),
+            "footer": {"text": footer_text[:100]},
+        }
+        if desc_lines:
+            embed["description"] = "\n".join(desc_lines)[:3800]
+
+    if fields:
+        embed["fields"] = fields
     safe_poster = validate_poster_url(
         poster_url,
         allowed_hosts=allowed_poster_hosts,
@@ -460,6 +511,7 @@ def build_panorama_embed_payload(
     title: str = "",
     source: str = "media-sync",
     lang: str = "en",
+    card_style: str = DEFAULT_DISCORD_CARD_STYLE,
     max_items: int = 8,
     poster_url: str = "",
     allowed_poster_hosts: frozenset[str] = DEFAULT_ALLOWED_POSTER_HOSTS,
@@ -467,6 +519,10 @@ def build_panorama_embed_payload(
     poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
 ) -> dict[str, Any]:
     """Render a compact multi-item Discord Panorama summary embed (read-only, data-minimal)."""
+    style = normalize_discord_card_style(card_style)
+    palette = _STAGE_COLORS if style == "modern" else _CLASSIC_STAGE_COLORS
+    bar_style = "slim" if style == "modern" else "block"
+    sep = "  ·  " if style == "modern" else " · "
     eff_lang = lang if lang in ("en", "de") else "en"
     counts: dict[str, int] = {
         "downloading": 0,
@@ -491,30 +547,30 @@ def build_panorama_embed_payload(
 
     # Highest-severity accent color for instant scanability.
     if counts["failed"] > 0:
-        color = _STAGE_COLORS["failed"]
+        color = palette["failed"]
         hdr_glyph = "✕"
     elif counts["unknown"] > 0:
-        color = _STAGE_COLORS["unknown"]
+        color = palette["unknown"]
         hdr_glyph = "?"
     elif counts["importing"] > 0 or counts["paused"] > 0:
-        color = _STAGE_COLORS["importing"]
+        color = palette["importing"]
         hdr_glyph = "◆"
     elif counts["downloading"] > 0:
-        color = _STAGE_COLORS["downloading"]
+        color = palette["downloading"]
         hdr_glyph = "●"
     elif counts["completed"] > 0:
-        color = _STAGE_COLORS["completed"]
+        color = palette["completed"]
         hdr_glyph = "✓"
     else:
-        color = _STAGE_COLORS["pending"]
+        color = palette["pending"]
         hdr_glyph = "○"
 
+    eyebrow = f"{hdr_glyph} PANORAMA" if style == "modern" else "PANORAMA"
     if eff_lang == "de":
-        eyebrow = f"{hdr_glyph} PANORAMA  ·  ÜBERSICHT"
         eff_title = truncate_card_title(title or "Aktive Medien-Warteschlange")
         empty_txt = "Derzeit keine aktiven oder offenen Einträge."
         more_tpl = "… und {n} weitere Einträge"
-        footer_text = f"{sanitize_text(source)[:64]}  ·  Panorama"
+        footer_text = f"{sanitize_text(source)[:64]}{sep}Panorama"
         lbl_map = [
             ("downloading", "Aktiv"),
             ("importing", "Import"),
@@ -525,11 +581,10 @@ def build_panorama_embed_payload(
             ("unknown", "Unbekannt"),
         ]
     else:
-        eyebrow = f"{hdr_glyph} PANORAMA  ·  OVERVIEW"
         eff_title = truncate_card_title(title or "Active Media Queue")
         empty_txt = "No active or tracked items right now."
         more_tpl = "… and {n} more items"
-        footer_text = f"{sanitize_text(source)[:64]}  ·  Panorama"
+        footer_text = f"{sanitize_text(source)[:64]}{sep}Panorama"
         lbl_map = [
             ("downloading", "Active"),
             ("importing", "Importing"),
@@ -540,11 +595,9 @@ def build_panorama_embed_payload(
             ("unknown", "Unknown"),
         ]
 
-    fields = [
-        {"name": lbl, "value": str(counts[k]), "inline": True}
-        for k, lbl in lbl_map
-        if counts[k] > 0
-    ]
+    # Single dot-separated summary strip stays balanced for any count (avoids 3+2 field grids).
+    summary_parts = [f"**{counts[k]}** {lbl}" for k, lbl in lbl_map if counts[k] > 0]
+    summary_line = sep.join(summary_parts)
 
     lines: list[str] = []
     cap = max(1, int(max_items))
@@ -554,18 +607,20 @@ def build_panorama_embed_payload(
         glyph = _STAGE_GLYPHS.get(sk, "●")
         st_disp = _localize_stage(st_raw, eff_lang)
         pct = max(0.0, min(100.0, float(it.get("progress_pct") or 0.0)))
-        bar = render_progress_bar(pct, length=_PANORAMA_BAR_LEN, style="block")
+        bar = render_progress_bar(pct, length=_PANORAMA_BAR_LEN, style=bar_style)
         name = truncate_card_title(str(it.get("title") or "Media item"), max_len=48)
         size_mb = float(it.get("size_mb") or 0.0)
-        suffix = f" · {format_size_mb(size_mb)}" if size_mb > 0 else ""
-        lines.append(f"{glyph} **{name}**\n`{bar}` {_format_pct(pct, eff_lang)} · {st_disp}{suffix}")
+        suffix = f"{sep}{format_size_mb(size_mb, lang=eff_lang)}" if size_mb > 0 else ""
+        head = f"{glyph} **{name}**" if style == "modern" else f"**{name}**"
+        lines.append(f"{head}\n`{bar}`  {_format_pct(pct, eff_lang)}{sep}{st_disp}{suffix}")
 
     if not lines:
         description = empty_txt
     else:
         if len(clean_items) > cap:
             lines.append(more_tpl.format(n=len(clean_items) - cap))
-        description = "\n\n".join(lines)
+        blocks = [summary_line, *lines] if summary_line else lines
+        description = "\n\n".join(blocks)
 
     embed: dict[str, Any] = {
         "author": {"name": eyebrow[:256]},
@@ -574,8 +629,6 @@ def build_panorama_embed_payload(
         "color": color,
         "footer": {"text": footer_text[:100]},
     }
-    if fields:
-        embed["fields"] = fields
 
     safe_poster = validate_poster_url(
         poster_url,
@@ -782,6 +835,7 @@ class LiveCardManager:
         poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
         source: str = "media-sync",
         lang: str = "en",
+        card_style: str = DEFAULT_DISCORD_CARD_STYLE,
     ) -> None:
         self.transport = transport
         self.min_edit_sec = max(1.0, float(min_edit_sec))
@@ -793,6 +847,7 @@ class LiveCardManager:
         self.poster_resolver_fn = poster_resolver_fn
         self.source = source
         self.lang = lang if lang in ("en", "de") else "en"
+        self.card_style = normalize_discord_card_style(card_style)
         self._cards: dict[str, dict[str, Any]] = {}
 
     def load(self, data: Any) -> None:
@@ -856,6 +911,7 @@ class LiveCardManager:
                 poster_resolver_fn=self.poster_resolver_fn,
                 source=self.source,
                 lang=self.lang,
+                card_style=self.card_style,
             )
             fp = _payload_fingerprint(payload)
             entry = self._cards.get(key)
@@ -944,6 +1000,7 @@ class LiveCardManager:
                 detail=term_detail,
                 source=self.source,
                 lang=self.lang,
+                card_style=self.card_style,
             )
             op_name = "complete" if term_key == "completed" else term_key
             summary["actions"].append({"key": key, "op": op_name, "stage": term_stage})

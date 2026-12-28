@@ -571,6 +571,20 @@
       "risk_level": "low"
     },
     {
+      "id": "discord_card_style",
+      "env_key": "DISCORD_CARD_STYLE",
+      "category": "notifications",
+      "type": "enum",
+      "choices": ["modern", "classic"],
+      "title": "Discord Card Style",
+      "description": "Select modern (default: slim progress bars, refined palette, middot metadata) or classic (block bars, plain field layout) for live, panorama, and status embeds.",
+      "prerequisites": ["`notify_format=discord` (visual style only)."],
+      "impact": "Changes embed presentation only; never enables webhooks, posters, or external calls.",
+      "default": "modern",
+      "risk_level": "low",
+      "requires_option_values": {"notify_format": "discord"}
+    },
+    {
       "id": "service_alert_fail_threshold",
       "env_key": "SERVICE_ALERT_FAIL_THRESHOLD",
       "category": "notifications",

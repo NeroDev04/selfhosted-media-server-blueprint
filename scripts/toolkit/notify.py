@@ -22,6 +22,7 @@ def build_payload(
     notify_format: str = "generic",
     source: str = "mediaserver-template",
     lang: str = "en",
+    card_style: str = "modern",
 ) -> dict[str, Any]:
     """Build either a generic JSON webhook payload or a Discord webhook embed."""
     clean_lines = [sanitize_text(line) for line in lines]
@@ -35,6 +36,7 @@ def build_payload(
             severity=severity,
             source=source,
             lang=lang,
+            card_style=card_style,
         )
     return {
         "source": source,
@@ -54,11 +56,17 @@ class WebhookNotifier:
         notify_format: str = "generic",
         timeout: float = 10.0,
         source: str = "mediaserver-template",
+        lang: str = "en",
+        card_style: str = "modern",
     ) -> None:
+        from .sync_cards import normalize_discord_card_style
+
         self.webhook_url = webhook_url.strip()
         self.notify_format = notify_format
         self.timeout = timeout
         self.source = source
+        self.lang = lang if lang in ("en", "de") else "en"
+        self.card_style = normalize_discord_card_style(card_style)
         self._lock = threading.Lock()
         self._cooldown_until = 0.0
 
@@ -66,19 +74,33 @@ class WebhookNotifier:
     def enabled(self) -> bool:
         return bool(self.webhook_url)
 
-    def send(self, title: str, lines: list[str], *, severity: str = "info") -> tuple[bool, str]:
+    def send(
+        self,
+        title: str,
+        lines: list[str],
+        *,
+        severity: str = "info",
+        lang: str | None = None,
+        card_style: str | None = None,
+    ) -> tuple[bool, str]:
         if not self.enabled:
             return False, "disabled"
         with self._lock:
             now = time.monotonic()
             if now < self._cooldown_until:
                 return False, "rate_limited"
+        from .sync_cards import normalize_discord_card_style
+
+        eff_lang = self.lang if lang is None else (lang if lang in ("en", "de") else "en")
+        eff_style = self.card_style if card_style is None else normalize_discord_card_style(card_style)
         payload = build_payload(
             title,
             lines,
             severity=severity,
             notify_format=self.notify_format,
             source=self.source,
+            lang=eff_lang,
+            card_style=eff_style,
         )
         req = urllib.request.Request(
             self.webhook_url,

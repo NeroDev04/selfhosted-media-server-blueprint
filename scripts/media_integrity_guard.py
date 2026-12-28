@@ -172,12 +172,32 @@ def _load_notify_config_from_env_file(env_file: Optional[str]) -> tuple[str, str
     return resolved_url, (resolved_fmt if resolved_fmt in ("generic", "discord") else "generic")
 
 
+def _load_discord_card_style(env_file: Optional[str]) -> str:
+    """Read optional DISCORD_CARD_STYLE ('modern' default or 'classic') safely."""
+    raw = (os.getenv("DISCORD_CARD_STYLE") or "").strip().lower()
+    if not raw and env_file and os.path.isfile(env_file):
+        try:
+            with open(env_file, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == "DISCORD_CARD_STYLE":
+                        raw = v.strip().strip('"').strip("'").lower()
+                        break
+        except OSError:
+            raw = ""
+    return raw if raw in ("modern", "classic") else "modern"
+
+
 def _build_webhook_payload(
     title: str,
     lines: list[str],
     *,
     severity: str = "warn",
     notify_format: str = "generic",
+    card_style: str = "modern",
 ) -> dict[str, Any]:
     """Build either Blueprint generic JSON webhook payload or Discord embed payload."""
     try:
@@ -189,6 +209,7 @@ def _build_webhook_payload(
             severity=severity,
             notify_format=notify_format,
             source=WEBHOOK_SOURCE,
+            card_style=card_style,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -196,18 +217,18 @@ def _build_webhook_payload(
     clean_title = _sanitize_text(title)
     clean_lines = [_sanitize_text(line) for line in lines]
     if notify_format.lower() == "discord":
-        color_map = {
-            "ok": 0x25C58C,
-            "info": 0x22C5DC,
-            "warn": 0xF89544,
-            "error": 0xF05264,
-        }
+        if card_style == "classic":
+            color_map = {"ok": 0x22C55E, "info": 0x22C5DC, "warn": 0xF59E0B, "error": 0xEF4444}
+            default_col = 0x8B95A5
+        else:
+            color_map = {"ok": 0x25C58C, "info": 0x22C5DC, "warn": 0xF89544, "error": 0xF05264}
+            default_col = 0x8292A8
         return {
             "embeds": [
                 {
                     "title": clean_title[:256],
                     "description": "\n".join(clean_lines)[:3800],
-                    "color": color_map.get(severity.lower(), 0x8292A8),
+                    "color": color_map.get(severity.lower(), default_col),
                     "footer": {"text": "Media Integrity Guard (no auto-delete)"},
                 }
             ],
@@ -941,7 +962,8 @@ def send_webhook_alert(
     webhook_url, notify_format = _load_notify_config_from_env_file(env_file)
     if dry_run or not webhook_url or not _validate_http_url(webhook_url):
         return False
-    payload = _build_webhook_payload(title, lines, severity=severity, notify_format=notify_format)
+    card_style = _load_discord_card_style(env_file)
+    payload = _build_webhook_payload(title, lines, severity=severity, notify_format=notify_format, card_style=card_style)
     req = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),

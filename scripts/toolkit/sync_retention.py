@@ -99,20 +99,32 @@ def is_item_protected(
     if is_fav and (stage < 3 or not settings.stage3_delete_favorites):
         return True, "favorite_protected"
 
-    added_dt = parse_iso_date(str(item.get("added_at") or item.get("added") or ""))
+    raw_added = str(item.get("added_at") or item.get("added") or "").strip()
+    added_dt = parse_iso_date(raw_added) if raw_added else FAR_FUTURE
+    if added_dt == FAR_FUTURE:
+        return True, "missing_import_date"
+
     watched_raw = item.get("last_watched_at")
     watched_dt = parse_iso_date(str(watched_raw)) if watched_raw else None
+    is_watched = bool(item.get("watched", False))
+    in_progress = bool(item.get("in_progress", False))
 
     if stage == 1:
-        if added_dt != FAR_FUTURE and (now - added_dt).total_seconds() < settings.retention_min_days * 86400:
+        if (now - added_dt).total_seconds() < settings.retention_min_days * 86400:
             return True, "min_retention_age"
+        if in_progress:
+            return True, "in_progress"
+        if is_watched and (watched_dt is None or watched_dt == FAR_FUTURE):
+            return True, "missing_watch_date"
         if watched_dt is not None and watched_dt != FAR_FUTURE:
             if (now - watched_dt).total_seconds() < settings.inactive_watch_days * 86400:
                 return True, "recent_watch_activity"
         return False, "stage1_inactive_eligible"
 
     if stage == 2:
-        if added_dt != FAR_FUTURE and (now - added_dt).total_seconds() < settings.storage_stage2_min_age_hours * 3600:
+        if in_progress:
+            return True, "in_progress"
+        if (now - added_dt).total_seconds() < settings.storage_stage2_min_age_hours * 3600:
             return True, "stage2_min_age_hours"
         return False, "stage2_eligible"
 
@@ -268,6 +280,17 @@ def plan_retention_actions(
         return plan
 
     for cand in selected:
+        # Re-verify mount integrity and JIT write probe right before every single deletion
+        m_ok_jit, m_errs_jit = guard.verify_integrity()
+        if not m_ok_jit:
+            plan.blocked = True
+            plan.block_reasons.extend(f"predelete_mount_guard: {e}" for e in m_errs_jit)
+            break
+        j_ok_jit, j_errs_jit = guard.jit_write_probe()
+        if not j_ok_jit:
+            plan.blocked = True
+            plan.block_reasons.extend(f"predelete_jit_guard: {e}" for e in j_errs_jit)
+            break
         if delete_fn(cand):
             plan.applied_deletions.append(f"{cand.media_type}:{cand.item_id}:{cand.title}")
     return plan
@@ -342,20 +365,25 @@ def plan_season_retention_actions(
                 break
             if not bool(ep.get("watched", False)):
                 all_watched = False
-            raw_dt = str(ep.get("last_watched_at") or ep.get("added_at") or "")
+            if stage < 3 and bool(ep.get("in_progress", False)):
+                blocked_reason = "in_progress"
+                break
+            raw_dt = str(ep.get("last_watched_at") or ep.get("added_at") or "").strip()
             ep_dt = parse_iso_date(raw_dt) if raw_dt else FAR_FUTURE
-            if ep_dt != FAR_FUTURE:
-                if latest_activity is None or ep_dt > latest_activity:
-                    latest_activity = ep_dt
+            if ep_dt == FAR_FUTURE:
+                blocked_reason = "missing_import_date"
+                break
+            if latest_activity is None or ep_dt > latest_activity:
+                latest_activity = ep_dt
             total_size += max(0, int(ep.get("size_bytes") or 0))
-        if blocked_reason or total_size <= 0:
+        if blocked_reason or total_size <= 0 or latest_activity is None:
             protected_seasons += 1
             continue
-        if stage == 1 and latest_activity is not None:
+        if stage == 1:
             if (cur_now - latest_activity).total_seconds() < settings.retention_min_days * 86400:
                 protected_seasons += 1
                 continue
-        elif stage == 2 and latest_activity is not None:
+        elif stage == 2:
             if (cur_now - latest_activity).total_seconds() < settings.storage_stage2_min_age_hours * 3600:
                 protected_seasons += 1
                 continue

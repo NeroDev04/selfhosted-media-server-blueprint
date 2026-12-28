@@ -107,6 +107,39 @@ class JellyfinApiClient(_BaseClient):
             return data["Items"]
         return None
 
+    def user_all_favorites(self, user_id: str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
+        """Fetch Movie, Series, Season, and Episode favorites with parent/path identity fields."""
+        qs = urllib.parse.urlencode(
+            {
+                "Recursive": "true",
+                "Filters": "IsFavorite",
+                "IncludeItemTypes": "Movie,Series,Season,Episode",
+                "Fields": "ProviderIds,SeriesId,SeriesName,Path,Type,ParentIndexNumber,IndexNumber",
+            }
+        )
+        safe_uid = urllib.parse.quote(user_id, safe="")
+        data = self._get(f"/Users/{safe_uid}/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
+    def items_by_ids(
+        self,
+        item_ids: list[str],
+        *,
+        fields: str = "ProviderIds,Path",
+        timeout: float = 6.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Fetch specific Jellyfin items by ID (used to resolve favorite Season/Episode parents)."""
+        clean_ids = [str(i).strip() for i in item_ids if str(i).strip()]
+        if not clean_ids:
+            return []
+        qs = urllib.parse.urlencode({"Ids": ",".join(clean_ids), "Fields": fields})
+        data = self._get(f"/Items?{qs}", headers=self._headers(), timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("Items"), list):
+            return data["Items"]
+        return None
+
     def user_episode_favorites(self, user_id: str, *, timeout: float = 8.0) -> Optional[list[dict[str, Any]]]:
         qs = urllib.parse.urlencode(
             {
@@ -919,6 +952,108 @@ class MaintainerrClient:
             return None
         status, payload, err = self.http.request(
             "GET", f"{self.base_url}/api/collections", timeout=timeout, service="maintainerr", max_retries=1
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, list) else None
+
+    def collections_with_media(self, *, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        if not self.configured:
+            return None
+        status, payload, err = self.http.request(
+            "GET", f"{self.base_url}/api/collections/overlay-data", timeout=timeout, service="maintainerr", max_retries=1
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, list) else None
+
+    def collection_media(
+        self, collection_id: int | str, page: int = 1, size: int = 500, *, timeout: float = 6.0
+    ) -> Optional[dict[str, Any]]:
+        if not self.configured:
+            return None
+        safe_cid = urllib.parse.quote(str(collection_id), safe="")
+        status, payload, err = self.http.request(
+            "GET",
+            f"{self.base_url}/api/collections/media/{safe_cid}/content/{int(page)}?size={int(size)}",
+            timeout=timeout,
+            service="maintainerr",
+            max_retries=1,
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def all_collection_media(
+        self, collection_id: int | str, size: int = 500, *, timeout: float = 6.0
+    ) -> Optional[list[dict[str, Any]]]:
+        """Paginate all media items inside a Maintainerr collection (fail-closed: None on page 1 error)."""
+        if not self.configured:
+            return None
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self.collection_media(collection_id, page=page, size=size, timeout=timeout)
+            if not isinstance(data, dict):
+                return None
+            batch = data.get("items") or []
+            if not isinstance(batch, list):
+                return None
+            if not batch:
+                break
+            items.extend(batch)
+            total = int(data.get("totalSize") or 0)
+            if len(items) >= total:
+                break
+            page += 1
+        return items
+
+    def rule_groups(self, *, timeout: float = 5.0) -> Optional[list[dict[str, Any]]]:
+        if not self.configured:
+            return None
+        status, payload, err = self.http.request(
+            "GET", f"{self.base_url}/api/rules", timeout=timeout, service="maintainerr", max_retries=1
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, list) else None
+
+    def collection_exclusions(
+        self, collection_id: int | str, page: int = 1, size: int = 500, *, timeout: float = 6.0
+    ) -> Optional[dict[str, Any]]:
+        if not self.configured:
+            return None
+        safe_cid = urllib.parse.quote(str(collection_id), safe="")
+        status, payload, err = self.http.request(
+            "GET",
+            f"{self.base_url}/api/collections/exclusions/{safe_cid}/content/{int(page)}?size={int(size)}",
+            timeout=timeout,
+            service="maintainerr",
+            max_retries=1,
+        )
+        if err is not None or status is None or status >= 400:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def rule_exclusions(
+        self,
+        rulegroup_id: Optional[int | str] = None,
+        media_server_id: Optional[str] = None,
+        *,
+        timeout: float = 5.0,
+    ) -> Optional[list[dict[str, Any]]]:
+        if not self.configured:
+            return None
+        params: dict[str, str] = {}
+        if rulegroup_id is not None:
+            params["rulegroupId"] = str(rulegroup_id)
+        if media_server_id:
+            params["mediaServerId"] = str(media_server_id)
+        if not params:
+            return []
+        qs = urllib.parse.urlencode(params)
+        status, payload, err = self.http.request(
+            "GET", f"{self.base_url}/api/rules/exclusion?{qs}", timeout=timeout, service="maintainerr", max_retries=1
         )
         if err is not None or status is None or status >= 400:
             return None

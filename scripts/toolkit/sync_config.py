@@ -193,6 +193,8 @@ class SyncSettings:
     deletion_max_per_cycle: int = 3
     deletion_confirm_hash: str = ""
     deletion_plan_max_age_sec: float = 3600.0
+    deletion_missing_min_cycles: int = 5
+    deletion_missing_min_sec: float = 300.0
     maintainerr_min_age_days: int = 60
     enable_unfound_movies: bool = False
     unfound_grace_sec: float = 7200.0
@@ -333,6 +335,8 @@ class SyncSettings:
             deletion_max_per_cycle=env_int("MEDIA_SYNC_DELETION_MAX_PER_CYCLE", 3, min_val=1, max_val=50),
             deletion_confirm_hash=env_str("MEDIA_SYNC_DELETION_CONFIRM_HASH", ""),
             deletion_plan_max_age_sec=env_float("MEDIA_SYNC_DELETION_PLAN_MAX_AGE_SEC", 3600.0),
+            deletion_missing_min_cycles=env_int("MEDIA_SYNC_DELETION_MISSING_MIN_CYCLES", 5, min_val=1, max_val=100),
+            deletion_missing_min_sec=env_float("MEDIA_SYNC_DELETION_MISSING_MIN_SEC", 300.0),
             maintainerr_min_age_days=env_int("MEDIA_SYNC_MAINTAINERR_MIN_AGE_DAYS", 60, min_val=0, max_val=3650),
             enable_unfound_movies=env_bool("MEDIA_SYNC_ENABLE_UNFOUND_MOVIES", False),
             unfound_grace_sec=env_float("MEDIA_SYNC_UNFOUND_GRACE_SEC", 7200.0),

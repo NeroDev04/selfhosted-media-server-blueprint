@@ -48,16 +48,126 @@ from typing import Any, Callable, Optional
 
 from .http_client import sanitize_text
 from .media_check import FAR_FUTURE, parse_iso_date
-from .media_titles import matches_title, normalize_title
+from .media_titles import extract_canonical_title, extract_title_number_tokens, matches_title, normalize_title
 from .sync_config import SyncSettings
-from .sync_media_ops import has_protected_tag, identity_keys
+from .sync_media_ops import has_protected_tag, identity_keys, path_keys
 from .sync_retention import compute_storage_stage
 
 UTC = datetime.timezone.utc
+MAINTAINERR_DELETING_ACTIONS: frozenset[int] = frozenset({0, 1, 2, 5})
 GRANULARITY_RANK: dict[str, int] = {"season": 0, "movie": 1, "series_last_season": 2}
 MAX_AUTO_JOURNAL_ENTRIES = 100
 STAGE1_WARNING_COOLDOWN_SEC = 21600.0
 WARNING_COOLDOWN_SEC = 3600.0
+
+
+def season_identity_keys(series: dict[str, Any], season_num: int) -> list[str]:
+    """Return all keys under which a season may appear in watch states, streams, or Maintainerr."""
+    tvdb = str(series.get("tvdbId") or "").strip().lower()
+    tmdb = str(series.get("tmdbId") or "").strip().lower()
+    keys: list[str] = []
+    if tvdb:
+        keys.append(f"season:tvdb:{tvdb}:s{season_num}")
+    if tmdb:
+        keys.append(f"season:tmdb:{tmdb}:s{season_num}")
+    return keys
+
+
+def maintainerr_item_keys(
+    item: Optional[dict[str, Any]],
+    jf_id_keys: Optional[dict[str, set[str]]] = None,
+) -> set[str]:
+    """Extract provider, path, and Jellyfin ID keys from Maintainerr media/exclusion payloads."""
+    keys: set[str] = set()
+    if not isinstance(item, dict):
+        return keys
+
+    def _add_provider_ids(pids: Any) -> None:
+        if not isinstance(pids, dict):
+            return
+        for pname in ("tmdb", "tvdb", "imdb"):
+            raw = pids.get(pname) or pids.get(pname.capitalize())
+            if not raw:
+                continue
+            vals = raw if isinstance(raw, (list, tuple, set)) else [raw]
+            for val in vals:
+                clean = str(val).strip().lower()
+                if clean:
+                    keys.add(f"provider:{pname}:{clean}")
+
+    def _add_jf_id(jf_id: Any) -> None:
+        if not jf_id:
+            return
+        sid = str(jf_id).strip()
+        if not sid:
+            return
+        keys.add(f"jf_id:{sid}")
+        if jf_id_keys and sid in jf_id_keys:
+            keys.update(jf_id_keys[sid])
+
+    for pname, field in (("tmdb", "tmdbId"), ("tvdb", "tvdbId"), ("imdb", "imdbId")):
+        val = item.get(field)
+        if val:
+            clean = str(val).strip().lower()
+            if clean:
+                keys.add(f"provider:{pname}:{clean}")
+
+    _add_jf_id(item.get("mediaServerId"))
+    _add_jf_id(item.get("parent"))
+    if item.get("path"):
+        keys.update(path_keys(str(item["path"])))
+
+    media_data = item.get("mediaData")
+    if isinstance(media_data, dict):
+        _add_jf_id(media_data.get("id"))
+        _add_jf_id(media_data.get("parentId"))
+        _add_provider_ids(media_data.get("providerIds"))
+        if media_data.get("path"):
+            keys.update(path_keys(str(media_data["path"])))
+        parent_item = media_data.get("parentItem")
+        if isinstance(parent_item, dict):
+            _add_jf_id(parent_item.get("id"))
+            _add_provider_ids(parent_item.get("providerIds"))
+            if parent_item.get("path"):
+                keys.update(path_keys(str(parent_item["path"])))
+
+    return keys
+
+
+def expand_stream_keys(
+    sessions: list[dict[str, Any]],
+    series_keys_by_id: Optional[dict[str, set[str]]] = None,
+    jf_id_keys: Optional[dict[str, set[str]]] = None,
+) -> tuple[set[str], set[str]]:
+    """Extract expanded identity keys (provider, path, dirname, jf_id, series) and normalized names from sessions."""
+    active_keys: set[str] = set()
+    active_names: set[str] = set()
+    s_map = series_keys_by_id or {}
+    j_map = jf_id_keys or {}
+    for sess in sessions:
+        npi = sess.get("NowPlayingItem") if isinstance(sess, dict) else None
+        if not isinstance(npi, dict):
+            continue
+        active_keys.update(identity_keys(npi))
+        npi_path = str(npi.get("Path") or "").strip()
+        if npi_path:
+            active_keys.update(path_keys(npi_path))
+            parent_dir = os.path.dirname(os.path.normpath(npi_path))
+            if parent_dir and parent_dir != os.path.normpath(npi_path):
+                active_keys.update(path_keys(parent_dir))
+        for id_field in ("Id", "SeriesId", "SeasonId"):
+            raw_id = str(npi.get(id_field) or "").strip()
+            if not raw_id:
+                continue
+            active_keys.add(f"jf_id:{raw_id}")
+            if raw_id in s_map:
+                active_keys.update(s_map[raw_id])
+            if raw_id in j_map:
+                active_keys.update(j_map[raw_id])
+        for nf in ("SeriesName", "Name"):
+            if npi.get(nf):
+                active_names.add(normalize_title(str(npi[nf])))
+    return active_keys, active_names
 
 
 def cycle_initial_import_dt(
@@ -223,11 +333,16 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
         for s in series_items
         if isinstance(s, dict) and s.get("Id")
     }
+    jf_id_keys: dict[str, set[str]] = {
+        sid: set(keys)
+        for sid, keys in series_keys_by_id.items()
+    }
     excl = {u.strip().lower() for u in excluded_usernames}
     fav_keys: set[str] = set()
     fav_series_names: set[str] = set()
     watch_by_key: dict[str, dict[str, Any]] = {}
     season_watch: dict[tuple[str, int], dict[str, Any]] = {}
+    human_user_count = 0
 
     def _merge(bucket: dict[str, Any], ud: dict[str, Any], uid: str) -> None:
         if ud.get("Played"):
@@ -252,6 +367,10 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
         uname = str(user.get("Name") or "").strip().lower()
         if uname in excl:
             continue
+        policy = user.get("Policy") if isinstance(user.get("Policy"), dict) else {}
+        if bool(policy.get("IsDisabled", False)):
+            continue
+        human_user_count += 1
         uid = str(user["Id"])
         if not hasattr(jellyfin, "user_watch_items"):
             return None, "jellyfin_watch_items_unsupported"
@@ -265,15 +384,19 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
             itype = str(it.get("Type") or "")
             is_fav = bool(ud.get("IsFavorite", False))
             ik = identity_keys(it)
+            jf_item_id = str(it.get("Id") or "").strip()
 
             if itype == "Movie":
+                if jf_item_id and ik:
+                    jf_id_keys.setdefault(jf_item_id, set()).update(ik)
                 for k in ik:
                     _merge(watch_by_key.setdefault(k, _empty()), ud, uid)
                 if is_fav:
                     fav_keys.update(ik)
             elif itype == "Series":
-                if it.get("Id"):
-                    series_keys_by_id[str(it["Id"])] = ik
+                if jf_item_id:
+                    series_keys_by_id[jf_item_id] = ik
+                    jf_id_keys.setdefault(jf_item_id, set()).update(ik)
                 if is_fav:
                     fav_keys.update(ik)
                     if it.get("Name"):
@@ -283,6 +406,8 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
                 pkeys = series_keys_by_id.get(sid) or set()
                 sname = str(it.get("SeriesName") or "")
                 snum_raw = it.get("IndexNumber") if itype == "Season" else it.get("ParentIndexNumber")
+                if jf_item_id:
+                    jf_id_keys.setdefault(jf_item_id, set()).update(ik | pkeys)
                 if is_fav:
                     if not pkeys and not sname:
                         return None, "favorite_parent_unresolved"
@@ -293,11 +418,20 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
                 if snum_raw is not None:
                     try:
                         snum = int(snum_raw)
+                        if jf_item_id:
+                            for pk in pkeys:
+                                if pk.startswith("provider:tvdb:"):
+                                    jf_id_keys[jf_item_id].add(f"season:tvdb:{pk.split(':', 2)[2]}:s{snum}")
+                                elif pk.startswith("provider:tmdb:"):
+                                    jf_id_keys[jf_item_id].add(f"season:tmdb:{pk.split(':', 2)[2]}:s{snum}")
                         for sk in (*pkeys, normalize_title(sname)):
                             if sk:
                                 _merge(season_watch.setdefault((sk, snum), _empty()), ud, uid)
                     except (TypeError, ValueError):
                         pass
+
+    if human_user_count == 0:
+        return None, "no_active_human_users"
 
     return {
         "fav_keys": fav_keys,
@@ -305,23 +439,91 @@ def _read_watch_state(jellyfin: Any, excluded_usernames: frozenset[str]) -> tupl
         "watch_by_key": watch_by_key,
         "season_watch": season_watch,
         "series_keys_by_id": series_keys_by_id,
+        "jf_id_keys": jf_id_keys,
     }, ""
 
 
-def _read_maintainerr_state(maintainerr: Any) -> tuple[Optional[set[str]], str]:
+def _read_maintainerr_state(
+    maintainerr: Any,
+    jf_id_keys: Optional[dict[str, set[str]]] = None,
+) -> tuple[Optional[set[str]], dict[str, datetime.datetime], dict[str, list[tuple[int, str]]], str]:
     if not getattr(maintainerr, "configured", False):
-        return set(), ""
+        return set(), {}, {}, ""
     exec_status = maintainerr.execution_status() if hasattr(maintainerr, "execution_status") else None
     if not isinstance(exec_status, dict) or exec_status.get("processingQueue"):
-        return None, "maintainerr_busy_or_unavailable"
+        return None, {}, {}, "maintainerr_busy_or_unavailable"
     excl = maintainerr.exclusions()
     if not isinstance(excl, list):
-        return None, "maintainerr_exclusions_unavailable"
+        return None, {}, {}, "maintainerr_exclusions_unavailable"
     keys: set[str] = set()
     for ex in excl:
         if isinstance(ex, dict):
-            keys.update(identity_keys(ex))
-    return keys, ""
+            keys.update(maintainerr_item_keys(ex, jf_id_keys))
+
+    queued_dates: dict[str, datetime.datetime] = {}
+    items_by_key: dict[str, list[tuple[int, str]]] = {}
+
+    if hasattr(maintainerr, "collections_with_media") and hasattr(maintainerr, "all_collection_media"):
+        collections = maintainerr.collections_with_media()
+        if not isinstance(collections, list):
+            return None, {}, {}, "maintainerr_collections_unavailable"
+        for col in collections:
+            if not isinstance(col, dict) or col.get("id") is None:
+                continue
+            cid = int(col["id"])
+            if col.get("isActive") and col.get("arrAction") in MAINTAINERR_DELETING_ACTIONS:
+                detailed = maintainerr.all_collection_media(cid)
+                if not isinstance(detailed, list):
+                    return None, {}, {}, f"maintainerr_collection_media_unavailable:{cid}"
+                media_items = detailed if detailed else (col.get("media") or [])
+                for item in media_items:
+                    if not isinstance(item, dict):
+                        continue
+                    add_dt = parse_iso_date(str(item.get("addDate") or ""))
+                    ms_id = str(item.get("mediaServerId") or "")
+                    for key in maintainerr_item_keys(item, jf_id_keys):
+                        if add_dt != FAR_FUTURE:
+                            prev = queued_dates.get(key)
+                            if prev is None or add_dt < prev:
+                                queued_dates[key] = add_dt
+                        if ms_id:
+                            items_by_key.setdefault(key, []).append((cid, ms_id))
+            if hasattr(maintainerr, "collection_exclusions"):
+                page = 1
+                seen = 0
+                while True:
+                    resp = maintainerr.collection_exclusions(cid, page=page, size=500)
+                    if not isinstance(resp, dict):
+                        return None, {}, {}, f"maintainerr_collection_exclusions_unavailable:{cid}"
+                    c_items = resp.get("items") or []
+                    if not isinstance(c_items, list):
+                        return None, {}, {}, f"maintainerr_collection_exclusions_malformed:{cid}"
+                    if not c_items:
+                        break
+                    for ex in c_items:
+                        if isinstance(ex, dict):
+                            keys.update(maintainerr_item_keys(ex, jf_id_keys))
+                    seen += len(c_items)
+                    total = int(resp.get("totalSize") or 0)
+                    if seen >= total:
+                        break
+                    page += 1
+
+    if hasattr(maintainerr, "rule_groups") and hasattr(maintainerr, "rule_exclusions"):
+        rule_groups = maintainerr.rule_groups()
+        if not isinstance(rule_groups, list):
+            return None, {}, {}, "maintainerr_rule_groups_unavailable"
+        for rg in rule_groups:
+            if not isinstance(rg, dict) or rg.get("id") is None:
+                continue
+            r_excl = maintainerr.rule_exclusions(rulegroup_id=rg["id"])
+            if not isinstance(r_excl, list):
+                return None, {}, {}, f"maintainerr_rule_exclusions_unavailable:{rg['id']}"
+            for ex in r_excl:
+                if isinstance(ex, dict):
+                    keys.update(maintainerr_item_keys(ex, jf_id_keys))
+
+    return keys, queued_dates, items_by_key, ""
 
 
 def _collect_candidates(
@@ -347,23 +549,13 @@ def _collect_candidates(
     watch_data, w_err = _read_watch_state(jellyfin, settings.service_usernames)
     if watch_data is None:
         return None, stats, w_err
-    excl_keys, m_err = _read_maintainerr_state(maintainerr)
+    jf_id_keys: dict[str, set[str]] = watch_data.get("jf_id_keys") or {}
+    excl_keys, queued_dates, maint_items_by_key, m_err = _read_maintainerr_state(maintainerr, jf_id_keys)
     if excl_keys is None:
         return None, stats, m_err
 
     series_keys_by_id: dict[str, set[str]] = watch_data.get("series_keys_by_id") or {}
-    active_keys: set[str] = set()
-    active_names: set[str] = set()
-    for sess in sessions:
-        npi = sess.get("NowPlayingItem") if isinstance(sess, dict) else None
-        if isinstance(npi, dict):
-            active_keys.update(identity_keys(npi))
-            npi_sid = str(npi.get("SeriesId") or "")
-            if npi_sid and npi_sid in series_keys_by_id:
-                active_keys.update(series_keys_by_id[npi_sid])
-            for nf in ("SeriesName", "Name"):
-                if npi.get(nf):
-                    active_names.add(normalize_title(str(npi[nf])))
+    active_keys, active_names = expand_stream_keys(sessions, series_keys_by_id, jf_id_keys)
 
     fav_keys: set[str] = watch_data["fav_keys"]
     fav_series_names: set[str] = watch_data["fav_series_names"]
@@ -463,13 +655,15 @@ def _collect_candidates(
 
             mfile = m.get("movieFile") if isinstance(m.get("movieFile"), dict) else {}
             size_b = float(m.get("sizeOnDisk") or mfile.get("size") or 0.0)
+            m_maint_refs = sorted({ref for k in mk for ref in maint_items_by_key.get(k, ())})
+            m_queued = any(k in queued_dates for k in mk)
             cands.append({
                 "kind": "movie", "cand_key": ckey, "service": "radarr", "id": int(m["id"]),
                 "tmdb_id": m.get("tmdbId"), "tvdb_id": None, "title": sanitize_text(title),
                 "path": sanitize_text(mpath), "identity_keys": sorted(mk),
                 "import_dt": import_dt, "last_played": last_played, "tier": tier,
                 "size_bytes": size_b, "season_number": None, "episode_file_ids": [],
-                "maintainerr_queued": False,
+                "maintainerr_queued": m_queued, "maintainerr_refs": m_maint_refs,
             })
 
     if getattr(sonarr, "configured", False):
@@ -601,6 +795,9 @@ def _collect_candidates(
                     continue
 
                 size_b = sum(float(ef.get("size") or 0.0) for ef in sfiles)
+                s_match_keys = set(sk) | set(season_identity_keys(s, snum))
+                s_maint_refs = sorted({ref for k in s_match_keys for ref in maint_items_by_key.get(k, ())})
+                s_queued = any(k in queued_dates for k in s_match_keys)
                 cands.append({
                     "kind": kind, "cand_key": ckey, "service": "sonarr", "id": sid,
                     "tmdb_id": s.get("tmdbId"), "tvdb_id": s.get("tvdbId"), "title": sanitize_text(title),
@@ -608,11 +805,30 @@ def _collect_candidates(
                     "import_dt": import_dt, "last_played": sw["last_played"], "tier": tier,
                     "size_bytes": size_b, "season_number": snum if is_single else None,
                     "episode_file_ids": sorted(int(ef["id"]) for ef in sfiles),
-                    "maintainerr_queued": False,
+                    "maintainerr_queued": s_queued, "maintainerr_refs": s_maint_refs,
                 })
 
     cands.sort(key=priority_sort_key)
     return cands, stats, ""
+
+
+def _purge_sab_slots_for_title(sab: Any, sab_queue: Optional[dict[str, Any]], title: str) -> None:
+    if not getattr(sab, "configured", False) or not hasattr(sab, "delete_queue_item"):
+        return
+    if not isinstance(sab_queue, dict) or not title.strip():
+        return
+    slots = sab_queue.get("slots") or []
+    if not isinstance(slots, list):
+        return
+    target_tokens = extract_title_number_tokens(extract_canonical_title(title))
+    for slot in slots:
+        if not isinstance(slot, dict) or not slot.get("nzo_id"):
+            continue
+        fname = str(slot.get("filename") or "")
+        if not fname:
+            continue
+        if matches_title(title, fname) and extract_title_number_tokens(extract_canonical_title(fname)) == target_tokens:
+            sab.delete_queue_item(str(slot["nzo_id"]), del_files=False)
 
 
 def run_auto_retention_task(
@@ -635,6 +851,7 @@ def run_auto_retention_task(
     apply_actions: bool = False,
     now_dt: Optional[datetime.datetime] = None,
     now_ts: float = 0.0,
+    sab_queue: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run one fail-closed cycle of the opt-in automatic 3-stage retention guardian."""
     confirmed = bool(
@@ -699,7 +916,9 @@ def run_auto_retention_task(
         elif not confirmed:
             res["pause_downloader"] = False
     if stage <= 0:
-        if persist_state_fn is not None and prev_stage > 0:
+        if confirmed and prev_stage > 0:
+            guardian_state["last_exhausted_warn_stage"] = 0
+        if persist_state_fn is not None and prev_stage > 0 and confirmed:
             persist_state_fn()
         return res
 
@@ -763,7 +982,7 @@ def run_auto_retention_task(
                 "sab_paused": bool(guardian_state.get("sab_paused_by_guardian")),
                 "stats": stats,
             }
-            if apply_actions:
+            if confirmed:
                 guardian_state["last_exhausted_warn_ts"] = ts
                 guardian_state["last_exhausted_warn_stage"] = stage
                 if persist_state_fn is not None:
@@ -788,11 +1007,13 @@ def run_auto_retention_task(
         if not m_ok_jit or not j_ok_jit:
             res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
             break
+        jit_now_dt = now_dt if now_dt is not None else datetime.datetime.now(UTC)
+        jit_now_ts = now_ts if now_ts > 0 else time.time()
         re_cands, _re_stats, re_err = _collect_candidates(
             radarr=radarr, sonarr=sonarr, jellyfin=jellyfin, maintainerr=maintainerr,
             seerr_requests=seerr_requests, settings=settings, allowed_roots=allowed_roots,
             active_terms=active_terms, stage=stage, cooldowns=cooldowns,
-            now_dt=cur_now, now_ts=ts,
+            now_dt=jit_now_dt, now_ts=jit_now_ts,
             allow_delete_last_season=settings.auto_retention_allow_delete_last_season,
         )
         if re_cands is None:
@@ -865,6 +1086,12 @@ def run_auto_retention_task(
         res["deleted"].append({"kind": live_match["kind"], "service": live_match["service"], "id": live_match["id"], "season_number": live_match["season_number"], "title": live_match["title"]})
 
         # Cross-service cleanup (no blind rmtree!)
+        if live_match["kind"] in ("movie", "series_last_season"):
+            _purge_sab_slots_for_title(sab, sab_queue, live_match["title"])
+        for cid, ms_id in live_match.get("maintainerr_refs") or ():
+            if getattr(maintainerr, "configured", False) and hasattr(maintainerr, "remove_from_collection"):
+                if not maintainerr.remove_from_collection(cid, ms_id):
+                    res["errors"].append(f"maintainerr_remove_failed:{cid}:{ms_id}")
         if getattr(seerr, "configured", False) and isinstance(seerr_requests, list):
             for req in seerr_requests:
                 if not isinstance(req, dict) or req.get("status") == 3:

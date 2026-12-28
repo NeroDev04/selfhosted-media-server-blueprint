@@ -461,7 +461,7 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
             self.assertTrue(any("notify: http_500" in e for e in sum1["errors"]))
             self.assertNotIn("scan_guard:outage:110", rt.cards.export())
 
-            # Repeated outage cycle emits no duplicate webhook (scan_guard keeps alerted_outage_key).
+            # Within 60s retry backoff, repeated outage cycle emits no duplicate webhook.
             sum1b = rt.run_cycle(force_all=True, now_epoch=120.0)
             self.assertEqual(len(calls), 1)
             self.assertEqual(sum1b["events"], [])
@@ -661,7 +661,7 @@ class P2BDiscordLifecycleParityTests(unittest.TestCase):
                 self.assertTrue(any("notify: http_500" in e for e in sum_out["errors"]))
                 self.assertNotIn("scan_guard:outage:510", rt_de.cards.export())
 
-                # Repeated outage stays deduplicated by scan_guard state
+                # Within 60s retry backoff, repeated outage stays quiet until retry is due.
                 sum_dup = rt_de.run_cycle(force_all=True, now_epoch=520.0)
                 self.assertEqual(sum_dup["events"], [])
                 self.assertEqual(len(captured_payloads), 1)

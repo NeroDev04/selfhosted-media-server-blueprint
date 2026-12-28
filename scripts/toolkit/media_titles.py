@@ -141,3 +141,20 @@ def filename_mentions_episode(filename: str, season: int, episode: int) -> bool:
         eps = [int(e) for chunk in chunks for e in re.findall(r"[Ee]0*(\d+)", chunk)]
         return episode in eps
     return bool(re.search(rf"(?<![A-Za-z0-9])[Ss]0*{season}\b", filename))
+
+
+def series_aliases(item: dict[str, object]) -> set[str]:
+    """Collect title, originalTitle, cleanTitle, and alternateTitles strings from an *arr item."""
+    aliases: set[str] = set()
+    for field in ("title", "originalTitle", "cleanTitle"):
+        val = item.get(field)
+        if isinstance(val, str) and val.strip():
+            aliases.add(val.strip())
+    alt_titles = item.get("alternateTitles")
+    if isinstance(alt_titles, list):
+        for alt in alt_titles:
+            if isinstance(alt, dict):
+                val = alt.get("title")
+                if isinstance(val, str) and val.strip():
+                    aliases.add(val.strip())
+    return aliases

@@ -463,6 +463,7 @@ class ArrApiClient(_BaseClient):
         self,
         queue_id: int | str,
         *,
+        remove_from_client: bool = True,
         blocklist: bool = True,
         skip_redownload: bool = False,
         timeout: float = 8.0,
@@ -471,7 +472,7 @@ class ArrApiClient(_BaseClient):
             return False
         qs = urllib.parse.urlencode(
             {
-                "removeFromClient": "true",
+                "removeFromClient": "true" if remove_from_client else "false",
                 "blocklist": "true" if blocklist else "false",
                 "skipRedownload": "true" if skip_redownload else "false",
             }
@@ -486,6 +487,14 @@ class ArrApiClient(_BaseClient):
             max_retries=0,
         )
         return err is None and status is not None and 200 <= status < 300
+
+    def episode(self, episode_id: int | str, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        data = self._get(f"/api/v3/episode/{int(episode_id)}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
+
+    def movie(self, movie_id: int | str, *, timeout: float = 6.0) -> Optional[dict[str, Any]]:
+        data = self._get(f"/api/v3/movie/{int(movie_id)}", headers=self._headers(), timeout=timeout)
+        return data if isinstance(data, dict) else None
 
     def manual_import_candidates(self, folder: str, *, timeout: float = 10.0) -> Optional[list[dict[str, Any]]]:
         if not self.configured or not folder.strip():
@@ -656,6 +665,37 @@ class DownloaderClient(_BaseClient):
         )
         return isinstance(data, dict) and bool(data.get("status", False))
 
+    def resume_slot(self, nzo_id: str, *, timeout: float = 6.0) -> bool:
+        if not nzo_id.strip():
+            return False
+        data = self._api(
+            {"mode": "queue", "name": "resume", "value": nzo_id},
+            timeout=timeout,
+        )
+        return isinstance(data, dict) and bool(data.get("status", False))
+
+    def switch_slot(self, nzo_id: str, position: int, *, timeout: float = 6.0) -> bool:
+        if not nzo_id.strip():
+            return False
+        data = self._api(
+            {"mode": "switch", "value": nzo_id, "value2": str(max(0, int(position)))},
+            timeout=timeout,
+        )
+        return isinstance(data, dict) and data.get("status") is not False and not data.get("error")
+
+    @staticmethod
+    def status_map(slots: list[dict[str, Any]]) -> dict[str, str]:
+        return {
+            str(s["nzo_id"]): str(s.get("status") or "").strip().lower()
+            for s in slots
+            if isinstance(s, dict) and s.get("nzo_id")
+        }
+
+    @staticmethod
+    def is_processing_status(status: str) -> bool:
+        low = str(status or "").lower()
+        return any(tok in low for tok in ("extract", "unpack", "verify", "verif", "repair"))
+
     def delete_queue_item(self, nzo_id: str, *, del_files: bool = False, timeout: float = 6.0) -> bool:
         if not nzo_id.strip():
             return False
@@ -686,6 +726,13 @@ class RequestClient(_BaseClient):
 
     def requests(self, *, take: int = 50, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
         qs = urllib.parse.urlencode({"take": str(take), "sort": "added"})
+        data = self._get(f"/api/v1/request?{qs}", headers={"X-Api-Key": self.api_key}, timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            return data["results"]
+        return None
+
+    def failed_requests(self, *, take: int = 20, timeout: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        qs = urllib.parse.urlencode({"take": str(max(1, int(take))), "filter": "failed"})
         data = self._get(f"/api/v1/request?{qs}", headers={"X-Api-Key": self.api_key}, timeout=timeout)
         if isinstance(data, dict) and isinstance(data.get("results"), list):
             return data["results"]
@@ -785,10 +832,13 @@ class RequestClient(_BaseClient):
         return empty
 
     def retry_request(self, request_id: int | str, *, timeout: float = 8.0) -> bool:
+        return self.retry_request_result(request_id, timeout=timeout) is not None
+
+    def retry_request_result(self, request_id: int | str, *, timeout: float = 8.0) -> Optional[dict[str, Any]]:
         if not self.configured:
-            return False
+            return None
         safe_id = urllib.parse.quote(str(request_id), safe="")
-        status, _, err = self.http.request(
+        status, payload, err = self.http.request(
             "POST",
             f"{self.base_url}/api/v1/request/{safe_id}/retry",
             headers={"X-Api-Key": self.api_key},
@@ -796,7 +846,9 @@ class RequestClient(_BaseClient):
             service=self.service,
             max_retries=0,
         )
-        return err is None and status is not None and 200 <= status < 300
+        if err is not None or status is None or not (200 <= status < 300):
+            return None
+        return payload if isinstance(payload, dict) else {}
 
     def delete_request(self, request_id: int | str, *, timeout: float = 8.0) -> bool:
         if not self.configured:

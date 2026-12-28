@@ -68,6 +68,23 @@ def folder_has_videos(
         return False
 
 
+def latest_mtime(path: str) -> float:
+    """Return the newest mtime of a path and its non-symlink descendants (read-only)."""
+    latest = os.lstat(path).st_mtime
+    if not os.path.isdir(path) or os.path.islink(path):
+        return latest
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            fpath = os.path.join(root, name)
+            try:
+                st = os.lstat(fpath)
+                if not stat.S_ISLNK(st.st_mode):
+                    latest = max(latest, st.st_mtime)
+            except OSError:
+                continue
+    return latest
+
+
 def format_bytes_gib(value_bytes: int) -> str:
     gib = value_bytes / (1024.0 ** 3)
     return f"{gib / 1024.0:.2f} TiB" if gib >= 1024.0 else f"{gib:.1f} GiB"

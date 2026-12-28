@@ -14,23 +14,53 @@ Every task obeys strict fail-closed safety invariants:
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any, Callable, Optional
 
 from .http_client import sanitize_text
-from .media_check import FAR_FUTURE, parse_iso_date
-from .media_titles import extract_canonical_title, matches_title, normalize_title, season_episode_from_text
+from .media_check import FAR_FUTURE, is_junk_path, parse_iso_date, validate_video_file
+from .media_titles import (
+    extract_canonical_title,
+    extract_title_number_tokens,
+    matches_title,
+    normalize_title,
+    season_episode_from_text,
+    series_aliases,
+)
+from .storage import VIDEO_EXTENSIONS, folder_has_videos, is_dir_empty_safe, latest_mtime, path_exists_safe
 from .sync_config import SyncSettings
-from .sync_media_ops import RetryCircuitBreaker, classify_queue_record, identity_keys, match_orphan_candidate
+from .sync_media_ops import (
+    ImportClaimTracker,
+    RetryCircuitBreaker,
+    classify_queue_record,
+    identity_keys,
+    is_blocked_queue_record,
+    is_delayed_queue_record,
+    is_orphaned_queue_record,
+    is_sab_processing_status,
+    match_orphan_candidate,
+    queue_tracker_key,
+    sab_status_map,
+)
 from .sync_queue import compute_tuning_diff
 
 MAX_RECOVERY_RECORDS = 100
 INTEGRITY_BLOCKED_MARKER = ".media_integrity_blocked"
+RE_NUMERIC_DUP_SUFFIX = re.compile(r"\.\d+$")
+RE_OBFUSCATED_NAME = re.compile(r"^[a-zA-Z0-9]{16,}$")
+RE_YEAR_TOKEN = re.compile(r"\b(19\d\d|20\d\d)\b")
+TEMP_CLEANUP_PREFIXES = ("_FAILED_", "_UNPACK_")
+CLEANUP_CATEGORIES = ("movies", "tv")
+TITLE_STOPWORDS = frozenset({"the", "der", "die", "das", "ein", "eine", "and", "und", "of", "for", "with"})
+MANUAL_IMPORT_TIMEOUT_SEC = 60.0
+RECENT_IMPORT_COOLDOWN_SEC = 180.0
 
 
 def _is_integrity_blocked(path: str) -> bool:
@@ -88,6 +118,62 @@ def run_auto_import_task(
     return result
 
 
+def _path_is_referenced(target: str, active_paths: Optional[set[str]]) -> bool:
+    if not target or not active_paths:
+        return False
+    norm = os.path.normpath(target)
+    for ap in active_paths:
+        if not ap:
+            continue
+        nap = os.path.normpath(ap)
+        if norm == nap or norm.startswith(nap + os.sep):
+            return True
+    return False
+
+
+def _remove_queue_orphan(client: Any, queue_id: Any) -> bool:
+    try:
+        return bool(
+            client.remove_queue_item(
+                queue_id,
+                remove_from_client=False,
+                blocklist=False,
+                skip_redownload=True,
+            )
+        )
+    except TypeError:
+        return bool(client.remove_queue_item(queue_id, blocklist=False, skip_redownload=True))
+
+
+def _movie_folder_matches_imported(movie: dict[str, Any], folder_name: str) -> bool:
+    """Match a completed movie folder against an imported Radarr movie (sequel/year-safe)."""
+    if not movie.get("hasFile"):
+        return False
+    aliases = series_aliases(movie)
+    if any(matches_title(alias, folder_name) for alias in aliases):
+        return True
+    canon = normalize_title(extract_canonical_title(folder_name))
+    if not canon:
+        return False
+    folder_words = set(canon.split())
+    movie_year = str(movie.get("year") or "")
+    folder_years = set(RE_YEAR_TOKEN.findall(folder_name))
+    if movie_year and folder_years and movie_year not in folder_years:
+        return False
+    folder_nums = extract_title_number_tokens(canon)
+    for alias in aliases:
+        alias_canon = normalize_title(extract_canonical_title(alias))
+        if extract_title_number_tokens(alias_canon or alias) != folder_nums:
+            continue
+        sig_words = [
+            w for w in normalize_title(alias).split()
+            if len(w) >= 3 and w not in TITLE_STOPWORDS and not w.isdigit()
+        ]
+        if len(sig_words) >= 2 and all(w in folder_words for w in sig_words):
+            return True
+    return False
+
+
 def run_queue_healing_task(
     *,
     app_name: str,
@@ -98,40 +184,338 @@ def run_queue_healing_task(
     settings: SyncSettings,
     now: float,
     apply_actions: bool,
+    sab_queue: Optional[dict[str, Any]] = None,
+    require_sab_queue: bool = False,
+    mount_ok: bool = False,
+    downloads_dir: str = "",
+    prune_first_seen: bool = True,
 ) -> dict[str, Any]:
-    """Propose or apply blocklist+remove on fatal/stuck queue items within retry budget."""
-    result: dict[str, Any] = {"enabled": True, "dry_run": not apply_actions, "proposals": [], "applied": [], "blocked": False}
+    """Propose or apply orphan cleanup or blocklist+search on fatal/stuck queue items."""
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "errors": [],
+        "blocked": False,
+    }
     if queue_records is None:
-        result["blocked"] = True
-        result["reason"] = f"{app_name} queue unavailable"
+        result.update({"ok": False, "blocked": True, "reason": f"{app_name} queue unavailable"})
         return result
+    if require_sab_queue and sab_queue is None:
+        result.update({"ok": False, "blocked": True, "reason": "sabnzbd queue unavailable (fail-closed)"})
+        return result
+
+    slots = (sab_queue.get("slots") or []) if isinstance(sab_queue, dict) else []
+    sab_status = sab_status_map(slots) if sab_queue is not None else None
+    prefix = f"{app_name}:"
+    active_keys: set[str] = set()
 
     for rec in queue_records:
         if not isinstance(rec, dict):
             continue
+        tkey = queue_tracker_key(rec, service=app_name)
+        active_keys.add(tkey)
+        if is_delayed_queue_record(rec):
+            first_seen.pop(tkey, None)
+            continue
+
+        qid = rec.get("id")
+        if qid is None:
+            continue
+        nzo_id = str(rec.get("downloadId") or "")
+        slot_status = sab_status.get(nzo_id, "") if (sab_status is not None and nzo_id) else ""
+        in_flight = (
+            (sab_status is not None and nzo_id and nzo_id in sab_status and slot_status != "failed")
+            or is_sab_processing_status(slot_status)
+            or str(rec.get("trackedDownloadState") or "").strip().lower() in ("downloading", "queued")
+            or str(rec.get("status") or "").strip().lower() in ("downloading", "queued")
+        )
+        title = _safe_str(rec.get("title") or f"queue-{qid}")
+
+        # 1) Stale orphaned queue entry (already moved/imported) -> clean without blocklisting.
+        output_path = str(rec.get("outputPath") or "").strip()
+        if (
+            not in_flight
+            and slot_status != "failed"
+            and mount_ok
+            and not _is_integrity_blocked(output_path)
+            and is_orphaned_queue_record(rec, mount_ok=mount_ok, downloads_dir=downloads_dir)
+        ):
+            result["proposals"].append(
+                {
+                    "service": app_name,
+                    "queue_id": qid,
+                    "classification": "orphaned_queue",
+                    "action": "cleanup_orphan",
+                    "title": title,
+                }
+            )
+            if apply_actions:
+                if _remove_queue_orphan(client, qid):
+                    result["applied"].append({"service": app_name, "queue_id": qid, "action": "cleanup_orphan", "title": title})
+                    first_seen.pop(tkey, None)
+                else:
+                    result["errors"].append(f"orphan_cleanup_failed:{app_name}:{qid}")
+                    result["ok"] = False
+            continue
+
         cls = classify_queue_record(
             rec,
             first_seen=first_seen,
             now=now,
             fatal_grace_sec=settings.fatal_grace_sec,
             stuck_deadman_sec=settings.stuck_deadman_sec,
+            service=app_name,
+            sab_status=sab_status,
         )
         if cls not in ("fatal_reject", "stuck_deadman"):
             continue
-        qid = rec.get("id")
-        if qid is None:
-            continue
-        title = _safe_str(rec.get("title") or f"queue-{qid}")
         key = f"heal:{app_name}:{qid}:{title}"
         allowed, _ = breaker.should_attempt(key, now=now)
         if not allowed:
             continue
-        result["proposals"].append({"service": app_name, "queue_id": qid, "classification": cls, "title": title})
+        object_id = rec.get("episodeId") if app_name == "sonarr" else rec.get("movieId")
+        result["proposals"].append(
+            {
+                "service": app_name,
+                "queue_id": qid,
+                "classification": cls,
+                "action": "blocklist_replace",
+                "title": title,
+            }
+        )
         if apply_actions:
-            ok = client.remove_queue_item(qid, blocklist=True, skip_redownload=False)
+            use_explicit_search = bool(object_id) and hasattr(client, "post_command")
+            ok = client.remove_queue_item(qid, blocklist=True, skip_redownload=use_explicit_search)
             breaker.record_failure(key, now=now)
             if ok:
-                result["applied"].append({"service": app_name, "queue_id": qid, "title": title})
+                first_seen.pop(tkey, None)
+                if use_explicit_search:
+                    search_cmd = (
+                        {"name": "EpisodeSearch", "episodeIds": [int(object_id)]}
+                        if app_name == "sonarr"
+                        else {"name": "MoviesSearch", "movieIds": [int(object_id)]}
+                    )
+                    if not client.post_command(search_cmd):
+                        result["errors"].append(f"replacement_search_failed:{app_name}:{object_id}")
+                        result["ok"] = False
+                result["applied"].append({"service": app_name, "queue_id": qid, "action": "blocklist_replace", "title": title})
+            else:
+                result["errors"].append(f"queue_remove_failed:{app_name}:{qid}")
+                result["ok"] = False
+
+    if prune_first_seen:
+        for k in list(first_seen):
+            if k.startswith(prefix) and k not in active_keys:
+                first_seen.pop(k, None)
+    return result
+
+
+def _series_folder_files(series_path: Optional[str]) -> Optional[list[str]]:
+    if not series_path or not os.path.isdir(series_path) or os.path.islink(series_path):
+        return None
+    try:
+        files: list[str] = []
+        for _root, _dirs, filenames in os.walk(series_path, followlinks=False):
+            for name in filenames:
+                low = name.lower()
+                if low.endswith(VIDEO_EXTENSIONS):
+                    files.append(low)
+        return files
+    except OSError:
+        return None
+
+
+def _run_sonarr_episode_backlog_search(
+    *,
+    client: Any,
+    items: list[dict[str, Any]],
+    breaker: RetryCircuitBreaker,
+    now: float,
+    apply_actions: bool,
+    max_per_cycle: int,
+    quality_profiles: dict[int, str],
+    queued_episode_ids: set[int],
+    sab_filenames: list[str],
+    fresh_delay_sec: float,
+    fresh_window_sec: float,
+    fresh_retry_sec: float,
+    discovery_time_budget_sec: float,
+    discovery_fast_fail_errors: int,
+    mount_ok: bool,
+    now_utc_dt: datetime.datetime,
+    fresh_state: Optional[dict[str, float]],
+    prune_resolved: bool,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "enabled": True,
+        "ok": True,
+        "dry_run": not apply_actions,
+        "proposals": [],
+        "applied": [],
+        "lockout_alerts": [],
+        "errors": [],
+        "blocked": False,
+        "discovery_incomplete": False,
+    }
+    ep_fresh = fresh_state if fresh_state is not None else {}
+    deadline = time.monotonic() + max(1.0, float(discovery_time_budget_sec))
+    consecutive_errors = 0
+    discovery_completed = True
+    still_missing: set[str] = set()
+    searches = 0
+
+    for series in items:
+        if not isinstance(series, dict) or not series.get("monitored", False):
+            continue
+        series_id = series.get("id")
+        if series_id is None:
+            continue
+        if time.monotonic() >= deadline:
+            discovery_completed = False
+            result["discovery_incomplete"] = True
+            break
+        episodes = client.episodes(int(series_id)) if hasattr(client, "episodes") else None
+        if episodes is None:
+            consecutive_errors += 1
+            result["errors"].append(f"episodes_unavailable:sonarr:{series_id}")
+            if consecutive_errors >= max(1, int(discovery_fast_fail_errors)):
+                discovery_completed = False
+                result["discovery_incomplete"] = True
+                result["ok"] = False
+                break
+            continue
+        consecutive_errors = 0
+
+        title = _safe_str(series.get("title") or f"series-{series_id}")
+        s_files = _series_folder_files(str(series.get("path") or "")) if mount_ok else None
+        pending_lockouts: list[tuple[int, str, str, dict[str, Any]]] = []
+
+        for ep in episodes:
+            if not isinstance(ep, dict):
+                continue
+            ep_id = ep.get("id")
+            if ep_id is None:
+                continue
+            ep_key = f"backlog:sonarr:ep:{ep_id}"
+            season = int(ep.get("seasonNumber") or 0)
+            number = int(ep.get("episodeNumber") or 0)
+            if ep.get("hasFile"):
+                breaker.record_success(ep_key)
+                ep_fresh.pop(ep_key, None)
+                continue
+            if not ep.get("monitored", False) or season == 0:
+                continue
+            air_str = str(ep.get("airDateUtc") or "").strip()
+            if not air_str:
+                continue
+            air_dt = parse_iso_date(air_str)
+            if air_dt == FAR_FUTURE:
+                continue
+            age_since_air = (now_utc_dt - air_dt).total_seconds()
+            if age_since_air < fresh_delay_sec:
+                continue
+            if int(ep_id) in queued_episode_ids:
+                still_missing.add(ep_key)
+                continue
+
+            ep_tag = f"S{season:02d}E{number:02d}"
+            ep_boundary_re = re.compile(rf"(?:^|\D){re.escape(ep_tag.lower())}(?:\D|$)")
+            if any(ep_boundary_re.search(fn.lower()) and matches_title(title, fn) for fn in sab_filenames if fn):
+                still_missing.add(ep_key)
+                continue
+            if s_files and any(ep_boundary_re.search(fn) for fn in s_files):
+                breaker.record_success(ep_key)
+                ep_fresh.pop(ep_key, None)
+                continue
+
+            still_missing.add(ep_key)
+
+            # Fresh release window (4h-48h): silent periodic EpisodeSearch, no lockout alert.
+            if age_since_air < fresh_window_sec:
+                last_probe = float(ep_fresh.get(ep_key, 0.0))
+                if last_probe > 0.0 and (now - last_probe) < fresh_retry_sec:
+                    continue
+                if searches >= max_per_cycle:
+                    continue
+                cmd = {"name": "EpisodeSearch", "episodeIds": [int(ep_id)]}
+                result["proposals"].append(
+                    {"service": "sonarr", "id": ep_id, "series_id": series_id, "title": f"{title} {ep_tag}", "command": "EpisodeSearch", "fresh_probe": True}
+                )
+                searches += 1
+                if apply_actions:
+                    if client.post_command(cmd):
+                        ep_fresh[ep_key] = now
+                        result["applied"].append({"service": "sonarr", "id": ep_id, "title": f"{title} {ep_tag}", "fresh_probe": True})
+                    else:
+                        result["errors"].append(f"episode_search_failed:sonarr:{ep_id}")
+                        result["ok"] = False
+                continue
+
+            allowed, reason = breaker.should_attempt(ep_key, now=now)
+            if not allowed:
+                if reason == "locked_out":
+                    entry = breaker.export().get(ep_key) or {}
+                    if not entry.get("lockout_alert_sent"):
+                        pending_lockouts.append((int(ep_id), ep_key, ep_tag, entry))
+                continue
+            if searches >= max_per_cycle:
+                continue
+            cmd = {"name": "EpisodeSearch", "episodeIds": [int(ep_id)]}
+            result["proposals"].append(
+                {"service": "sonarr", "id": ep_id, "series_id": series_id, "title": f"{title} {ep_tag}", "command": "EpisodeSearch"}
+            )
+            searches += 1
+            if apply_actions:
+                ok = client.post_command(cmd)
+                breaker.record_failure(ep_key, now=now)
+                if ok:
+                    result["applied"].append({"service": "sonarr", "id": ep_id, "title": f"{title} {ep_tag}"})
+                else:
+                    result["errors"].append(f"episode_search_failed:sonarr:{ep_id}")
+                    result["ok"] = False
+
+        if pending_lockouts:
+            verified_lockouts: list[tuple[int, str, str, dict[str, Any]]] = []
+            for ep_id, ep_key, ep_tag, entry in pending_lockouts:
+                if hasattr(client, "episode"):
+                    fresh_ep = client.episode(ep_id)
+                    if isinstance(fresh_ep, dict) and fresh_ep.get("hasFile"):
+                        breaker.record_success(ep_key)
+                        ep_fresh.pop(ep_key, None)
+                        continue
+                verified_lockouts.append((ep_id, ep_key, ep_tag, entry))
+            if verified_lockouts:
+                earliest = min(float(e.get("last_attempt") or now) for _i, _k, _t, e in verified_lockouts)
+                resume_ts = int(earliest + breaker.long_lockout_sec)
+                pid = series.get("qualityProfileId")
+                p_name = _safe_str(quality_profiles.get(int(pid), "")) if isinstance(pid, (int, float)) and not isinstance(pid, bool) else ""
+                tags = [t for _i, _k, t, _e in verified_lockouts]
+                alert_title = f"{title} {tags[0]}" if len(tags) == 1 else f"{title} · {len(tags)} episodes"
+                result["lockout_alerts"].append(
+                    {
+                        "service": "sonarr",
+                        "id": series_id,
+                        "episode_ids": [i for i, _k, _t, _e in verified_lockouts],
+                        "episode_tags": tags,
+                        "title": alert_title,
+                        "resume_ts": resume_ts,
+                        "profile_name": p_name,
+                        "tvdb_id": series.get("tvdbId"),
+                    }
+                )
+                for _i, ep_key, _t, _e in verified_lockouts:
+                    breaker.mark_lockout_alert_sent(ep_key)
+
+    if prune_resolved and discovery_completed:
+        for key in list(breaker.export()):
+            if key.startswith("backlog:sonarr:ep:") and key not in still_missing:
+                breaker.record_success(key)
+        for key in list(ep_fresh):
+            if key.startswith("backlog:sonarr:ep:") and key not in still_missing:
+                ep_fresh.pop(key, None)
     return result
 
 
@@ -145,8 +529,58 @@ def run_backlog_search_task(
     apply_actions: bool,
     max_per_cycle: int = 5,
     quality_profiles: Optional[dict[int, str]] = None,
+    episode_level: bool = False,
+    queued_episode_ids: Optional[set[int]] = None,
+    queued_movie_ids: Optional[set[int]] = None,
+    sab_filenames: Optional[list[str]] = None,
+    fresh_delay_sec: float = 4 * 3600.0,
+    fresh_window_sec: float = 48 * 3600.0,
+    fresh_retry_sec: float = 4 * 3600.0,
+    discovery_time_budget_sec: float = 45.0,
+    discovery_fast_fail_errors: int = 3,
+    mount_ok: bool = True,
+    now_utc_dt: Optional[datetime.datetime] = None,
+    fresh_state: Optional[dict[str, float]] = None,
+    prune_resolved: bool = True,
 ) -> dict[str, Any]:
     """Propose or trigger cooldown-gated searches for monitored missing items."""
+    if items is None:
+        return {
+            "enabled": True,
+            "dry_run": not apply_actions,
+            "proposals": [],
+            "applied": [],
+            "lockout_alerts": [],
+            "blocked": True,
+            "reason": f"{app_name} library unavailable",
+        }
+
+    profiles = quality_profiles or {}
+    if app_name == "sonarr" and episode_level:
+        cur_dt = now_utc_dt if isinstance(now_utc_dt, datetime.datetime) else datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc)
+        if cur_dt.tzinfo is None:
+            cur_dt = cur_dt.replace(tzinfo=datetime.timezone.utc)
+        return _run_sonarr_episode_backlog_search(
+            client=client,
+            items=items,
+            breaker=breaker,
+            now=now,
+            apply_actions=apply_actions,
+            max_per_cycle=max_per_cycle,
+            quality_profiles=profiles,
+            queued_episode_ids=queued_episode_ids or set(),
+            sab_filenames=sab_filenames or [],
+            fresh_delay_sec=fresh_delay_sec,
+            fresh_window_sec=fresh_window_sec,
+            fresh_retry_sec=fresh_retry_sec,
+            discovery_time_budget_sec=discovery_time_budget_sec,
+            discovery_fast_fail_errors=discovery_fast_fail_errors,
+            mount_ok=mount_ok,
+            now_utc_dt=cur_dt,
+            fresh_state=fresh_state,
+            prune_resolved=prune_resolved,
+        )
+
     result: dict[str, Any] = {
         "enabled": True,
         "dry_run": not apply_actions,
@@ -155,12 +589,7 @@ def run_backlog_search_task(
         "lockout_alerts": [],
         "blocked": False,
     }
-    if items is None:
-        result["blocked"] = True
-        result["reason"] = f"{app_name} library unavailable"
-        return result
-
-    profiles = quality_profiles or {}
+    queued_movies = queued_movie_ids or set()
     for item in items:
         if len(result["proposals"]) >= max_per_cycle:
             break
@@ -171,7 +600,9 @@ def run_backlog_search_task(
             continue
         is_missing = False
         if app_name == "radarr":
-            is_missing = not bool(item.get("hasFile", False))
+            status = str(item.get("status", "released")).lower()
+            is_released = bool(item.get("isAvailable", True)) and status not in ("announced", "tba", "in cinemas")
+            is_missing = not bool(item.get("hasFile", False)) and is_released and int(item_id) not in queued_movies
         else:
             stats = item.get("statistics") or {}
             is_missing = int(stats.get("episodeFileCount", 0) or 0) < int(stats.get("episodeCount", 0) or 0)
@@ -747,6 +1178,8 @@ def run_request_healing_task(
     now: float,
     apply_actions: bool,
     show_requester: bool = False,
+    ancient_sec: float = 3 * 86400.0,
+    requests_complete: bool = False,
 ) -> dict[str, Any]:
     """Propose or apply retries on failed Seerr requests within retry budget."""
     result: dict[str, Any] = {
@@ -762,6 +1195,9 @@ def run_request_healing_task(
         result["reason"] = "seerr requests unavailable"
         return result
 
+    cur_dt = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc)
+    active_failed_keys: set[str] = set()
+
     for req in requests:
         if not isinstance(req, dict):
             continue
@@ -772,9 +1208,18 @@ def run_request_healing_task(
         if rid is None:
             continue
         key = f"seerr_retry:{rid}"
+        active_failed_keys.add(key)
+
+        created_raw = str(req.get("createdAt") or "").strip()
+        is_ancient = False
+        if ancient_sec > 0 and created_raw:
+            created_dt = parse_iso_date(created_raw)
+            if created_dt != FAR_FUTURE and (cur_dt - created_dt).total_seconds() > ancient_sec:
+                is_ancient = True
+
         allowed, reason = breaker.should_attempt(key, now=now)
         if not allowed:
-            if reason == "locked_out":
+            if reason == "locked_out" and not is_ancient:
                 entry = breaker.export().get(key) or {}
                 if not entry.get("lockout_alert_sent"):
                     by = req.get("requestedBy") if isinstance(req.get("requestedBy"), dict) else {}
@@ -790,13 +1235,78 @@ def run_request_healing_task(
                     )
                     breaker.mark_lockout_alert_sent(key)
             continue
+        if is_ancient:
+            continue
         result["proposals"].append({"service": "seerr", "request_id": rid, "action": "retry"})
         if apply_actions:
-            ok = seerr.retry_request(rid)
-            breaker.record_failure(key, now=now)
+            if hasattr(seerr, "retry_request_result"):
+                resp = seerr.retry_request_result(rid)
+                ok = resp is not None
+                recovered = isinstance(resp, dict) and resp.get("status") in (2, 3, 5)
+            else:
+                ok = bool(seerr.retry_request(rid))
+                recovered = False
+            if recovered:
+                breaker.record_success(key)
+            else:
+                breaker.record_failure(key, now=now)
             if ok:
-                result["applied"].append({"service": "seerr", "request_id": rid, "action": "retry"})
+                result["applied"].append({"service": "seerr", "request_id": rid, "action": "retry", "recovered": recovered})
+
+    if requests_complete:
+        for key in list(breaker.export()):
+            if key.startswith("seerr_retry:") and key not in active_failed_keys:
+                breaker.record_success(key)
     return result
+
+
+def _delete_zombie_sab_slots(
+    *,
+    sab: Any,
+    sab_slots: Optional[list[dict[str, Any]]],
+    library_movies: Optional[list[dict[str, Any]]],
+    library_series: Optional[list[dict[str, Any]]],
+    active_download_ids: Optional[set[str]],
+    seen_obfuscated_zombies: Optional[set[str]],
+    apply_actions: bool,
+    result: dict[str, Any],
+) -> None:
+    if not getattr(sab, "configured", False) or sab_slots is None:
+        return
+    if library_movies is None or library_series is None or active_download_ids is None:
+        return
+    valid_titles: set[str] = set()
+    for item in [*library_movies, *library_series]:
+        if isinstance(item, dict):
+            valid_titles.update(series_aliases(item))
+    seen = seen_obfuscated_zombies if seen_obfuscated_zombies is not None else set()
+    current_nzos = {str(s["nzo_id"]) for s in sab_slots if isinstance(s, dict) and s.get("nzo_id")}
+    seen.intersection_update(current_nzos)
+
+    for slot in sab_slots:
+        if not isinstance(slot, dict):
+            continue
+        nzo = str(slot.get("nzo_id") or "")
+        filename = str(slot.get("filename") or "")
+        status = str(slot.get("status") or "").lower()
+        if not nzo or nzo in active_download_ids or is_sab_processing_status(status):
+            seen.discard(nzo)
+            continue
+        if any(matches_title(t, filename) for t in valid_titles):
+            seen.discard(nzo)
+            continue
+        stem = os.path.splitext(filename.strip())[0]
+        if RE_OBFUSCATED_NAME.match(stem) and nzo not in seen:
+            seen.add(nzo)
+            continue
+        seen.discard(nzo)
+        result["proposals"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
+        if apply_actions:
+            if sab.delete_queue_item(nzo, del_files=False):
+                result["applied"].append({"kind": "sab_zombie", "nzo_id": nzo, "path": sanitize_text(filename)})
+            else:
+                result["errors"].append(f"sab_zombie_delete_failed:{nzo}")
+                result["ok"] = False
 
 
 def run_usenet_cleanup_task(
@@ -809,6 +1319,17 @@ def run_usenet_cleanup_task(
     apply_actions: bool,
     incomplete_dir: str = "",
     incomplete_max_age_hours: float = 24.0,
+    active_paths: Optional[set[str]] = None,
+    guard: Any = None,
+    tiered_ages: bool = False,
+    library_movies: Optional[list[dict[str, Any]]] = None,
+    library_series: Optional[list[dict[str, Any]]] = None,
+    episodes_loader: Optional[Callable[[Any], Optional[list[dict[str, Any]]]]] = None,
+    sab: Any = None,
+    sab_slots: Optional[list[dict[str, Any]]] = None,
+    active_download_ids: Optional[set[str]] = None,
+    seen_obfuscated_zombies: Optional[set[str]] = None,
+    cleanup_zombie_slots: bool = False,
 ) -> dict[str, Any]:
     """Find stale orphaned completed (and optional incomplete) staging folders; fail-closed."""
     result: dict[str, Any] = {
@@ -832,6 +1353,18 @@ def run_usenet_cleanup_task(
         result.update({"ok": False, "blocked": True, "reason": "active queue unavailable (fail-closed)"})
         return result
 
+    if cleanup_zombie_slots and sab is not None:
+        _delete_zombie_sab_slots(
+            sab=sab,
+            sab_slots=sab_slots,
+            library_movies=library_movies,
+            library_series=library_series,
+            active_download_ids=active_download_ids,
+            seen_obfuscated_zombies=seen_obfuscated_zombies,
+            apply_actions=apply_actions,
+            result=result,
+        )
+
     targets: list[tuple[str, str, float]] = []
     if downloads_dir:
         targets.append(("complete", downloads_dir, max_age_hours))
@@ -853,8 +1386,80 @@ def run_usenet_cleanup_task(
             return result
         validated.append((kind, base_resolved, base_dev, max(1.0, float(age_hours)) * 3600.0))
 
+    episodes_cache: dict[Any, list[dict[str, Any]]] = {}
+
+    def _classify_complete_reason(entry: Path, resolved: Path, age: float, default_age_sec: float, category: str) -> Optional[str]:
+        if not tiered_ages:
+            return "orphan_timeout" if age >= default_age_sec else None
+        if entry.name.startswith(TEMP_CLEANUP_PREFIXES):
+            return "temp_prefix" if age >= min(default_age_sec, 2 * 3600.0) else None
+        if not folder_has_videos(str(resolved)):
+            return "no_video_files" if age >= min(default_age_sec, 24 * 3600.0) else None
+        if RE_NUMERIC_DUP_SUFFIX.search(entry.name) and age >= min(default_age_sec, 6 * 3600.0):
+            return "numeric_dup_suffix"
+        in_library = False
+        if age >= min(default_age_sec, 24 * 3600.0):
+            if category == "movies" and library_movies:
+                in_library = any(_movie_folder_matches_imported(m, entry.name) for m in library_movies if isinstance(m, dict))
+            elif category == "tv" and library_series:
+                parsed = season_episode_from_text(entry.name)
+                if parsed:
+                    s_num, e_num = parsed
+                    matched_series = [
+                        s for s in library_series
+                        if isinstance(s, dict) and any(matches_title(a, entry.name) for a in series_aliases(s))
+                    ]
+                    for ser in matched_series:
+                        sid = ser.get("id")
+                        if sid is None or episodes_loader is None:
+                            continue
+                        if sid not in episodes_cache:
+                            loaded = episodes_loader(sid)
+                            episodes_cache[sid] = loaded if isinstance(loaded, list) else []
+                        if any(
+                            ep.get("seasonNumber") == s_num and ep.get("episodeNumber") == e_num and ep.get("hasFile")
+                            for ep in episodes_cache[sid]
+                            if isinstance(ep, dict)
+                        ):
+                            in_library = True
+                            break
+        if in_library:
+            return "already_imported"
+        return "orphan_timeout" if age >= default_age_sec else None
+
+    guard_failed = False
     for kind, base_resolved, base_dev, min_age_sec in validated:
-        for entry in sorted(base_resolved.iterdir()):
+        if guard_failed:
+            break
+        scan_buckets: list[tuple[str, Path]] = []
+        if kind == "complete":
+            for entry in sorted(base_resolved.iterdir()):
+                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.name.lower() in CLEANUP_CATEGORIES:
+                    # Never delete category root folders (movies/tv); inspect their children instead.
+                    cat_resolved = entry.resolve()
+                    if base_resolved in cat_resolved.parents:
+                        scan_buckets.append((entry.name.lower(), cat_resolved))
+                    continue
+                scan_buckets.append(("", entry))
+        else:
+            for entry in sorted(base_resolved.iterdir()):
+                scan_buckets.append(("", entry))
+
+        entries_to_check: list[tuple[str, Path]] = []
+        for cat, target in scan_buckets:
+            if cat:
+                try:
+                    for child in sorted(target.iterdir()):
+                        entries_to_check.append((cat, child))
+                except OSError as exc:
+                    result["errors"].append(f"listdir_failed:{kind}:{cat}:{type(exc).__name__}")
+                    result["ok"] = False
+            else:
+                entries_to_check.append((cat, target))
+
+        for cat, entry in entries_to_check:
             if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
                 continue
             try:
@@ -864,22 +1469,38 @@ def run_usenet_cleanup_task(
                 st = entry.stat(follow_symlinks=False)
                 if st.st_dev != base_dev:
                     continue
-                age = now - st.st_mtime
+                age = now - latest_mtime(str(resolved))
             except OSError as exc:
                 result["errors"].append(f"stat_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
                 result["ok"] = False
                 continue
-            if age < min_age_sec:
+            if _path_is_referenced(str(entry), active_paths) or _path_is_referenced(str(resolved), active_paths):
                 continue
             if active_titles and _matches_any_title(entry.name, active_titles):
                 continue
             if _is_integrity_blocked(str(entry)):
                 continue
-            result["proposals"].append({"kind": kind, "path": entry.name, "age_hours": round(age / 3600.0, 1)})
+            if kind == "complete":
+                reason = _classify_complete_reason(entry, resolved, age, min_age_sec, cat)
+                if not reason:
+                    continue
+            else:
+                if age < min_age_sec:
+                    continue
+                reason = "incomplete_timeout"
+            result["proposals"].append({"kind": kind, "path": entry.name, "reason": reason, "age_hours": round(age / 3600.0, 1)})
             if apply_actions:
+                if guard is not None:
+                    g_ok, _g_errs = guard.verify_integrity()
+                    if not g_ok:
+                        result["errors"].append(f"jit_mount_failed:{kind}:{sanitize_text(entry.name)}")
+                        result["blocked"] = True
+                        result["ok"] = False
+                        guard_failed = True
+                        break
                 try:
                     shutil.rmtree(resolved)
-                    result["applied"].append({"kind": kind, "path": entry.name})
+                    result["applied"].append({"kind": kind, "path": entry.name, "reason": reason})
                 except OSError as exc:
                     result["errors"].append(f"rmtree_failed:{kind}:{sanitize_text(entry.name)}:{type(exc).__name__}")
                     result["ok"] = False
@@ -963,8 +1584,12 @@ def run_sab_queue_control_task(
     libraries_ok: bool = False,
     max_purges: int = 3,
     apply_actions: bool,
+    reorder_mode: str = "priority",
+    resume_paused: bool = False,
+    episode_by_nzo: Optional[dict[str, int]] = None,
+    active_target_nzos: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Optional sequential episode prioritization and deleted-title slot purge for SABnzbd."""
+    """Optional sequential episode ordering and deleted-title slot purge for SABnzbd."""
     result: dict[str, Any] = {
         "enabled": True,
         "ok": True,
@@ -985,45 +1610,115 @@ def run_sab_queue_control_task(
         return result
 
     slots = [s for s in (sab_queue.get("slots") or []) if isinstance(s, dict) and s.get("nzo_id")]
+    ep_map = episode_by_nzo or {}
+    targets = active_target_nzos or set()
 
-    # 1. Sequential TV episode prioritization within same series+season
+    # 0. Optional unpause of paused slots when sequential ordering runs (never overrides daemon pause)
+    if resume_paused and hasattr(sab, "resume_slot"):
+        for slot in slots:
+            nzo_id = str(slot["nzo_id"])
+            if "pause" in str(slot.get("status") or "").lower():
+                title = _safe_str(slot.get("filename") or nzo_id)
+                result["proposals"].append({"action": "resume_slot", "nzo_id": nzo_id, "title": title})
+                if apply_actions:
+                    if sab.resume_slot(nzo_id):
+                        result["applied"].append({"action": "resume_slot", "nzo_id": nzo_id})
+                    else:
+                        result["errors"].append(f"resume_slot_failed:{nzo_id}")
+                        result["ok"] = False
+
+    # 1. Sequential TV episode ordering within same series+season
     grouped: dict[tuple[str, int], list[tuple[int, int, str, str]]] = {}
     for idx, slot in enumerate(slots):
+        nzo_id = str(slot["nzo_id"])
         fname = str(slot.get("filename") or "")
         se = season_episode_from_text(fname)
-        if se is None:
+        ep_num = ep_map.get(nzo_id) or (se[1] if se is not None else None)
+        season_num = se[0] if se is not None else 0
+        if ep_num is None or se is None:
             continue
-        # Strip season/episode & format tokens for series grouping key
         norm_base = normalize_title(extract_canonical_title(fname))
         if not norm_base:
             continue
-        grouped.setdefault((norm_base, se[0]), []).append((se[1], idx, str(slot["nzo_id"]), _safe_str(fname)))
+        grouped.setdefault((norm_base, season_num), []).append((int(ep_num), idx, nzo_id, _safe_str(fname)))
 
-    for (_base, _season), entries in grouped.items():
-        if len(entries) < 2:
-            continue
-        by_ep = sorted(entries, key=lambda x: x[0])
-        by_queue = sorted(entries, key=lambda x: x[1])
-        if [e[2] for e in by_ep] == [e[2] for e in by_queue]:
-            continue
-        for pos, (ep_num, _idx, nzo_id, title) in enumerate(by_ep):
-            target_prio = 1 if pos == 0 else (0 if pos == 1 else -1)
-            result["proposals"].append({"action": "priority", "nzo_id": nzo_id, "episode": ep_num, "priority": target_prio, "title": title})
-            if apply_actions:
-                if sab.queue_priority(nzo_id, target_prio):
-                    result["applied"].append({"action": "priority", "nzo_id": nzo_id, "priority": target_prio})
-                else:
-                    result["errors"].append(f"priority_failed:{nzo_id}")
-                    result["ok"] = False
+    use_switch = reorder_mode == "switch" and hasattr(sab, "switch_slot")
+    if use_switch:
+        working_slots = list(slots)
+        pos_zero_claimed = bool(working_slots and str(working_slots[0]["nzo_id"]) in targets)
+        for (_base, _season), entries in grouped.items():
+            # Refresh current positions from working_slots
+            pos_by_nzo = {str(s["nzo_id"]): i for i, s in enumerate(working_slots)}
+            refreshed = sorted(
+                [(ep_num, pos_by_nzo.get(nzo_id, idx), nzo_id, title) for ep_num, idx, nzo_id, title in entries],
+                key=lambda x: x[0],
+            )
+            if not pos_zero_claimed and targets:
+                tgt = next((e for e in refreshed if e[2] in targets), None)
+                if tgt and tgt[1] != 0:
+                    result["proposals"].append(
+                        {"action": "switch", "nzo_id": tgt[2], "episode": tgt[0], "position": 0, "title": tgt[3]}
+                    )
+                    pos_zero_claimed = True
+                    if apply_actions:
+                        if sab.switch_slot(tgt[2], 0):
+                            result["applied"].append({"action": "switch", "nzo_id": tgt[2], "position": 0})
+                            working_slots.insert(0, working_slots.pop(tgt[1]))
+                        else:
+                            result["errors"].append(f"switch_failed:{tgt[2]}")
+                            result["ok"] = False
+                    continue
+            if len(refreshed) < 2:
+                continue
+            for curr_e, next_e in zip(refreshed, refreshed[1:]):
+                if curr_e[1] > next_e[1]:
+                    result["proposals"].append(
+                        {"action": "switch", "nzo_id": curr_e[2], "episode": curr_e[0], "position": next_e[1], "title": curr_e[3]}
+                    )
+                    if apply_actions:
+                        if sab.switch_slot(curr_e[2], next_e[1]):
+                            result["applied"].append({"action": "switch", "nzo_id": curr_e[2], "position": next_e[1]})
+                            moved = working_slots.pop(curr_e[1])
+                            working_slots.insert(next_e[1], moved)
+                        else:
+                            result["errors"].append(f"switch_failed:{curr_e[2]}")
+                            result["ok"] = False
+                    break
+    else:
+        for (_base, _season), entries in grouped.items():
+            if len(entries) < 2:
+                continue
+            by_ep = sorted(entries, key=lambda x: x[0])
+            by_queue = sorted(entries, key=lambda x: x[1])
+            if [e[2] for e in by_ep] == [e[2] for e in by_queue]:
+                continue
+            for pos, (ep_num, _idx, nzo_id, title) in enumerate(by_ep):
+                target_prio = 1 if pos == 0 else (0 if pos == 1 else -1)
+                result["proposals"].append({"action": "priority", "nzo_id": nzo_id, "episode": ep_num, "priority": target_prio, "title": title})
+                if apply_actions:
+                    if sab.queue_priority(nzo_id, target_prio):
+                        result["applied"].append({"action": "priority", "nzo_id": nzo_id, "priority": target_prio})
+                    else:
+                        result["errors"].append(f"priority_failed:{nzo_id}")
+                        result["ok"] = False
 
-    # 2. Optional purge of slots matching explicitly deleted titles (never purge re-added live titles!)
+    # 2. Optional purge of slots matching explicitly deleted titles (sequel-safe, del_files=False)
     if enable_purge and purge_titles:
-        norm_purge = {normalize_title(t) for t in purge_titles if t}
+        purge_specs = [
+            (str(t), extract_title_number_tokens(extract_canonical_title(str(t))))
+            for t in purge_titles
+            if t and str(t).strip()
+        ]
         live_titles = live_library_titles or set()
         purge_candidates: list[tuple[str, str]] = []
         for slot in slots:
             fname = str(slot.get("filename") or "")
-            if normalize_title(fname) not in norm_purge:
+            fname_tokens = extract_title_number_tokens(extract_canonical_title(fname))
+            matched_deleted = any(
+                matches_title(pt, fname) and fname_tokens == p_tokens
+                for pt, p_tokens in purge_specs
+            )
+            if not matched_deleted:
                 continue
             if live_titles and _matches_any_title(fname, live_titles):
                 continue
@@ -1043,6 +1738,8 @@ def run_sab_queue_control_task(
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True
     return result
+
+
 def run_force_import_task(
     *,
     app_name: str,
@@ -1052,6 +1749,15 @@ def run_force_import_task(
     mount_ok: bool,
     apply_actions: bool,
     min_size_mb: float = 50.0,
+    min_episode_size_mb: Optional[float] = None,
+    claims: Optional[ImportClaimTracker] = None,
+    in_flight: Optional[dict[str, dict[str, Any]]] = None,
+    blocked_first_seen: Optional[dict[str, float]] = None,
+    settle_sec: float = 0.0,
+    timeout_sec: float = MANUAL_IMPORT_TIMEOUT_SEC,
+    now: float = 0.0,
+    validate_media_files: bool = False,
+    require_ffprobe: bool = False,
 ) -> dict[str, Any]:
     """Optional ManualImport fallback for blocked completed downloads (strict containment & uniqueness)."""
     result: dict[str, Any] = {
@@ -1060,6 +1766,7 @@ def run_force_import_task(
         "dry_run": not apply_actions,
         "proposals": [],
         "applied": [],
+        "settled": [],
         "unmatched_alerts": [],
         "errors": [],
         "partial_failure": False,
@@ -1084,27 +1791,97 @@ def run_force_import_task(
     except OSError:
         result.update({"ok": False, "blocked": True, "reason": "downloads_dir unreadable"})
         return result
-    min_bytes = int(max(1.0, float(min_size_mb)) * 1024 * 1024)
 
+    eff_mb = (
+        float(min_episode_size_mb)
+        if (app_name == "sonarr" and min_episode_size_mb is not None)
+        else float(min_size_mb)
+    )
+    min_bytes = int(max(1.0, eff_mb) * 1024 * 1024)
+    prefix = f"{app_name}:"
+    cur_now = now if now > 0 else time.monotonic()
+
+    # 1. Poll & settle previously dispatched in-flight ManualImport jobs.
+    just_settled_keys: set[str] = set()
+    if in_flight is not None:
+        for ikey, entry in list(in_flight.items()):
+            if not ikey.startswith(prefix):
+                continue
+            qid = entry.get("queue_id")
+            fresh: Optional[dict[str, Any]] = None
+            if app_name == "sonarr" and entry.get("episode_id") and hasattr(client, "episode"):
+                fresh = client.episode(entry["episode_id"])
+            elif app_name == "radarr" and entry.get("movie_id") and hasattr(client, "movie"):
+                fresh = client.movie(entry["movie_id"])
+            if isinstance(fresh, dict) and fresh.get("hasFile"):
+                if apply_actions and qid is not None:
+                    if not _remove_queue_orphan(client, qid):
+                        result["errors"].append(f"in_flight_cleanup_failed:{app_name}:{qid}")
+                        result["ok"] = False
+                if claims is not None:
+                    for cp in entry.get("paths") or []:
+                        claims.release(str(cp))
+                in_flight.pop(ikey, None)
+                just_settled_keys.add(ikey)
+                result["settled"].append({"service": app_name, "queue_id": qid, "title": entry.get("title", "")})
+            elif (cur_now - float(entry.get("first_seen", cur_now))) > max(1.0, float(timeout_sec)):
+                result["errors"].append(f"manual_import_timeout:{app_name}:{qid}")
+                result["ok"] = False
+                if claims is not None:
+                    for cp in entry.get("paths") or []:
+                        claims.release(str(cp))
+                in_flight.pop(ikey, None)
+
+    active_blocked: set[str] = set()
     for rec in queue_records:
         if not isinstance(rec, dict):
             continue
-        state = str(rec.get("trackedDownloadState") or "").lower()
-        if state not in ("importblocked", "importpending"):
+        if not is_blocked_queue_record(rec):
             continue
-        out_raw = str(rec.get("outputPath") or "").strip()
-        if not out_raw:
+        qid = rec.get("id")
+        tkey = f"{app_name}:{qid}" if qid is not None else f"{app_name}:{rec.get('downloadId') or rec.get('title') or ''}"
+        if tkey in just_settled_keys or (in_flight is not None and tkey in in_flight):
             continue
-        out_path = Path(out_raw)
-        if out_path.is_symlink() or not _path_within_dir(out_path, base_resolved):
-            continue
-        if _is_integrity_blocked(out_raw):
-            continue
-        try:
-            if out_path.exists() and os.stat(out_path.resolve()).st_dev != base_dev:
+        active_blocked.add(tkey)
+        if blocked_first_seen is not None and settle_sec > 0.0:
+            first = blocked_first_seen.setdefault(tkey, cur_now)
+            if max(0.0, cur_now - first) < float(settle_sec):
                 continue
-        except OSError:
+
+        out_raw = str(rec.get("outputPath") or "").strip()
+        title = _safe_str(rec.get("title") or out_raw)
+        path_ok = False
+        out_path: Optional[Path] = None
+        if out_raw:
+            out_path = Path(out_raw)
+            if not out_path.is_symlink() and _path_within_dir(out_path, base_resolved) and not _is_integrity_blocked(out_raw):
+                try:
+                    if path_exists_safe(out_raw) and not is_dir_empty_safe(out_raw) and os.stat(out_path.resolve()).st_dev == base_dev:
+                        path_ok = True
+                except OSError:
+                    path_ok = False
+            elif _is_integrity_blocked(out_raw):
+                continue
+
+        # Already-imported stale blocked entry (path removed/empty, file now exists in *arr)
+        if not path_ok:
+            if qid is not None and (not out_raw or (out_path is not None and not out_path.is_symlink() and _path_within_dir(out_path, base_resolved))):
+                fresh_item: Optional[dict[str, Any]] = None
+                if app_name == "radarr" and rec.get("movieId") and hasattr(client, "movie"):
+                    fresh_item = client.movie(rec["movieId"])
+                elif app_name == "sonarr" and rec.get("episodeId") and hasattr(client, "episode"):
+                    fresh_item = client.episode(rec["episodeId"])
+                if isinstance(fresh_item, dict) and fresh_item.get("hasFile"):
+                    result["proposals"].append({"service": app_name, "queue_id": qid, "action": "cleanup_imported", "title": title})
+                    if apply_actions:
+                        if _remove_queue_orphan(client, qid):
+                            result["applied"].append({"service": app_name, "queue_id": qid, "action": "cleanup_imported", "title": title})
+                        else:
+                            result["errors"].append(f"cleanup_imported_failed:{app_name}:{qid}")
+                            result["ok"] = False
             continue
+
+        assert out_path is not None
         cands = client.manual_import_candidates(out_raw)
         if cands is None:
             result["errors"].append(f"manual_import_query_failed:{app_name}")
@@ -1121,6 +1898,8 @@ def run_force_import_task(
                 continue
             if _is_integrity_blocked(str(cand_path)):
                 continue
+            if is_junk_path(str(cand_path)):
+                continue
             if cand_path.exists():
                 try:
                     st = os.stat(cand_path.resolve())
@@ -1128,9 +1907,23 @@ def run_force_import_task(
                         continue
                 except OSError:
                     continue
-            fname = cand_path.name.lower()
-            if "sample" in fname:
-                continue
+                if validate_media_files:
+                    mtype = "movie" if app_name == "radarr" else "tv"
+                    exp_rt = (
+                        (rec.get("movie") or {}).get("runtime")
+                        if app_name == "radarr"
+                        else (rec.get("series") or {}).get("runtime")
+                    )
+                    v_ok, _v_reason = validate_video_file(
+                        str(cand_path),
+                        media_type=mtype,
+                        expected_runtime_min=int(exp_rt) if exp_rt else None,
+                        min_movie_bytes=int(max(1.0, float(min_size_mb)) * 1024 * 1024),
+                        min_episode_bytes=min_bytes,
+                        require_ffprobe=require_ffprobe,
+                    )
+                    if not v_ok:
+                        continue
             if int(cand.get("size") or 0) < min_bytes:
                 continue
             if cand.get("rejections"):
@@ -1143,32 +1936,64 @@ def run_force_import_task(
         if len(valid_files) != 1:
             continue
         picked = valid_files[0]
-        title = _safe_str(rec.get("title") or picked.get("path"))
+        picked_path = str(picked["path"])
+        if claims is not None and not claims.claim(picked_path, now=cur_now):
+            continue
         payload_file: dict[str, Any] = {
-            "path": picked["path"],
+            "path": picked_path,
             "folderName": str(picked.get("folderName") or out_path.name),
             "quality": picked.get("quality") or {},
             "languages": picked.get("languages") or [],
             "importMode": "auto",
         }
+        dl_id = rec.get("downloadId") or picked.get("downloadId")
+        if dl_id:
+            payload_file["downloadId"] = dl_id
+        target_movie_id = 0
+        target_ep_id = 0
         if app_name == "radarr":
-            payload_file["movieId"] = int((picked.get("movie") or {}).get("id") or 0)
-            if not payload_file["movieId"]:
+            target_movie_id = int((picked.get("movie") or {}).get("id") or 0)
+            if not target_movie_id:
+                if claims is not None:
+                    claims.release(picked_path)
                 continue
+            payload_file["movieId"] = target_movie_id
         else:
-            payload_file["seriesId"] = int((picked.get("series") or {}).get("id") or 0)
+            sid = int((picked.get("series") or {}).get("id") or 0)
             ep_ids = [int(e["id"]) for e in (picked.get("episodes") or []) if isinstance(e, dict) and e.get("id")]
-            if not payload_file["seriesId"] or not ep_ids:
+            if not sid or not ep_ids:
+                if claims is not None:
+                    claims.release(picked_path)
                 continue
+            target_ep_id = ep_ids[0]
+            payload_file["seriesId"] = sid
             payload_file["episodeIds"] = ep_ids
         cmd = {"name": "ManualImport", "files": [payload_file]}
-        result["proposals"].append({"service": app_name, "title": title, "path": sanitize_text(str(picked["path"]))})
+        result["proposals"].append({"service": app_name, "title": title, "path": sanitize_text(picked_path)})
         if apply_actions:
             if client.post_command(cmd):
                 result["applied"].append({"service": app_name, "title": title})
+                if in_flight is not None and qid is not None:
+                    in_flight[tkey] = {
+                        "queue_id": qid,
+                        "movie_id": target_movie_id or None,
+                        "episode_id": target_ep_id or None,
+                        "title": title,
+                        "first_seen": cur_now,
+                        "paths": [picked_path],
+                    }
             else:
+                if claims is not None:
+                    claims.release(picked_path)
                 result["errors"].append(f"manual_import_cmd_failed:{app_name}")
                 result["ok"] = False
+        elif claims is not None:
+            claims.release(picked_path)
+
+    if blocked_first_seen is not None:
+        for k in list(blocked_first_seen):
+            if k.startswith(prefix) and k not in active_blocked:
+                blocked_first_seen.pop(k, None)
 
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True
@@ -1186,7 +2011,15 @@ def run_orphan_alias_import_task(
     now: float,
     settle_sec: float = 180.0,
     min_size_mb: float = 50.0,
+    min_episode_size_mb: Optional[float] = None,
     apply_actions: bool = False,
+    active_paths: Optional[set[str]] = None,
+    active_download_ids: Optional[set[str]] = None,
+    claims: Optional[ImportClaimTracker] = None,
+    recent_imports: Optional[dict[str, float]] = None,
+    recent_cooldown_sec: float = RECENT_IMPORT_COOLDOWN_SEC,
+    validate_media_files: bool = False,
+    require_ffprobe: bool = False,
 ) -> dict[str, Any]:
     """Propose (or opt-in apply) ManualImport for settled orphaned folders matching exactly one library item.
 
@@ -1225,39 +2058,54 @@ def run_orphan_alias_import_task(
         result.update({"ok": False, "blocked": True, "reason": "downloads_dir unreadable"})
         return result
 
+    if recent_imports is not None:
+        for rk in list(recent_imports):
+            if (now - float(recent_imports[rk])) > max(0.0, float(recent_cooldown_sec)):
+                recent_imports.pop(rk, None)
+
     media_type = "movie" if app_name == "radarr" else "tv"
-    min_bytes = int(max(1.0, float(min_size_mb)) * 1024 * 1024)
+    eff_mb = (
+        float(min_episode_size_mb)
+        if (app_name == "sonarr" and min_episode_size_mb is not None)
+        else float(min_size_mb)
+    )
+    min_bytes = int(max(1.0, eff_mb) * 1024 * 1024)
+    dl_ids = active_download_ids or set()
+
     for entry in sorted(base_resolved.iterdir()):
-        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+        if entry.name.startswith(".") or entry.name.startswith(TEMP_CLEANUP_PREFIXES) or entry.is_symlink() or not entry.is_dir():
             continue
         if not _path_within_dir(entry, base_resolved):
             continue
         if _is_integrity_blocked(str(entry)):
             continue
+        if claims is not None and claims.is_claimed(str(entry), now=now):
+            continue
         try:
             st = entry.stat(follow_symlinks=False)
             if st.st_dev != base_dev:
                 continue
-            if (now - st.st_mtime) < max(0.0, float(settle_sec)):
+            if (now - latest_mtime(str(entry))) < max(0.0, float(settle_sec)):
                 continue
         except OSError:
+            continue
+        if _path_is_referenced(str(entry), active_paths):
             continue
         if active_titles and _matches_any_title(entry.name, active_titles):
             continue
 
-        # Require strictly unambiguous single library match
+        # Require strictly unambiguous single library match (checks original/clean/alternate titles)
         matches = [
             it for it in library_items
             if isinstance(it, dict) and match_orphan_candidate(entry.name, [it], media_type=media_type) is not None
         ]
         if len(matches) != 1:
-            video_exts = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts")
             has_video = False
             try:
                 for root_p, _, files in os.walk(entry, followlinks=False):
                     for fname in files:
                         low = fname.lower()
-                        if low.endswith(video_exts) and "sample" not in low:
+                        if low.endswith(VIDEO_EXTENSIONS) and not is_junk_path(str(Path(root_p) / fname)):
                             fpath = Path(root_p) / fname
                             if not fpath.is_symlink() and fpath.stat(follow_symlinks=False).st_size >= min_bytes:
                                 has_video = True
@@ -1283,6 +2131,7 @@ def run_orphan_alias_import_task(
             continue
         if not isinstance(cands, list):
             continue
+        target = matches[0]
         valid_files: list[dict[str, Any]] = []
         for cand in cands:
             if not isinstance(cand, dict) or not cand.get("path"):
@@ -1290,7 +2139,14 @@ def run_orphan_alias_import_task(
             cp = Path(str(cand["path"]))
             if cp.is_symlink() or not _path_within_dir(cp, entry.resolve()):
                 continue
-            if _is_integrity_blocked(str(cp)):
+            if _is_integrity_blocked(str(cp)) or is_junk_path(str(cp)):
+                continue
+            if cand.get("downloadId") and str(cand["downloadId"]) in dl_ids:
+                continue
+            norm_cp = os.path.normpath(str(cp))
+            if recent_imports is not None and norm_cp in recent_imports:
+                continue
+            if claims is not None and claims.is_claimed(norm_cp, now=now):
                 continue
             if cp.exists():
                 try:
@@ -1298,20 +2154,35 @@ def run_orphan_alias_import_task(
                         continue
                 except OSError:
                     continue
-            if "sample" in cp.name.lower() or int(cand.get("size") or 0) < min_bytes or cand.get("rejections"):
+                if validate_media_files:
+                    exp_rt = target.get("runtime")
+                    v_ok, _v_reason = validate_video_file(
+                        str(cp),
+                        media_type=media_type,
+                        expected_runtime_min=int(exp_rt) if exp_rt else None,
+                        min_movie_bytes=int(max(1.0, float(min_size_mb)) * 1024 * 1024),
+                        min_episode_bytes=min_bytes,
+                        require_ffprobe=require_ffprobe,
+                    )
+                    if not v_ok:
+                        continue
+            if int(cand.get("size") or 0) < min_bytes or cand.get("rejections"):
                 continue
             valid_files.append(cand)
         if len(valid_files) != 1:
             continue
         picked = valid_files[0]
-        target = matches[0]
+        picked_path = str(picked["path"])
+        norm_picked = os.path.normpath(picked_path)
         payload_file: dict[str, Any] = {
-            "path": picked["path"],
+            "path": picked_path,
             "folderName": str(picked.get("folderName") or entry.name),
             "quality": picked.get("quality") or {},
             "languages": picked.get("languages") or [],
             "importMode": "auto",
         }
+        if picked.get("downloadId"):
+            payload_file["downloadId"] = picked["downloadId"]
         if app_name == "radarr":
             tid = int(target.get("id") or 0)
             if not tid:
@@ -1320,19 +2191,53 @@ def run_orphan_alias_import_task(
         else:
             sid = int(target.get("id") or 0)
             ep_ids = [int(e["id"]) for e in (picked.get("episodes") or []) if isinstance(e, dict) and e.get("id")]
-            if not sid or not ep_ids:
+            if not sid:
+                continue
+            if hasattr(client, "episodes"):
+                real_eps = client.episodes(sid)
+                if real_eps is None:
+                    result["errors"].append(f"orphan_episodes_unavailable:{app_name}:{sid}")
+                    result["ok"] = False
+                    continue
+                valid_ep_ids = {int(e["id"]) for e in real_eps if isinstance(e, dict) and e.get("id")}
+                if ep_ids:
+                    ep_ids = [eid for eid in ep_ids if eid in valid_ep_ids]
+                else:
+                    parsed = season_episode_from_text(picked_path)
+                    if parsed:
+                        matched_id = next(
+                            (
+                                int(e["id"]) for e in real_eps
+                                if isinstance(e, dict)
+                                and e.get("seasonNumber") == parsed[0]
+                                and e.get("episodeNumber") == parsed[1]
+                                and e.get("id")
+                            ),
+                            0,
+                        )
+                        if matched_id:
+                            ep_ids = [matched_id]
+            if not ep_ids:
                 continue
             payload_file["seriesId"] = sid
             payload_file["episodeIds"] = ep_ids
 
+        if claims is not None and not claims.claim(picked_path, now=now):
+            continue
         title = _safe_str(target.get("title") or entry.name)
         result["proposals"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
         if apply_actions:
             if client.post_command({"name": "ManualImport", "files": [payload_file]}):
                 result["applied"].append({"service": app_name, "title": title, "folder": sanitize_text(entry.name)})
+                if recent_imports is not None:
+                    recent_imports[norm_picked] = now
             else:
+                if claims is not None:
+                    claims.release(picked_path)
                 result["errors"].append(f"orphan_manual_import_cmd_failed:{app_name}")
                 result["ok"] = False
+        elif claims is not None:
+            claims.release(picked_path)
 
     if result["errors"] and result["applied"]:
         result["partial_failure"] = True

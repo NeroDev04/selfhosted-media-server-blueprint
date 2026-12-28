@@ -174,16 +174,21 @@ class TestStorageBannerAndSecondaryAlerts(unittest.TestCase):
             f_unmatched.mkdir()
             vid = f_unmatched / "movie.mkv"
             vid.write_bytes(b"0" * (2 * 1024 * 1024))
+            os.utime(vid, (now - 600, now - 600))
             os.utime(f_unmatched, (now - 600, now - 600))
 
             f_sample = dl / "Only.Sample.2025"
             f_sample.mkdir()
-            (f_sample / "movie-sample.mkv").write_bytes(b"0" * (2 * 1024 * 1024))
+            s_vid = f_sample / "movie-sample.mkv"
+            s_vid.write_bytes(b"0" * (2 * 1024 * 1024))
+            os.utime(s_vid, (now - 600, now - 600))
             os.utime(f_sample, (now - 600, now - 600))
 
             f_small = dl / "Too.Small.2025"
             f_small.mkdir()
-            (f_small / "tiny.mkv").write_bytes(b"0" * 1024)
+            t_vid = f_small / "tiny.mkv"
+            t_vid.write_bytes(b"0" * 1024)
+            os.utime(t_vid, (now - 600, now - 600))
             os.utime(f_small, (now - 600, now - 600))
 
             res = run_orphan_alias_import_task(

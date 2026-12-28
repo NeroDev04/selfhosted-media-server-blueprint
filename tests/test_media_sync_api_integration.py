@@ -154,6 +154,21 @@ def _start_server(world: _MockWorld, service: str) -> tuple[HTTPServer, str]:
                     self._json(200, world.sonarr_tags)
                 elif parsed.path == "/api/v3/series":
                     self._json(200, world.sonarr_series)
+                elif parsed.path == "/api/v3/episode":
+                    self._json(
+                        200,
+                        [
+                            {
+                                "id": 201,
+                                "seriesId": 20,
+                                "seasonNumber": 1,
+                                "episodeNumber": 1,
+                                "monitored": True,
+                                "hasFile": False,
+                                "airDateUtc": "1970-01-01T00:00:00Z",
+                            }
+                        ],
+                    )
                 else:
                     self._json(404, {})
             elif service == "sabnzbd":
@@ -401,10 +416,12 @@ class MediaSyncApiIntegrationTests(unittest.TestCase):
         cmd_names = {c["name"] for c in self.world.radarr_commands}
         self.assertIn("DownloadedMoviesScan", cmd_names)
         self.assertIn("MoviesSearch", cmd_names)
-        self.assertIn("SeriesSearch", {c["name"] for c in self.world.sonarr_commands})
+        self.assertIn("EpisodeSearch", {c["name"] for c in self.world.sonarr_commands})
+        self.assertNotIn("SeriesSearch", {c["name"] for c in self.world.sonarr_commands})
 
-        # queue_healing removed & blocklisted corrupt queue item 92
+        # queue_healing removed & blocklisted corrupt queue item 92, left healthy importPending 91 untouched
         self.assertTrue(any("/92?" in p and "blocklist=true" in p for p in self.world.radarr_deleted_queue))
+        self.assertFalse(any("/91?" in p for p in self.world.radarr_deleted_queue))
 
         # favorite_sync tagged movie 10 (viewer favorite) and ignored bot favorite 303
         fav_movie = next(m for m in self.world.radarr_movies if m["id"] == 10)

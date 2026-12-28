@@ -8,7 +8,16 @@ import time
 from typing import Any, Callable, Optional
 
 from .media_server_checks import media_playable
-from .media_titles import filename_mentions_episode, matches_title, season_episode_from_text
+from .media_titles import filename_mentions_episode, matches_title, season_episode_from_text, series_aliases
+from .storage import is_dir_empty_safe, path_exists_safe
+
+BLOCKED_MESSAGE_TERMS: tuple[str, ...] = (
+    "manual import",
+    "title mismatch",
+    "unknown series",
+    "unknown movie",
+)
+SAB_PROCESSING_TOKENS: tuple[str, ...] = ("extract", "unpack", "verify", "verif", "repair")
 
 FATAL_IMPORT_TERMS: tuple[str, ...] = (
     "sample",
@@ -89,8 +98,80 @@ def has_fatal_import_rejection(text: str) -> bool:
     return any(term in low for term in FATAL_IMPORT_TERMS)
 
 
+def sab_status_map(slots: Optional[list[dict[str, Any]]]) -> dict[str, str]:
+    """Map SABnzbd queue slot nzo_id values to lowercased slot statuses."""
+    if not isinstance(slots, list):
+        return {}
+    return {
+        str(s["nzo_id"]): str(s.get("status") or "").strip().lower()
+        for s in slots
+        if isinstance(s, dict) and s.get("nzo_id")
+    }
+
+
+def is_sab_processing_status(status: str) -> bool:
+    """Return True when a SABnzbd slot is extracting, unpacking, verifying, or repairing."""
+    low = str(status or "").lower()
+    return any(tok in low for tok in SAB_PROCESSING_TOKENS)
+
+
+def is_delayed_queue_record(record: dict[str, Any]) -> bool:
+    """Return True for *arr DelayProfile entries not yet handed off to a download client."""
+    return str(record.get("status") or "").strip().lower() == "delay" and not record.get("downloadId")
+
+
+def is_blocked_queue_record(record: dict[str, Any]) -> bool:
+    """Return True when a queue record is blocked waiting for manual import intervention."""
+    tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
+    tracked_status = str(record.get("trackedDownloadStatus") or "").strip().lower()
+    msg_text = status_messages_text(record).lower()
+    return (
+        "importblocked" in tracked_state
+        or ("importpending" in tracked_state and "warning" in tracked_status)
+        or any(term in msg_text for term in BLOCKED_MESSAGE_TERMS)
+    )
+
+
+def is_orphaned_queue_record(
+    record: dict[str, Any],
+    *,
+    mount_ok: bool = True,
+    downloads_dir: str = "",
+) -> bool:
+    """Return True for stale *arr queue items whose files are already gone/empty.
+
+    Filesystem-absence checks are strictly suppressed when ``mount_ok`` is False,
+    for healthy ``importPending`` records without missing-file messages, and for
+    paths outside ``downloads_dir`` (when supplied) so path-mapping mismatches
+    never falsely remove active queue entries.
+    """
+    if not mount_ok:
+        return False
+    msg_text = status_messages_text(record).lower()
+    output_path = str(record.get("outputPath") or "").strip()
+    tracked_status = str(record.get("trackedDownloadStatus") or "").strip().lower()
+    tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
+    says_missing = "no files found" in msg_text or "not eligible" in msg_text
+
+    if downloads_dir and output_path:
+        try:
+            base_norm = os.path.normpath(os.path.realpath(downloads_dir))
+            out_norm = os.path.normpath(os.path.realpath(output_path))
+            if out_norm != base_norm and not out_norm.startswith(base_norm + os.sep):
+                return False
+        except OSError:
+            return False
+
+    missing_or_empty = not output_path or not path_exists_safe(output_path) or is_dir_empty_safe(output_path)
+    if says_missing and missing_or_empty:
+        return True
+    if output_path and not path_exists_safe(output_path) and not (tracked_status == "ok" and tracked_state == "importpending"):
+        return True
+    return False
+
+
 class ImportClaimTracker:
-    """Thread-safe TTL lock preventing duplicate import processing of the same path."""
+    """Thread-safe hierarchical TTL lock preventing duplicate or racing import processing."""
 
     def __init__(self, *, ttl_sec: float = 180.0) -> None:
         self.ttl_sec = max(1.0, float(ttl_sec))
@@ -102,6 +183,10 @@ class ImportClaimTracker:
             if (now_mono - self._claims[path]) > self.ttl_sec:
                 self._claims.pop(path, None)
 
+    @staticmethod
+    def _overlaps(norm: str, claimed: str) -> bool:
+        return norm == claimed or norm.startswith(claimed + os.sep) or claimed.startswith(norm + os.sep)
+
     def claim(self, path: str, *, now: float | None = None) -> bool:
         if not path:
             return False
@@ -109,10 +194,19 @@ class ImportClaimTracker:
         ts = time.monotonic() if now is None else now
         with self._lock:
             self._prune_locked(ts)
-            if norm in self._claims:
+            if any(self._overlaps(norm, existing) for existing in self._claims):
                 return False
             self._claims[norm] = ts
             return True
+
+    def is_claimed(self, path: str, *, now: float | None = None) -> bool:
+        if not path:
+            return False
+        norm = os.path.normpath(path)
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._prune_locked(ts)
+            return any(self._overlaps(norm, existing) for existing in self._claims)
 
     def release(self, path: str) -> None:
         if not path:
@@ -177,6 +271,12 @@ class RetryCircuitBreaker:
         self._state.pop(key, None)
 
 
+def queue_tracker_key(record: dict[str, Any], *, service: str = "") -> str:
+    """Return a service-scoped tracker key so Radarr and Sonarr queue IDs never collide."""
+    raw = str(record.get("id") or record.get("downloadId") or record.get("title") or "")
+    return f"{service}:{raw}" if service else raw
+
+
 def classify_queue_record(
     record: dict[str, Any],
     *,
@@ -184,23 +284,44 @@ def classify_queue_record(
     now: float,
     fatal_grace_sec: float = 60.0,
     stuck_deadman_sec: float = 900.0,
+    service: str = "",
+    sab_status: Optional[dict[str, str]] = None,
 ) -> str:
     """Classify a download/import queue entry without mutating remote services."""
-    key = str(record.get("id") or record.get("downloadId") or record.get("title") or "")
+    key = queue_tracker_key(record, service=service)
     status = str(record.get("status", "")).strip().lower()
     tracked_state = str(record.get("trackedDownloadState", "")).strip().lower()
     tracked_status = str(record.get("trackedDownloadStatus", "")).strip().lower()
     msg_text = status_messages_text(record)
+    msg_low = msg_text.lower()
+    nzo_id = str(record.get("downloadId") or "")
+    slot_status = (sab_status.get(nzo_id, "") if (sab_status is not None and nzo_id) else "")
 
-    if status == "delay":
+    if is_delayed_queue_record(record):
+        first_seen.pop(key, None)
         return "delayed"
-    if tracked_state in ("downloading", "queued") and tracked_status not in ("warning", "error"):
+
+    # Never mark an active SAB download or unpack/verify/repair slot as stuck.
+    if slot_status == "failed":
+        started = first_seen.setdefault(key, now)
+        age = max(0.0, now - started)
+        return "fatal_reject" if age >= fatal_grace_sec else "retry_wait"
+
+    sab_in_flight = bool(sab_status is not None and nzo_id and nzo_id in sab_status)
+    if (
+        sab_in_flight
+        or is_sab_processing_status(slot_status)
+        or status in ("downloading", "queued")
+        or (tracked_state in ("downloading", "queued") and tracked_status not in ("warning", "error"))
+    ):
         first_seen.pop(key, None)
         return "ok"
 
     is_problem = (
         tracked_status in ("warning", "error")
+        or status in ("warning", "error")
         or tracked_state in ("importblocked", "importpending", "failed")
+        or "manual import" in msg_low
         or has_fatal_import_rejection(msg_text)
     )
     if not is_problem:
@@ -226,11 +347,15 @@ def match_orphan_candidate(
     *,
     media_type: str = "tv",
 ) -> Optional[dict[str, Any]]:
-    """Match an orphaned filename against known library metadata (title + SxxEyy safe)."""
+    """Match an orphaned filename against known library metadata and aliases (title + SxxEyy safe)."""
     se = season_episode_from_text(filename) if media_type == "tv" else None
     for cand in candidates:
-        title = str(cand.get("title") or "")
-        if not matches_title(title, filename):
+        if not isinstance(cand, dict):
+            continue
+        aliases = series_aliases(cand)
+        if not aliases:
+            continue
+        if not any(matches_title(alias, filename) for alias in aliases):
             continue
         if media_type == "tv" and se is not None:
             if not filename_mentions_episode(filename, se[0], se[1]):

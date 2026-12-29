@@ -1135,6 +1135,221 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                 s.shutdown()
                 s.server_close()
 
+    def test_cli_authorized_data_root_config_dir_precedence_and_block_c_flags(self) -> None:
+        """Real CLI web_panel.py --authorized-data-root flow without manual PanelState workarounds."""
+        import shutil
+        import socket
+        import subprocess
+        import urllib.error
+        import urllib.request
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        with tempfile.TemporaryDirectory(prefix="bp85-cli-") as td:
+            root = Path(td)
+            iso = root / "iso"
+            iso.mkdir()
+            shutil.copy2(REPO_ROOT / "docker-compose.yml", iso / "docker-compose.yml")
+            shutil.copy2(REPO_ROOT / ".env.example", iso / ".env.example")
+            shutil.copytree(REPO_ROOT / "compose", iso / "compose")
+            shutil.copytree(REPO_ROOT / "scripts", iso / "scripts")
+            # Seed decoy inside repo/runtime/config that MUST NEVER be used under custom --authorized-data-root
+            decoy_dir = iso / "runtime" / "config" / "radarr"
+            decoy_dir.mkdir(parents=True)
+            decoy_tok = "decoyRadTok_999999999999"
+            (decoy_dir / "config.xml").write_text(f"<Config><ApiKey>{decoy_tok}</ApiKey></Config>\n", encoding="utf-8")
+
+            custom = root / "custom-auth"
+            rad_dir = custom / "config" / "radarr"
+            other_dir = custom / "other-config" / "radarr"
+            rad_dir.mkdir(parents=True)
+            other_dir.mkdir(parents=True)
+            (custom / "data" / "media").mkdir(parents=True)
+            (custom / "media").mkdir(parents=True)
+            (custom / "transcode").mkdir(parents=True)
+            (custom / "backups").mkdir(parents=True)
+            real_tok = "customRadTok_0123456789abcdef"
+            other_tok = "otherRadTok_fedcba9876543210"
+            (rad_dir / "config.xml").write_text(f"<Config><ApiKey>{real_tok}</ApiKey></Config>\n", encoding="utf-8")
+            (other_dir / "config.xml").write_text(f"<Config><ApiKey>{other_tok}</ApiKey></Config>\n", encoding="utf-8")
+
+            port = _free_port()
+            panel_tok = "bp85-panel-tok-0123456789abcdef"
+            env = {**os.environ, "PANEL_AUTH_TOKEN": panel_tok, "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(iso / "scripts" / "web_panel.py"),
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--enable-apply",
+                    "--authorized-data-root", str(custom),
+                ],
+                cwd=str(iso),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            base = f"http://127.0.0.1:{port}"
+            try:
+                for _ in range(50):
+                    try:
+                        with urllib.request.urlopen(f"{base}/", timeout=2) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+                else:
+                    self.fail("web_panel.py CLI failed to start")
+
+                import http.cookiejar
+                cj = http.cookiejar.CookieJar()
+                op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+                def _call(method: str, path: str, body: dict | None = None, csrf: str = "") -> tuple[int, dict]:
+                    hdrs = {"Origin": base}
+                    data = None
+                    if body is not None:
+                        hdrs["Content-Type"] = "application/json"
+                        data = json.dumps(body).encode("utf-8")
+                    if csrf:
+                        hdrs["X-CSRF-Token"] = csrf
+                    r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+                    try:
+                        with op.open(r, timeout=8) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        raw = exc.read().decode("utf-8")
+                        exc.close()
+                        return exc.code, json.loads(raw)
+
+                st_l, lg = _call("POST", "/api/auth/login", {"token": panel_tok})
+                self.assertEqual(st_l, 200, lg)
+                csrf = lg["csrf_token"]
+
+                cfg = ic.default_config(ic.load_schema())
+                cfg["base"]["data_root"] = str(custom / "data")
+                cfg["base"]["config_dir"] = str(custom / "config")
+                cfg["base"]["media_dir"] = str(custom / "media")
+                cfg["base"]["transcode_dir"] = str(custom / "transcode")
+                cfg["base"]["backup_dir"] = str(custom / "backups")
+                cfg["profiles"] = ["media-management", "usenet"]
+
+                # 1. No .env & no state yet: uses clean_cfg["base"]["config_dir"] inside custom root
+                #    and echoes sab_allow_internal_host / bazarr_link as explicit bools (no secrets)
+                st_1, b1 = _call(
+                    "POST",
+                    "/api/bootstrap/preview",
+                    {"config": cfg, "discover_keys": True, "sab_allow_internal_host": True, "bazarr_link": True},
+                    csrf,
+                )
+                self.assertEqual(st_1, 200, b1)
+                self.assertEqual(b1["discovered_key_names"], ["RADARR_API_KEY"])
+                self.assertIs(b1["sab_allow_internal_host"], True)
+                self.assertIs(b1["bazarr_link"], True)
+                for sec in (real_tok, other_tok, decoy_tok, panel_tok):
+                    self.assertNotIn(sec, json.dumps(b1))
+
+                # Default off bools explicitly False
+                st_off, boff = _call("POST", "/api/bootstrap/preview", {"config": cfg, "discover_keys": False}, csrf)
+                self.assertEqual(st_off, 200, boff)
+                self.assertIs(boff["sab_allow_internal_host"], False)
+                self.assertIs(boff["bazarr_link"], False)
+
+                # 2. Unset config_dir everywhere falls back strictly to <authorized_root>/config (never repo/runtime/config)
+                cfg_unset = json.loads(json.dumps(cfg))
+                cfg_unset["base"]["config_dir"] = ""
+                st_u, bu = _call("POST", "/api/bootstrap/preview", {"config": cfg_unset, "discover_keys": True}, csrf)
+                self.assertEqual(st_u, 200, bu)
+                self.assertEqual(bu["discovered_key_names"], ["RADARR_API_KEY"])
+                self.assertNotIn(decoy_tok, json.dumps(bu))
+
+                # 3. Default schema ./runtime/config outside custom root stays fail-closed (400)
+                cfg_rel = json.loads(json.dumps(cfg))
+                cfg_rel["base"]["config_dir"] = "./runtime/config"
+                st_rel, brel = _call("POST", "/api/bootstrap/preview", {"config": cfg_rel, "discover_keys": True}, csrf)
+                self.assertEqual(st_rel, 400, brel)
+
+                # 4. Step 1 Apply writes .env (CONFIG_DIR=<custom>/config) and installer-state.json
+                st_pr, bpr = _call("POST", "/api/apply/prepare", {"config": cfg}, csrf)
+                self.assertEqual(st_pr, 200, bpr)
+                st_ap, bap = _call(
+                    "POST",
+                    "/api/apply",
+                    {"config": cfg, "nonce": bpr["nonce"], "plan_sha256": bpr["plan_sha256"], "confirm_apply": True},
+                    csrf,
+                )
+                self.assertEqual(st_ap, 200, bap)
+                self.assertTrue(bap["applied"])
+                env_path = iso / ".env"
+                self.assertTrue(env_path.is_file())
+                self.assertIn(f"CONFIG_DIR={custom / 'config'}", env_path.read_text(encoding="utf-8"))
+
+                # 5. Applied state wins over mismatched request config_dir when .env omits CONFIG_DIR
+                stripped = "\n".join(
+                    ln for ln in env_path.read_text(encoding="utf-8").splitlines() if not ln.startswith("CONFIG_DIR=")
+                ) + "\n"
+                env_path.write_text(stripped, encoding="utf-8")
+                cfg_other = json.loads(json.dumps(cfg))
+                cfg_other["base"]["config_dir"] = str(custom / "other-config")
+                st_st, bst = _call("POST", "/api/bootstrap/preview", {"config": cfg_other, "discover_keys": True}, csrf)
+                self.assertEqual(st_st, 200, bst)
+                self.assertEqual(bst["discovered_key_names"], ["RADARR_API_KEY"])
+                # Prove discovery used applied <custom>/config rather than request <custom>/other-config:
+                # remove real radarr key while other-config still holds otherRadTok
+                (rad_dir / "config.xml").unlink()
+                st_st2, bst2 = _call("POST", "/api/bootstrap/preview", {"config": cfg_other, "discover_keys": True}, csrf)
+                self.assertEqual(st_st2, 200, bst2)
+                self.assertEqual(bst2["discovered_key_names"], [])
+
+                # 6. Legacy .env with CONFIG_DIR outside custom root stays fail-closed (400 invalid_config_dir)
+                (rad_dir / "config.xml").write_text(f"<Config><ApiKey>{real_tok}</ApiKey></Config>\n", encoding="utf-8")
+                env_path.write_text(stripped + f"CONFIG_DIR={iso / 'runtime' / 'config'}\n", encoding="utf-8")
+                st_leg, bleg = _call("POST", "/api/bootstrap/preview", {"config": cfg, "discover_keys": True}, csrf)
+                self.assertEqual(st_leg, 400, bleg)
+                self.assertEqual(bleg["error"], "invalid_config_dir")
+
+                # 7. Resolved config_dir drift between preview and apply fails closed (409)
+                env_path.write_text(stripped + f"CONFIG_DIR={custom / 'config'}\n", encoding="utf-8")
+                st_d1, bd1 = _call("POST", "/api/bootstrap/preview", {"config": cfg, "discover_keys": True}, csrf)
+                self.assertEqual(st_d1, 200, bd1)
+                self.assertTrue(bd1["nonce"])
+                env_path.write_text(stripped + f"CONFIG_DIR={custom / 'other-config'}\n", encoding="utf-8")
+                st_d2, bd2 = _call(
+                    "POST",
+                    "/api/bootstrap/apply",
+                    {
+                        "config": cfg,
+                        "discover_keys": True,
+                        "nonce": bd1["nonce"],
+                        "plan_sha256": bd1["plan_sha256"],
+                        "confirm_bootstrap": True,
+                    },
+                    csrf,
+                )
+                self.assertEqual(st_d2, 409, bd2)
+
+                # 8. Symlinked CONFIG_DIR inside custom root stays fail-closed (400 invalid_config_dir)
+                sym_dir = custom / "sym-config"
+                os.symlink(iso / "runtime" / "config", sym_dir)
+                env_path.write_text(stripped + f"CONFIG_DIR={sym_dir}\n", encoding="utf-8")
+                st_sy, bsy = _call("POST", "/api/bootstrap/preview", {"config": cfg, "discover_keys": True}, csrf)
+                self.assertEqual(st_sy, 400, bsy)
+                self.assertEqual(bsy["error"], "invalid_config_dir")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                for fh in (proc.stdout, proc.stderr):
+                    if fh is not None:
+                        fh.close()
+
 
 if __name__ == "__main__":
     unittest.main()

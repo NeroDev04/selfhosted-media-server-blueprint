@@ -113,8 +113,14 @@ jobs:
             -e MEDIA_DIR=/data/media \
             -e MEDIA_SYNC_STATE_FILE=/tmp/state.json \
             -e MEDIA_SYNC_HEARTBEAT_FILE=/tmp/media_sync_heartbeat \
-            media-sync-ci:default sh -c 'python -u /app/media_sync.py --once --lock-file /tmp/ms.lock && test -s /tmp/media_sync_heartbeat' > /tmp/once.json
+            media-sync-ci:default sh -c 'python -u /app/media_sync.py --once --lock-file /tmp/ms.lock && test ! -e /tmp/media_sync_heartbeat && test ! -e /tmp/ms.lock && test ! -e /tmp/state.json' > /tmp/once.json
           python3 -c 'import json; d=json.load(open("/tmp/once.json")); assert d["dry_run"] and not d["mount_ok"] and d["retention"]["blocked"], d'
+          docker run "${HARDEN[@]}" \
+            -e DATA_ROOT=/data \
+            -e MEDIA_DIR=/data/media \
+            -e MEDIA_SYNC_STATE_FILE=/tmp/state.json \
+            -e MEDIA_SYNC_HEARTBEAT_FILE=/tmp/media_sync_heartbeat \
+            media-sync-ci:default python -c 'import os, sys; sys.path.insert(0, "/app"); import media_sync; from toolkit.sync_config import SyncSettings; rt = media_sync.MediaSyncRuntime(SyncSettings.from_env(), apply=False, write_heartbeat=True); rt._write_heartbeat(); assert os.path.getsize("/tmp/media_sync_heartbeat") > 0 and (os.stat("/tmp/media_sync_heartbeat").st_mode & 0o777) == 0o600'
 
       - name: Build media-sync image with opt-in INSTALL_FFMPEG=true
         run: docker build -f compose/media-sync.Dockerfile --build-arg INSTALL_FFMPEG=true -t media-sync-ci:ffmpeg .

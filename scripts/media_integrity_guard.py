@@ -32,6 +32,7 @@ import argparse
 import dataclasses
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -749,12 +750,12 @@ def _normalize_pending_alerts(raw: Any, now: float) -> tuple[list[dict[str, Any]
                 dropped += 1
             continue
         raw_attempts = entry.get("attempts")
-        if isinstance(raw_attempts, bool):
+        if not _is_finite_number(raw_attempts):
             attempts = 0
         else:
             try:
-                attempts = max(0, int(raw_attempts or 0))
-            except (TypeError, ValueError):
+                attempts = max(0, int(float(raw_attempts)))
+            except (TypeError, ValueError, OverflowError):
                 attempts = 0
         first_seen = float(entry["first_seen"]) if _is_finite_number(entry.get("first_seen")) else float(now)
         next_retry_at = float(entry["next_retry_at"]) if _is_finite_number(entry.get("next_retry_at")) else float(now)
@@ -1180,7 +1181,7 @@ def send_webhook_alert(
     try:
         with opener.open(req, timeout=8) as resp:
             return 200 <= resp.status < 300
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
         return False
 
 

@@ -546,6 +546,26 @@ class TestMediaIntegrityGuard(unittest.TestCase):
             mig._save_json_state(str(self.dir / "fsync_state.json"), {"ok": True})
         m_fsync.assert_called_once()
 
+        # Corrupt Infinity attempts does not crash with OverflowError; HTTPException returns False
+        corrupt_norm, _ = mig._normalize_pending_alerts(
+            [
+                {
+                    "key": "corrupt:inf", "kind": "pre_issue", "urgent": True,
+                    "line": "- corrupt", "first_seen": 1000.0,
+                    "attempts": float("inf"), "next_retry_at": 1000.0,
+                }
+            ],
+            now=1000.0,
+        )
+        self.assertEqual(len(corrupt_norm), 1)
+        self.assertEqual(corrupt_norm[0]["attempts"], 0)
+
+        import http.client
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = http.client.BadStatusLine("bad")
+        with mock.patch.object(mig.urllib.request, "build_opener", return_value=fake_opener):
+            self.assertFalse(mig.send_webhook_alert("Test", ["line"], env_file=env_file))
+
 
 if __name__ == "__main__":
     unittest.main()

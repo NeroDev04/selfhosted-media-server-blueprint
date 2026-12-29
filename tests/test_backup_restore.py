@@ -458,6 +458,8 @@ class BackupRestoreTests(unittest.TestCase):
             (cfg / "jellyfin" / "plugins" / "DemoPlugin_1.0.0" / "Demo.dll").write_bytes(b"dll")
             (cfg / "jellyfin" / "plugins" / "configurations").mkdir(parents=True)
             (cfg / "jellyfin" / "plugins" / "configurations" / "Demo.xml").write_text("<Cfg/>\n", encoding="utf-8")
+            (cfg / "maintainerr" / "ui").mkdir(parents=True)
+            (cfg / "maintainerr" / "ui" / "app.js").write_text("// ui\n", encoding="utf-8")
             (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
 
             data_d = t / "data"
@@ -588,6 +590,7 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertIn("config/jellyfin/data/subtitles/en.srt", names)
             self.assertIn("config/jellyfin/plugins/DemoPlugin_1.0.0/Demo.dll", names)
             self.assertIn("config/jellyfin/plugins/configurations/Demo.xml", names)
+            self.assertIn("config/maintainerr/ui/app.js", names)
 
     def test_backup_rclone_validation_and_verify_before_prune(self) -> None:
         with tempfile.TemporaryDirectory() as td:

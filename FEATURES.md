@@ -5,7 +5,7 @@ English | [Deutsch](FEATURES.de.md) | [← Back to README](README.md)
 This reference holds the complete capability matrix, storage retention modes, common operational commands, and honest CI/testing limits for **Self-Hosted Media Server Blueprint**. For the quick product overview and setup paths, see [README.md](README.md).
 
 > [!IMPORTANT]
-> **Public Beta (`v0.4.0-beta.1` — Pre-release):** Start in an isolated test environment with synthetic media, keep dry-run defaults enabled, and never commit real secrets or filled `.env` files. All integrations are designed exclusively for own or lawfully obtained/authorized media. See [CHANGELOG.md](CHANGELOG.md) for upgrade instructions and release notes.
+> **Public Beta (`v0.4.0-beta.2` — Pre-release):** Start in an isolated test environment with synthetic media, keep dry-run defaults enabled, and never commit real secrets or filled `.env` files. All integrations are designed exclusively for own or lawfully obtained/authorized media. See [CHANGELOG.md](CHANGELOG.md) for upgrade instructions and release notes.
 
 ## Three Distinct Storage Modes (All Default OFF / Dry-Run)
 

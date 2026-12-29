@@ -9,6 +9,56 @@ All notable public changes to **Self-Hosted Media Server Blueprint** are documen
 
 ---
 
+## `v0.4.0-beta.2` (Pre-release — 2026-12-29)
+
+**Status:** Public Beta pre-release (**not** `latest` / stable; no production guarantee)
+**Base commit range:** [`v0.4.0-beta.1...c5bec7b`](https://github.com/NeroDev04/selfhosted-media-server-blueprint/compare/v0.4.0-beta.1...c5bec7b12d44a1cc196ab85cc4b802e2303002d0) (56 merged PRs, `#28`–`#83`; `119 files changed, 37462 insertions(+), 1512 deletions(-)`)
+
+### Highlights
+
+- **Backup & Restore Release-Blocker Fix (`#49`, `#50`, `#81`):** Preserves `compose/`, `scripts/`, and `host/` subdirectories (eliminating root flattening and same-name `README.md` collisions), adds Phase-1 symlink/type-conflict guards, avoids `rclone listremotes` `SIGPIPE`, verifies uploads before pruning, and backs up/restores `requirements-banners.txt` so `docker compose build media-sync` succeeds straight from a restored tree.
+- **First-Run Wiring, Presets & Service Checklists (`#28`–`#32`, `#34`, `#77`–`#80`):** Adds opt-in conservative presets for Radarr `7.x` / Sonarr `4.x` / SABnzbd `5.x` (`SAB` presets ordered before `*arr` clients), optional Recyclarr `9.x` TRaSH `trash_id` reference generator + tuning (`--profile-variant`, `--audio-tier`, `--codec-pref`, `--exclude-dv-no-hdr`, `--naming jellyfin-id`, default `RECYCLARR_MEM_LIMIT=384m` + doctor warning `<384m`), opt-in `--bazarr-link` / Web Panel `bazarr_link` (0 providers), `SERVICE_SETUP.md`/`SERVICE_SETUP.de.md` checklists, `CONFIG_DIR` precedence fix under `--authorized-data-root`, and shared port-conflict/collision checks.
+- **Jellyfin 12 Real-Time & First-Import Scan (`#51`, `#52`, `#53`):** Uses `Authorization: MediaBrowser Token=...`, adds opt-in `EnableRealtimeMonitor=true` + read-only doctor check, introduces one-time `MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN=true` after the first real import into an empty local library (forwarded in Compose; dry-run creates zero state files).
+- **Retention, Healing, Import, Cleanup & Parity Hardening (`#44`–`#48`, `#54`–`#66`, `#68`–`#75`):** Closes P0–P2 parity findings across Maintainerr `3.34.0` contract & zero-rule-group exclusions (removing the legacy deletion side-path), strict Seerr ID/request guards, monotonic task cadences & alert retry persistence, import/orphan/quality precedence, fail-closed retention of unlinked SABnzbd queue slots without provenance, strict `*arr` tag ID checks, `HTTPError.close()`, no-proxy/no-redirect HTTP defaults, `MEDIA_SYNC_LANG`, and `update_stack.py` DE/EN blockers + real flock test.
+- **Discord Card Styles & Optional Cinema Banners (`#33`, `#37`–`#43`, `#69`–`#71`):** Adds `DISCORD_CARD_STYLE=modern|classic` (`modern` default), grouped pipeline cards, generic `960×200` storage banners and secondary lockout/orphan alerts, and strictly optional `MEDIA_SYNC_INSTALL_BANNERS=false` (`pillow==13.0.0`, `attachment://hero.png`, `keep_hero` skip without re-render/re-upload, SSRF/5 MiB/12 MP guards, `400`/`413` text fallback).
+- **Compose Hardening (`#76`):** Least-privilege defaults for `dozzle`, `caddy`, and `autoheal` (plus `caddy` in example maintenance policy).
+- **Native Dual-Arch CI, Visual Browser E2E & Clean-Host Installer E2E (`#35`, `#36`, `#67`, `#82`, `#83`):** Native `ubuntu-24.04` (`amd64`) & `ubuntu-24.04-arm` (`arm64`) matrices (all 21 pinned image manifests verified), **404/404** tests with **0 skips in CI** (Pillow/`ffmpeg`/`ffprobe`/Noto installed strictly in CI), Playwright visual browser E2E (`e2e-visual-browser.yml`), refreshed EN/DE docs & `AI_SETUP.md`, and the new `e2e-installer` clean-host job in `e2e-clean-host.yml`.
+
+### Upgrade Instructions (from `v0.4.0-beta.1`)
+
+1. **Back up first:** Run `./scripts/backup_configs.sh` and keep a separate `0600` copy of your local `.env` (`.env` is excluded from archives by default). Older archives created before PR `#81` without `requirements-banners.txt` still restore cleanly — before rebuilding `media-sync` from such an archive, copy `requirements-banners.txt` from the **exact matching repository version/commit** into `TARGET_DIR`.
+2. **Pull & inspect:** Update your checkout cleanly and compare `.env.example` for new optional keys (existing `.env` values are never overwritten automatically). If your existing `.env` still sets `RECYCLARR_MEM_LIMIT=128m`, raise it manually to `384m` (`install.py --doctor` warns below `384m`).
+3. **Rebuild `media-sync` (required when `automation` is enabled):** Run `docker compose --profile automation build media-sync && docker compose --profile automation up -d --no-deps media-sync` so a cached older image does not miss new modules such as `sync_first_import_scan.py`.
+4. **Validate before restarting other services:** Run `./scripts/run_tests.sh`, `docker compose config --quiet`, and `python3 scripts/install.py --doctor`.
+5. **Safe defaults remain unchanged:** Every new feature and risky option starts **OFF / dry-run**:
+   - `compose/media-sync.Dockerfile` omits `--apply`, so `MEDIA_SYNC_DRY_RUN=false` alone intentionally stays dry-run until `--apply` is also passed via a local Compose override (`command: ["python", "-u", "/app/media_sync.py", "--apply"]`; validated example in [FIRST_RUN.md](FIRST_RUN.md)).
+   - All `MEDIA_SYNC_ENABLE_*` task loops (except `MEDIA_SYNC_ENABLE_FIRST_IMPORT_SCAN=true`, which respects dry-run), `MEDIA_SYNC_RETENTION_DELETE_ENABLED=false`, `MEDIA_SYNC_ENABLE_AUTO_RETENTION=false`, `MEDIA_SYNC_ENABLE_SEASON_QUARANTINE=false`, `MEDIA_SYNC_ENABLE_SCAN_GUARD=false`, `MEDIA_SYNC_INSTALL_FFMPEG=false`, and `MEDIA_SYNC_INSTALL_BANNERS=false` remain safe defaults.
+   - `scripts/web_panel.py` stays read-only / plan-only / bootstrap-preview-only without `--enable-apply`; `--bazarr-link` / `bazarr_link` is strictly opt-in (0 providers); Seerr and Maintainerr stay guided checklists.
+   - `recyclarr:9.1.0` note: on DE-1080p, `28` Quality Sizes may remain pending after the first `sync`; a second `sync` resolves them so `sync --preview` reports `0/0/0` (DE-4K reached `0/0/0` immediately).
+6. **Controlled container updates (optional):** Use CLI-only `python3 scripts/update_stack.py --services <svc> --target <svc>=<repo>:<tag>@sha256:<digest>` (dry-run default) and never downgrade SQLite DBs blindly after upstream migrations.
+
+### Tested Paths
+
+- **Unit, integration & static checks (native `amd64` + `arm64`, Python `3.12` stdlib runtime, GNU Bash `5.2`, Docker Compose `v2.40+`):** **404/404** isolated tests with **0 skips in CI** (local runs without `ffmpeg`/`ffprobe` skip `test_real_ffprobe_sample_rejection`), Compose validation (base + 13 profiles / 20 services + 5 overlays), ShellCheck (`--severity=error`), CodeQL (`actions`, `python`, `javascript-typescript`).
+- **Dual-arch CI E2E workflows (`amd64` + `arm64`):**
+  - `Clean-Host E2E Smoke Test`: `e2e-single-tier`, `e2e-two-tier` (separate ext4 loopback), and **`e2e-installer`** (`tests/installer_clean_host_e2e.sh`: `--plan` 0 writes, refusal gates, plain `--apply --yes`, explicit Jellyfin-only `--start-stack`, `--doctor`, idempotent secret preservation, interrupted apply/`--resume`, modular `media-management,usenet,automation` + `integrity-hooks` with synthetic keys & clean teardown).
+  - `CI`: `validate`, hardened `container-smoke` (stdlib, `INSTALL_FFMPEG=true`, `INSTALL_BANNERS=true`), `web-panel-apply-e2e`, `update-stack-e2e`.
+  - `Optional Profiles E2E`: `bazarr`, `seerr`, `maintainerr` (`:ro`), local `caddy` (no ACME), internal GET-only `socket-proxy`, `beszel` + `beszel-agent`, `dozzle`, `diun`, non-root `autoheal`, `code-server`, `recyclarr:9.1.0` CLI smoke.
+  - `Live API Bootstrap & media-sync E2E` and `Visual Browser E2E` (`playwright==1.66.1`, synthetic `EN`/`DE`, `1280×800` & `390×844` 14-day CI artifacts).
+- **Additional user-reported live ARM64 rootful verification (synthetic data):**
+  - **BP87r (`c873cef`):** 979 restored files, 9/9 real service DBs (`quick_check`), paths/hashes/modes, 5 negative fail-closed cases, legacy restore without `requirements-banners.txt`, fresh `media-sync` build, Jellyfin login/favorite/resume/HTTP 206 passed.
+  - **BP88:** fresh Pillow/`ffprobe` `media-sync` image, synthetic `*arr`/SAB imports (identical hash), `first_import_scan` verified in `4 s` (`0600` state, 0 extra scans after restart), `MEDIA_SYNC_DRY_RUN=false` without `--apply` stayed dry-run, `10 MiB` playability floor (`media_server_checks.py`) confirmed, local Discord transport `POST`/`429`/clamp/recovery/`PATCH` without PNG re-upload + Noto umlauts passed (**no new live Discord API test**), Recyclarr `384m` DE-1080p (`28` Quality Sizes pending → 2nd sync `0/0/0`) & DE-4K (`0/0/0`), `integrity-hooks`, and `code-server` passed.
+
+### Known Honest Limitations
+
+- **Public Beta (pre-release):** Not a stable production release and not marked `latest`.
+- **Open moderate Dependabot alert (`#1`):** `pillow` in optional `requirements-banners.txt` — [`GHSA-rr9w-vmjp-9cg9`](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) (*medium*: `ImageMath` integer division/modulo hardware exception). Not suppressed/dismissed; `sync_banners.py` does not call `ImageMath`, and `pillow` is only installed with `MEDIA_SYNC_INSTALL_BANNERS=true`.
+- **External credentials / accounts (not CI-verified):** Live Discord webhook API delivery (local transport mock tested only in BP88), `beszel-agent` hub pairing, `remote-cloudflare`, `remote-tailscale`, external Caddy ACME/Let's Encrypt TLS, real Usenet providers/indexers, and copyrighted/live downloads.
+- **Hardware / platform / rootless limits:** Hardware GPU transcoding overlays, `cpu_thermal_limit.py` on physical sensors, real `host_maintenance.py --apply`, macOS/Windows/Podman, and full **rootless Docker (`PUID > 0`)** support (**standard rootful Docker remains recommended**; see [FIRST_RUN.md](FIRST_RUN.md#9-rootless-docker-notes--upstream-log-hygiene)).
+- **Contract-/hybrid-only & deliberate safety boundaries:** Live destructive `*arr` `auto_retention` deletions, Seerr/Maintainerr live mutations, `sab_queue_control` purges, and full live Sonarr episode-file quarantine remain contract-/hybrid-tested only. Automatic deletion of unlinked SABnzbd queue slots without provenance is intentionally disabled. Scan Guard cannot pause `LibraryMonitor` (`inotify`), manual UI scans, or `*arr` internal rescans. Controlled updates are CLI-only. Treat `*arr` container logs as sensitive (Sonarr `4.0.20` may log `apikey` on HTTP errors).
+
+---
+
 ## `v0.4.0-beta.1` (Pre-release — 2026-12-27)
 
 **Status:** Public Beta pre-release (**not** `latest` / stable; no production guarantee)

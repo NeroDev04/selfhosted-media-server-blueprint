@@ -12,7 +12,7 @@ This guide covers the remaining optional services that intentionally stay manual
 ## 1. Bazarr (`--profile media-management`, pinned `v1.6.3-ls378`)
 
 ### Optional basic API wiring (Radarr/Sonarr links only)
-- By default, `scripts/bootstrap_stack.py` leaves Bazarr completely manual (`bazarr_link=false`).
+- By default, `scripts/bootstrap_stack.py` leaves Bazarr completely manual (`bazarr_link=false`; also accepted as `bazarr_link` by `scripts/web_panel.py --enable-apply`).
 - Opt in to wire **only** the internal `Radarr`/`Sonarr` host, port, base URL, SSL flag, and API key (zero subtitle providers, zero language profiles, zero auth changes, `0600` non-secret pre-write backup, GET readback verification, untouched defaults only):
   ```bash
   python3 scripts/bootstrap_stack.py --env-file .env --loopback --profiles media-management --bazarr-link --dry-run

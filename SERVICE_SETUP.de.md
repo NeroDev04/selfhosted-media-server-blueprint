@@ -12,7 +12,7 @@ Diese Anleitung deckt die übrigen optionalen Dienste ab, die beim Erstsetup bew
 ## 1. Bazarr (`--profile media-management`, gepinnt `v1.6.3-ls378`)
 
 ### Optionale Basiskopplung per API (nur Radarr/Sonarr-Verbindung)
-- Standardmäßig bleibt Bazarr in `scripts/bootstrap_stack.py` komplett manuell (`bazarr_link=false`).
+- Standardmäßig bleibt Bazarr in `scripts/bootstrap_stack.py` komplett manuell (`bazarr_link=false`; ebenfalls als `bazarr_link` über `scripts/web_panel.py --enable-apply` verfügbar).
 - Auf explizites Opt-in verknüpft der Helper **ausschließlich** interne `Radarr`/`Sonarr`-Hosts, Ports, Base-URL, SSL-Flag und API-Key (0 Untertitel-Provider, 0 Sprachprofile, keine Auth-Änderungen, secret-freies `0600`-Backup vor Änderung, Readback-Prüfung per `GET`, nur unveränderte Defaults):
   ```bash
   python3 scripts/bootstrap_stack.py --env-file .env --loopback --profiles media-management --bazarr-link --dry-run

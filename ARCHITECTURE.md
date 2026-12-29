@@ -12,6 +12,7 @@
 
 ```text
 docker-compose.yml                Core Jellyfin + 13 modular opt-in profiles (20 services)
+requirements-banners.txt          Optional pinned Pillow dependency for modern PNG banners (backed up since PR #81)
 compose/
   media-sync.Dockerfile           Minimal stdlib-only container build for media-sync
   gpu-intel.yml                   Optional Intel VA-API/QSV overlay (syntax checked)
@@ -46,10 +47,12 @@ scripts/
   arr_post_import_hook.sh         Opt-in POSIX sh Radarr/Sonarr post-import check (JSONL event log)
   run_tests.sh                    Isolated test & syntax runner
   toolkit/
-    bootstrap_presets.py          Opt-in safe first-run presets for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x (0600 backup, defaults only)
+    bootstrap_presets.py          Opt-in safe first-run presets for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x / Bazarr 1.x (0600 backup, defaults only)
     http_client.py                Stdlib HTTP client, retry/backoff, secret masking
     installer_core.py             Pure stdlib installer engine (schema validation, plan JSON, atomic 0600 apply, flock + recovery journal)
     installer_doctor.py           Strictly read-only CLI doctor (compose ps, mounts, secret presence, local HTTP checks)
+    installer_i18n.py             Centralized DE/EN translation catalog loader
+    installer_i18n_de.json        German translation catalog
     installer_schema.json         Versioned machine-readable installer schema (v1.0.0; zero secrets)
     state.py                      Atomic JsonStore (SHA-256 dirty check, fsync timing)
     storage.py                    Fail-closed StorageGuard, read-only snapshot_identity(), and disk helpers
@@ -60,8 +63,11 @@ scripts/
     notify.py                     Optional generic JSON / Discord webhook sender
     sync_config.py                SyncSettings + invariant validation
     sync_clients.py               Optional Jellyfin/Sonarr/Radarr/SAB/Seerr/Maintainerr clients
+    sync_banners.py               Opt-in composite cinema/storage/status PNG banner renderer (requires pillow==13.0.0)
     sync_cards.py                 Neutral event/progress cards, Markdown, dedup tracker
+    sync_first_import_scan.py     One-time post-first-import Jellyfin refresh initializer (dry-run respected)
     sync_live_cards.py            Opt-in live-edited Discord progress cards (429/404 safe, https-only)
+    sync_pipeline_cards.py        Grouped series+season & movie pipeline live cards (modern/classic styles)
     sync_access.py                Opt-in explicit Jellyfin user policy sync (hash-gated + snapshots)
     sync_collections.py           Opt-in explicit Jellyfin BoxSet guardian (plan hash + snapshots)
     sync_media_ops.py             Claims, retry breaker, queue classifier, consistency, debounce
@@ -107,7 +113,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Automated local API wiring & opt-in first-run presets (0 indexers / 0 servers) | **Complete** | `scripts/bootstrap_stack.py`, `scripts/toolkit/bootstrap_presets.py` | `test_bootstrap_stack.py`, `test_bootstrap_presets.py`, `test_web_panel.py`, `live_e2e_harness.py` |
 | Live-updated Discord progress cards | **Complete (opt-in)** | `sync_live_cards.py` (`MEDIA_SYNC_LIVE_CARDS_ENABLED=false`) | `test_live_cards.py` (in-process HTTP contract only; zero real webhooks) |
 | Neutral event/progress cards & dedup | **Complete** | `sync_cards.py`, `notify.py` | `test_media_sync.py`, `test_toolkit.py` |
-| Branded panorama/banner PNG rendering | **Excluded** | Omitted intentionally | Static branded artwork / asset-heavy; replaced by neutral cards |
+| Generic composite cinema/storage/status banner PNGs | **Complete (opt-in)** | `sync_banners.py`, `requirements-banners.txt` (`MEDIA_SYNC_INSTALL_BANNERS=false`) | `test_cinema_banners.py`, hardened `INSTALL_BANNERS=true` container smoke on native `amd64`/`arm64`; private branded assets remain excluded |
 | Explicit Jellyfin user access sync | **Complete (opt-in)** | `sync_access.py`, `templates/media-sync/access-map.example.json` | `test_access_sync.py`, `live_e2e_harness.py` (live Jellyfin 12 apply/idempotency/rollback) |
 | Least-privilege access audit (read-only) | **Complete** | `sync_queue.audit_user_access()` | `test_media_sync.py` |
 | Seerr role-specific user-permission sync | **Excluded** | Omitted intentionally | Private multi-user role/account policy; configure locally inside Seerr |
@@ -136,7 +142,7 @@ tests/                            Isolated tests with synthetic fixtures only
 | Lightweight EBML integrity guard & hooks | **Complete (opt-in)** | `scripts/media_integrity_guard.py`, `scripts/sab_integrity_hook.py`, `scripts/arr_post_import_hook.sh`, `compose/integrity-hooks.yml` | `test_media_integrity_guard.py`, `test_integrity_hooks.py`, `test_compose_and_env.py` (synthetic MKVs & fake APIs; live host/SAB/ARR hooks not run in CI) |
 | Jellyfin branding/CSS/dashboard configurator | **Complete (opt-in)** | `scripts/jellyfin_config.py`, `templates/jellyfin/` | `test_jellyfin_config_and_collections.py`, `live_e2e_harness.py` (live apply/rollback) |
 | Private themes, binary patches, `ScheduledTasks/*.js` | **Excluded** | Omitted intentionally | Unlicensed / version-coupled private assets |
-| Recyclarr starter skeletons | **Partial (neutral skeletons)** | `templates/recyclarr/*.yml.example` | `e2e-optional-profiles.yml` (CLI smoke) + `e2e-live-api.yml` (`sync --preview` `exit 0`); language/TRaSH IDs excluded |
+| Recyclarr TRaSH reference generator & starter skeletons | **Complete (opt-in)** | `scripts/recyclarr_presets.py`, `templates/recyclarr/` | `test_recyclarr_presets.py`, `e2e-optional-profiles.yml` + live `recyclarr:9.1.0` sync (`28` Quality Sizes pending after 1st DE-1080p sync → `0/0/0` after 2nd; DE-4K `0/0/0` immediately) |
 | Real providers, indexers, credentials, downloads | **Excluded** | Empty placeholders only | Legal/privacy boundary; configure locally |
 
 ### Rollback & Recovery Artifacts (`media_sync_state.json`, mode `0600`)
@@ -152,8 +158,8 @@ tests/                            Isolated tests with synthetic fixtures only
 
 | Area | Layer | Status |
 | :--- | :--- | :--- |
-| Linux `x86_64`, Python `3.12` (stdlib), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, 185/185 tests, ShellCheck, base + 13 profiles / 20 services + 5 overlays) |
-| `media-sync` container image (`INSTALL_FFMPEG=false` & `true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`) |
+| Linux `amd64` & `arm64`, Python `3.12` (stdlib runtime), GNU Bash `5.2`, Docker Compose `v2.40+` | Unit / Validation | **Passed** (`run_tests.sh`, **404/404** tests, **0 skips in CI** on native `ubuntu-24.04` & `ubuntu-24.04-arm`, ShellCheck, CodeQL, base + 13 profiles / 20 services + 5 overlays) |
+| `media-sync` container image (`INSTALL_FFMPEG=false`/`true`, `INSTALL_BANNERS=true`) | Hardened Container Smoke | **Passed** (`--read-only`, `cap_drop: ALL`, `no-new-privileges`, `--network none`, native `amd64`/`arm64`) |
 | Single-tier stack (`jellyfin`, `sabnzbd`, `prowlarr`, `radarr`, `sonarr`, `media-sync`) | Live Container E2E | **Passed** (bounded Jellyfin readiness polling, loopback-only, `:ro` media, live SQLite backup/restore) |
 | Two-tier separate ext4 loopback disk (`jellyfin` + `media-sync`) | Live Container E2E | **Passed** (auto-detected device IDs, `MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE=true`) |
 | Optional media apps (`bazarr`, `seerr`, `maintainerr`, `proxy`/`caddy`) | Live Container E2E | **Passed** (`e2e-optional-profiles.yml`; `seerr`/`maintainerr` run as `PUID:PGID`, `maintainerr` `:ro` media, `caddy` `Caddyfile.example` validated + local `:80` proxy header check without external ACME) |
@@ -162,8 +168,8 @@ tests/                            Isolated tests with synthetic fixtures only
 | `bootstrap_stack.py`, `media-sync` reads, Jellyfin 12 `access_sync` + `/Branding/Configuration` + `user_watch_items` + live `BoxSet` removal preserving synthetic Movie & `.mp4`, SABnzbd 5.2.0 `speedlimit` + `misc` apply/restore + `pause`/`resume` + `is_throttled` + `queue_control` dry-run, Radarr `qualityprofile` + `manualimport` + `unfound_movies` reads, auto-retention fail-closed dry-run check | Live Local API E2E | **Passed** (`e2e-live-api.yml`, `tests/live_e2e_harness.py`; disposable keys, 0 indexers, Jellyfin 12 auth, zero secret echo) |
 | Reversible season quarantine/restore on real same-device filesystem + live Jellyfin users/sessions/refresh | Hybrid E2E | **Passed** (`e2e-live-api.yml`; Sonarr episode/file endpoints stubbed because no external TVDB/provider configured) |
 | `media-sync` active mutations (14 task loops incl. `orphan_import`, `auto_retention` time-progression, live Discord progress cards, drift/expiry/cap/partial-failure paths, 429/404/5xx/401 & mount fail-closed) | HTTP Contract / Unit Integration | **Passed against local in-process HTTP servers / fakes** (`test_media_sync_api_integration.py`, `test_live_cards.py`, `test_access_sync.py`, `test_parity_tasks.py`, `test_jellyfin_config_and_collections.py`, `test_season_retention_and_orphan_import.py`, `test_season_quarantine.py`, `test_auto_retention.py` — **not** live mutations against real upstream services) |
-| Live Discord webhook delivery, `remote-cloudflare`, `remote-tailscale`, `beszel-agent` hub pairing | External Account | **Not tested** (require external webhook/tunnel/tailnet/hub credentials) |
-| `arm64` / `aarch64`, macOS / Windows / Podman | Platform | **Not tested** (no runner/host runtime test here) |
+| Live Discord webhook API delivery, `remote-cloudflare`, `remote-tailscale`, `beszel-agent` hub pairing, Caddy ACME TLS | External Account | **Not tested** (require external webhook/tunnel/tailnet/hub/domain credentials; BP88 tested local Discord transport mock only) |
+| macOS / Windows / Podman | Platform | **Not tested** (Linux `amd64` & `arm64` natively verified in CI) |
 | `gpu-intel`, `gpu-vaapi-generic`, `gpu-nvidia` | Hardware | **Syntax checked only** (no physical GPU on standard CI runners) |
 | `cpu_thermal_limit.py` / `host/modprobe/*` / `host_maintenance.py --apply` | Host / Hardware | **Unit/fake-sysfs/fake-apt only** (not applied to live host OS/sensors) |
 | Real Usenet providers, indexers, copyrighted/live downloads, live `*arr` media-file deletions | External / Destructive | **Intentionally excluded** (synthetic fixtures and disposable test objects only) |

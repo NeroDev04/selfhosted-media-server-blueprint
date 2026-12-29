@@ -264,7 +264,7 @@ if [ "$DRY_RUN" = true ]; then
     fi
     echo "[DRY-RUN] No files were modified."
     echo "[DRY-RUN] Would restore into TARGET_DIR=${TARGET_DIR} (CONFIG_DIR=${CONFIG_DIR}):"
-    for item in docker-compose.yml compose scripts host README.md config; do
+    for item in docker-compose.yml compose scripts host README.md requirements-banners.txt config; do
         if [ -e "${RESTORE_TMP}/${item}" ]; then
             echo "  - ${item}"
         fi
@@ -384,6 +384,8 @@ def collect_tree(src_root: str, dst_root: str, *, force_mode: int | None = None)
     if os.path.isfile(src_root):
         rel = os.path.basename(src_root)
         dst = check_no_symlink_chain(dst_root, rel)
+        if os.path.isdir(dst):
+            raise SystemExit(f"ERROR: Destination exists and is a directory: {dst}")
         mode = force_mode if force_mode is not None else (stat.S_IMODE(os.lstat(src_root).st_mode) & 0o755)
         ops.append((src_root, dst, mode))
         return ops
@@ -391,11 +393,15 @@ def collect_tree(src_root: str, dst_root: str, *, force_mode: int | None = None)
         rel_dir = os.path.relpath(root, src_root)
         for d in sorted(dirs):
             rel_d = d if rel_dir == "." else os.path.join(rel_dir, d)
-            check_no_symlink_chain(dst_root, rel_d)
+            dst_d = check_no_symlink_chain(dst_root, rel_d)
+            if os.path.exists(dst_d) and not os.path.isdir(dst_d):
+                raise SystemExit(f"ERROR: Destination exists and is not a directory: {dst_d}")
         for name in sorted(files):
             src_f = os.path.join(root, name)
             rel_f = name if rel_dir == "." else os.path.join(rel_dir, name)
             dst_f = check_no_symlink_chain(dst_root, rel_f)
+            if os.path.isdir(dst_f):
+                raise SystemExit(f"ERROR: Destination exists and is a directory: {dst_f}")
             mode = force_mode if force_mode is not None else (stat.S_IMODE(os.lstat(src_f).st_mode) & 0o755)
             ops.append((src_f, dst_f, mode))
     return ops
@@ -423,9 +429,16 @@ if data_dir and (restore_states or create_canary):
     check_root("DATA_DIR", data_dir)
 
 file_ops: list[tuple[str, str, int]] = []
-for item in ("docker-compose.yml", "compose", "scripts", "host", "README.md"):
+for item in ("docker-compose.yml", "compose", "scripts", "host", "README.md", "requirements-banners.txt"):
     src_item = os.path.join(stage_root, item)
-    if os.path.exists(src_item):
+    if os.path.islink(src_item):
+        raise SystemExit(f"ERROR: Refusing symlink in staging directory: {src_item}")
+    if os.path.isdir(src_item):
+        dst_item = check_no_symlink_chain(target_dir, item)
+        if os.path.exists(dst_item) and not os.path.isdir(dst_item):
+            raise SystemExit(f"ERROR: Destination exists and is not a directory: {dst_item}")
+        file_ops.extend(collect_tree(src_item, dst_item))
+    elif os.path.isfile(src_item):
         file_ops.extend(collect_tree(src_item, target_dir))
 
 cfg_stage = os.path.join(stage_root, "config")

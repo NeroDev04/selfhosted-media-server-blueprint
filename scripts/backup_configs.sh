@@ -343,7 +343,7 @@ PYEOF
 
 BACKUP_PHASE="tar_archive"
 ITEMS=("docker-compose.yml")
-for optional_item in compose scripts host README.md; do
+for optional_item in compose scripts host README.md requirements-banners.txt; do
     if [ -e "${SOURCE_DIR}/${optional_item}" ]; then
         ITEMS+=("$optional_item")
     fi

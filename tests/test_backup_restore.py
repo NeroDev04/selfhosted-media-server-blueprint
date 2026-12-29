@@ -796,6 +796,148 @@ class BackupRestoreTests(unittest.TestCase):
                 self.assertEqual(list(bak.glob("*.tar.gz")), [])
                 self.assertEqual(list(bak.glob("*.tmp")), [])
 
+    def test_restore_preserves_project_subdirs_modes_hashes_and_same_name_files(self) -> None:
+        import hashlib
+        import stat
+
+        def _sha(p: Path) -> str:
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            bak = t / "bak"
+            dst = t / "dst"
+            (src / "compose").mkdir(parents=True)
+            (src / "scripts" / "toolkit").mkdir(parents=True)
+            (src / "host" / "systemd").mkdir(parents=True)
+            (src / "docker-compose.yml").write_text("services:\n  demo:\n    image: alpine:3.20\n", encoding="utf-8")
+            (src / "README.md").write_text("root-readme\n", encoding="utf-8")
+            (src / "requirements-banners.txt").write_text("# optional banner deps\n", encoding="utf-8")
+            (src / "compose" / "README.md").write_text("compose-readme\n", encoding="utf-8")
+            (src / "compose" / "media-sync.Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (src / "scripts" / "README.md").write_text("scripts-readme\n", encoding="utf-8")
+            exec_sh = src / "scripts" / "run_demo.sh"
+            exec_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exec_sh.chmod(0o755)
+            (src / "scripts" / "toolkit" / "helper.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (src / "host" / "README.md").write_text("host-readme\n", encoding="utf-8")
+            (src / "host" / "systemd" / "demo.service").write_text("[Unit]\nDescription=Demo\n", encoding="utf-8")
+
+            # 9 synthetic WAL SQLite DBs simulating real multi-service backup
+            db_rels = [f"config/svc{i}/svc{i}.db" for i in range(9)]
+            for idx, rel in enumerate(db_rels):
+                _make_wal_sqlite(src / rel, f"row-{idx}")
+
+            cp_bak = subprocess.run(
+                [str(BACKUP_SH)],
+                env={**self._base_env(t), "MIN_SQLITE_DBS": "9"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_bak.returncode, 0, cp_bak.stderr + cp_bak.stdout)
+            arch = next(bak.glob("mediaserver_configs_*.tar.gz"))
+
+            # 1. Dry-run creates zero files/dirs
+            cp_dry = subprocess.run(
+                [str(RESTORE_SH), "--dry-run", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(dst), "CONFIG_DIR": str(dst / "config"), "MIN_SQLITE_DBS": "9"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_dry.returncode, 0, cp_dry.stderr + cp_dry.stdout)
+            self.assertFalse(dst.exists())
+
+            # 2. Restore into empty target preserves exact relative paths, hashes, modes, and all 9 DBs
+            cp_res = subprocess.run(
+                [str(RESTORE_SH), "--yes", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(dst), "CONFIG_DIR": str(dst / "config"), "MIN_SQLITE_DBS": "9"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_res.returncode, 0, cp_res.stderr + cp_res.stdout)
+
+            expected_files = [
+                "docker-compose.yml",
+                "README.md",
+                "requirements-banners.txt",
+                "compose/README.md",
+                "compose/media-sync.Dockerfile",
+                "scripts/README.md",
+                "scripts/run_demo.sh",
+                "scripts/toolkit/helper.py",
+                "host/README.md",
+                "host/systemd/demo.service",
+            ]
+            for rel in expected_files:
+                self.assertTrue((dst / rel).is_file(), f"missing restored path: {rel}")
+                self.assertEqual(_sha(dst / rel), _sha(src / rel), f"hash mismatch: {rel}")
+            # Confirm NO flattened copies leaked to TARGET_DIR root
+            for leaked in ("run_demo.sh", "media-sync.Dockerfile", "toolkit", "systemd"):
+                self.assertFalse((dst / leaked).exists(), f"flattened leak in TARGET_DIR: {leaked}")
+            self.assertEqual(stat.S_IMODE((dst / "scripts" / "run_demo.sh").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((dst / "scripts" / "toolkit" / "helper.py").stat().st_mode), 0o644)
+
+            for idx, rel in enumerate(db_rels):
+                con = sqlite3.connect(str(dst / rel))
+                try:
+                    self.assertEqual(con.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                    self.assertEqual(con.execute("SELECT label FROM items").fetchone(), (f"row-{idx}",))
+                finally:
+                    con.close()
+
+            # 3. Existing unrelated user files survive intact when restoring over TARGET_DIR
+            keep_root = dst / "user_notes.txt"
+            keep_script = dst / "scripts" / "user_custom.sh"
+            keep_root.write_text("keep-me-root\n", encoding="utf-8")
+            keep_script.write_text("keep-me-script\n", encoding="utf-8")
+            cp_res2 = subprocess.run(
+                [str(RESTORE_SH), "--yes", str(arch)],
+                env={**os.environ, "TARGET_DIR": str(dst), "CONFIG_DIR": str(dst / "config"), "MIN_SQLITE_DBS": "9"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp_res2.returncode, 0, cp_res2.stderr + cp_res2.stdout)
+            self.assertEqual(keep_root.read_text(encoding="utf-8"), "keep-me-root\n")
+            self.assertEqual(keep_script.read_text(encoding="utf-8"), "keep-me-script\n")
+
+            # 4. Fail-closed Phase 1 guards (symlinked dir, symlinked nested dir, file/dir type conflicts)
+            #    must refuse BEFORE writing docker-compose.yml or any other file!
+            outside = t / "outside"
+            outside.mkdir()
+            for case in ("sym_top", "sym_nested", "file_at_dir", "dir_at_file", "dir_at_root_file"):
+                bad_dst = t / f"bad_{case}"
+                bad_dst.mkdir()
+                sentinel = bad_dst / "existing.txt"
+                sentinel.write_text("untouched\n", encoding="utf-8")
+                if case == "sym_top":
+                    os.symlink(outside, bad_dst / "scripts")
+                elif case == "sym_nested":
+                    (bad_dst / "scripts").mkdir()
+                    os.symlink(outside, bad_dst / "scripts" / "toolkit")
+                elif case == "file_at_dir":
+                    (bad_dst / "compose").write_text("not-a-dir\n", encoding="utf-8")
+                elif case == "dir_at_file":
+                    (bad_dst / "scripts" / "run_demo.sh").mkdir(parents=True)
+                elif case == "dir_at_root_file":
+                    (bad_dst / "docker-compose.yml").mkdir()
+                cp_bad = subprocess.run(
+                    [str(RESTORE_SH), "--yes", str(arch)],
+                    env={**os.environ, "TARGET_DIR": str(bad_dst), "CONFIG_DIR": str(bad_dst / "config")},
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(cp_bad.returncode, 0, f"case {case} should fail closed")
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched\n")
+                self.assertFalse((bad_dst / "README.md").exists(), f"case {case} partially wrote README.md")
+                self.assertFalse((bad_dst / "host" / "systemd" / "demo.service").exists(), f"case {case} partially wrote host/")
+                self.assertEqual(list(outside.iterdir()), [], f"case {case} wrote outside target")
+
 
 if __name__ == "__main__":
     unittest.main()

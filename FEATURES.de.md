@@ -5,7 +5,7 @@
 Diese Referenz enthält die vollständige Funktionsmatrix, die drei Speichermodi, alle wichtigen Betriebsbefehle sowie die ehrlichen CI-/Testgrenzen für **Self-Hosted Media Server Blueprint**. Den kompakten Einstieg findest du in [README.de.md](README.de.md).
 
 > [!IMPORTANT]
-> **Public Beta (`v0.4.0-beta.1` — Vorabversion):** Zuerst in einer isolierten Testumgebung mit synthetischen Medien testen, Dry-run aktiv lassen und niemals echte Secrets oder ausgefüllte `.env`-Dateien committen. Ausschließlich für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`). Upgrade-Hinweise und Release Notes: [CHANGELOG.de.md](CHANGELOG.de.md).
+> **Public Beta (`v0.4.0-beta.2` — Vorabversion):** Zuerst in einer isolierten Testumgebung mit synthetischen Medien testen, Dry-run aktiv lassen und niemals echte Secrets oder ausgefüllte `.env`-Dateien committen. Ausschließlich für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`). Upgrade-Hinweise und Release Notes: [CHANGELOG.de.md](CHANGELOG.de.md).
 
 ## Drei unterschiedliche Speichermodi (alle standardmäßig AUS / Dry-run)
 

@@ -23,7 +23,7 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 - **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **393/393** isolated unit/integration tests, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **404/404** isolated unit/integration tests on **native `linux/amd64` and `linux/arm64` runners (0 skips in CI)**, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 
@@ -74,8 +74,8 @@ See [QUICKSTART.md](QUICKSTART.md) for mount-canary setup and [FIRST_RUN.md](FIR
 
 | Area | Requirement / Guarantee |
 | :--- | :--- |
-| **Host** | Linux `x86_64` verified in CI (`arm64` / macOS / Windows not CI-verified); Python `3.10+`, GNU Bash, Docker Engine + Compose v2; **standard rootful Docker recommended** (rootless `PUID > 0` has reproducible subuid/`EACCES` bind-mount limits — see [FIRST_RUN.md](FIRST_RUN.md#9-rootless-docker-notes--upstream-log-hygiene)); fixed container/network names prevent parallel stacks on the same daemon (fail-closed collision check) |
-| **Web Panel** | **Read-only / plan-only & bootstrap-preview-only by default** (`404` on mutating routes). Optional CLI-only `--enable-apply` enables nonce- & `plan_sha256`-gated local apply (`0600`), separate stack start, and opt-in `bootstrap_stack.py` v2 API-linking apply (in-memory key discovery only, `.env` untouched, 0 indexers, Seerr/Bazarr manual) — still zero stop/down/prune/update/shell/Docker-socket routes; loopback `127.0.0.1` / `::1` only; zero CORS; token + `HttpOnly; SameSite=Strict` + CSRF + strict `Host`/`Origin`/CSP (no CDNs) |
+| **Host** | Linux **`amd64` (`ubuntu-24.04`) & `arm64` (`ubuntu-24.04-arm`) natively verified in CI** (0 skips; macOS / Windows / Podman not CI-verified); Python `3.10+`, GNU Bash, Docker Engine + Compose v2; **standard rootful Docker recommended** (rootless `PUID > 0` has reproducible subuid/`EACCES` bind-mount limits — see [FIRST_RUN.md](FIRST_RUN.md#9-rootless-docker-notes--upstream-log-hygiene)); fixed container/network names prevent parallel stacks on the same daemon (fail-closed collision check) |
+| **Web Panel** | **Read-only / plan-only & bootstrap-preview-only by default** (`404` on mutating routes). Optional CLI-only `--enable-apply` enables nonce- & `plan_sha256`-gated local apply (`0600`), separate stack start, and opt-in `bootstrap_stack.py` v2 API-linking apply (in-memory key discovery only, `.env` untouched, 0 indexers, optional `bazarr_link` / `--bazarr-link` with 0 providers, Seerr/Maintainerr guided) — still zero stop/down/prune/update/shell/Docker-socket routes; loopback `127.0.0.1` / `::1` only; zero CORS; token + `HttpOnly; SameSite=Strict` + CSRF + strict `Host`/`Origin`/CSP (no CDNs) |
 | **Secrets** | Entered manually in local `.env` (never prompted, stored, or logged by installer or Web Panel); `.env` excluded from backups by default |
 | **Storage Safety** | Media mounted `:ro,rslave` in Jellyfin/Maintainerr/`media-sync`; fails closed if `.mount_ok` canary is missing (or on root device when enabled) |
 | **Destructive Actions** | Storage retention, pruning, deletion sync, and auto-updates default **OFF / dry-run**; see the three distinct storage modes in [FEATURES.md](FEATURES.md#three-distinct-storage-modes-all-default-off--dry-run) |
@@ -181,7 +181,7 @@ python3 tests/visual_browser_e2e.py --out-dir ./visual-e2e-artifacts --arch loca
 ## Roadmap
 
 1. **Diagnostics & safe recovery (#1 + #7 — Implemented):** Read-only `--doctor` mode (`0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed) paired with atomic `0600` `install_in_progress` recovery journal, exclusive apply lock, and explicit `--resume`.
-2. **Plug-and-play wiring, authorized panel, updates & scan guard (`#2`, `#3`, `#4`, `#5`, `#6` — Implemented):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; Seerr/Bazarr guided manual), opt-in `--enable-apply` Web Panel apply/start, browser `bootstrap_stack.py` preview/apply, CLI-only `scripts/update_stack.py` (immutable `@sha256`, verified backup, `--no-deps`, DE/EN rollback), and opt-in Storage-outage Scan Guard (`scan_guard.py`, identity pinning, hysteresis, reversible Jellyfin `RefreshLibrary` trigger pause/restore) are live.
+2. **Plug-and-play wiring, authorized panel, updates & scan guard (`#2`, `#3`, `#4`, `#5`, `#6` — Implemented):** Optional idempotent `scripts/bootstrap_stack.py` v2 (0 indexers; optional `--bazarr-link` with 0 providers; Seerr/Maintainerr guided), opt-in `--enable-apply` Web Panel apply/start, browser `bootstrap_stack.py` preview/apply, CLI-only `scripts/update_stack.py` (immutable `@sha256`, verified backup, `--no-deps`, DE/EN rollback), and opt-in Storage-outage Scan Guard (`scan_guard.py`, identity pinning, hysteresis, reversible Jellyfin `RefreshLibrary` trigger pause/restore) are live.
 3. **Visual QA & multi-arch (#8 — Implemented):** Native `ubuntu-24.04` (`amd64`) & `ubuntu-24.04-arm` (`arm64`) CI/E2E matrices with `scripts/verify_ci_arch.sh` plus Playwright browser E2E & synthetic screenshot artifacts (`tests/visual_browser_e2e.py`). *(Jellyfin 12 `BoxSet` timing test fixed in PR #24.)*
 
 Full priorities, dependencies, reusable modules, non-goals, and acceptance tests: **[ROADMAP.md](ROADMAP.md)** ([Deutsch](ROADMAP.de.md)). *(Standalone `install.py --apply --yes` clean-host E2E remains planned.)*
@@ -198,7 +198,7 @@ This blueprint grew out of a personal media-server setup evolved over several mo
 | [FEATURES.md](FEATURES.md) | Full capability matrix, 3 storage modes, common commands, CI status & honest limitations ([DE](FEATURES.de.md)) |
 | [ROADMAP.md](ROADMAP.md) | Prioritized development roadmap, dependencies, non-goals & acceptance tests ([DE](ROADMAP.de.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, wizard, manual setup, mount guard, enabling opt-in profiles |
-| [FIRST_RUN.md](FIRST_RUN.md) | Service wiring (`bootstrap_stack.py`), Single- vs. Two-Tier storage, LAN/Caddy proxy, upgrade/rollback |
+| [FIRST_RUN.md](FIRST_RUN.md) | Service wiring (`bootstrap_stack.py`), double opt-in `media-sync` override, fresh rebuild after updates, Single-/Two-Tier storage, LAN/Caddy proxy, upgrade/rollback |
 | [SERVICE_SETUP.md](SERVICE_SETUP.md) | Guided checklists for Bazarr, Seerr, Maintainerr, optional Jellyfin plugins, and hardware-dependent tuning |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Repository layout, `media-sync` safety flow, source-level parity matrix |
 | [SECURITY.md](SECURITY.md) | Threat model, loopback/Web Panel guarantees, opt-in risks (`docker.sock`, APIs) |

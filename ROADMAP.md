@@ -20,7 +20,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 | Milestone | Items | Status | Goal |
 | :--- | :--- | :--- | :--- |
 | **1. Diagnostics & Safe Recovery** | **#1** Read-only `doctor` mode + **#7** `install_in_progress` marker & `--resume` | **Implemented** | Immediate beginner-friendly diagnosis and safe recovery after interrupted setups |
-| **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | **Implemented** *(Seerr/Bazarr manual)* | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`) with **0 indexers** |
+| **2. First-Run Auto-Wiring** | **#2** Optional idempotent `scripts/bootstrap_stack.py` v2 | **Implemented** *(opt-in `--bazarr-link`; Seerr/Maintainerr guided)* | Frictionless local wiring (root folders, tags, clients, Prowlarr→`*arr`) with **0 indexers** |
 | **3. Authorized Web Apply/Start** | **#3** Opt-in `--enable-apply` in `scripts/web_panel.py` | **Implemented** *(opt-in `--enable-apply`)* | Controlled `.env` writes and readiness-gated stack start directly from the local panel |
 | **4. Web Bootstrap Integration** | **#4** Preview & explicit apply gate for `bootstrap_stack.py` in the panel | **Implemented** *(opt-in `--enable-apply`)* | Complete first-run flow inside the loopback UI without exposing any secret values |
 | **5. Controlled Stack Updates** | **#5** `scripts/update_stack.py` (dry-run default, image diff, health verify, rollback hint) | **Implemented** *(CLI-only)* | Reproducible, verifiable upgrades without `:latest` tags or blind image pruning |
@@ -31,7 +31,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 
 ### #1 — Read-Only `doctor` Diagnostic Mode *(Milestone 1, paired with #7)*
 - **Status:** **Implemented** (`scripts/toolkit/installer_doctor.py`, `python3 scripts/install.py --doctor [--lang en|de] [--json]`; exit codes: `0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed)
-- **Honest limit:** Verified via synthetic fixtures, fake Compose runners, and a local loopback HTTP test server; full clean-host running-stack E2E remains in the Quality Track below.
+- **Honest limit:** Verified via synthetic fixtures, fake Compose runners, a local loopback HTTP test server, and live ARM64 rootful verification (BP87r/BP88); the standalone `install.py --apply --yes` clean-host E2E remains in the Quality Track below.
 - **Value:** Gives beginners a single read-only command to inspect host prerequisites, incomplete install states, container health (`docker compose ps --format json`), HTTP reachability, and mount canaries — outputting actionable copy-paste fix commands without falsely flagging expected post-install port usage.
 - **Effort:** Small
 - **Dependencies:** None (paired with #7 so interrupted states are detected immediately).
@@ -55,7 +55,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 
 ### #2 — Optional Idempotent `scripts/bootstrap_stack.py` v2 *(Milestone 2)*
 - **Status:** **Implemented** (`--discover-keys` with `O_NOFOLLOW` path walk, ownership/mode/size caps, DTD/entity-rejected XML parsing, `allow_redirects=False`, SSRF host allowlist, recovery-journal gate, non-interactive `--apply --yes`, Prowlarr→Radarr/Sonarr with **0 indexers**).
-- **Honest scope:** Seerr requires personal owner sign-in via Jellyfin first, and Bazarr is not covered by live CI mutation verification — both intentionally emit honest `manual_step_required` guidance instead of unverified mutations.
+- **Honest scope:** Seerr requires personal owner sign-in via Jellyfin first, and Maintainerr intentionally stays free of auto-created deletion rules — both stay guided checklists in [SERVICE_SETUP.md](SERVICE_SETUP.md). Bazarr basic Radarr/Sonarr wiring is strictly opt-in (`--bazarr-link` / Web Panel `bazarr_link`, 0 providers, `0600` backup, readback-verified); subtitle languages/providers remain manual.
 - **Value:** Bridges the gap between "containers started" and "stack wired and ready to use" via optional dry-run-first linking: symlink-safe local `config.xml` API-key discovery (no echo), Prowlarr→`*arr` app registration, and Seerr→Jellyfin/`*arr` linking — strictly **0 preconfigured indexers or Usenet servers**.
 - **Effort:** Medium
 - **Dependencies:** #1 (readiness checks before attempting API calls).
@@ -80,7 +80,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
   - Zero secret values or private absolute host paths appear in HTTP responses or logs.
 
 ### #4 — Web Panel Preview & Apply Gate for `bootstrap_stack.py` *(Milestone 4)*
-- **Status:** **Implemented** (`POST /api/bootstrap/preview` read-only default + `POST /api/bootstrap/apply` behind `--enable-apply`; shared `bootstrap_stack.py` v2 engine with proxy-disabled loopback HTTP, server-fixed ports & internal URLs, opt-in in-memory `discover_keys` under `authorized_data_root`, `.env` never modified, shared lock + drift re-check + single-use `"bootstrap"` nonce, **0 indexers**, Seerr/Bazarr guided manual, extended live CI E2E against pinned Prowlarr/Radarr/Sonarr)
+- **Status:** **Implemented** (`POST /api/bootstrap/preview` read-only default + `POST /api/bootstrap/apply` behind `--enable-apply`; shared `bootstrap_stack.py` v2 engine with proxy-disabled loopback HTTP, server-fixed ports & internal URLs, opt-in in-memory `discover_keys` under `authorized_data_root`, `.env` never modified, shared lock + drift re-check + single-use `"bootstrap"` nonce, **0 indexers**, optional `bazarr_link` with 0 providers, Seerr/Maintainerr guided, extended live CI E2E against pinned Prowlarr/Radarr/Sonarr)
 - **Honest scope:** `#bootstrap-panel` preview and preset controls are verified via HTTP/static tests, live pinned-container API E2E in CI, and the Playwright browser E2E workflow (`tests/visual_browser_e2e.py`, `amd64` + `arm64`). Live browser-clicked Bootstrap Apply mutations are covered by the API E2E harness (no live upstream containers run inside the Playwright job).
 - **Value:** Completes the local first-run flow inside the browser by displaying planned service links (secret-free) and letting the operator explicitly authorize `bootstrap_stack.py --apply`.
 - **Effort:** Small–Medium
@@ -116,7 +116,7 @@ This roadmap prioritizes the next engineering stages toward reliable, secure, **
 
 ### #8 — Reproducible Synthetic Screenshots / Browser E2E & ARM64 CI Matrix *(Milestone 7)*
 - **Status:** **Implemented** (`scripts/verify_ci_arch.sh` + native `ubuntu-24.04` / `ubuntu-24.04-arm` matrices across `ci.yml`, `e2e-clean-host.yml`, `e2e-live-api.yml`, `e2e-optional-profiles.yml` + `tests/visual_browser_e2e.py` / `.github/workflows/e2e-visual-browser.yml` with pinned `playwright==1.66.1`, `1280×800` & `390×844`, `EN`/`DE`, read-only & `--enable-apply`, 14-day screenshot artifacts)
-- **Honest scope:** Zero QEMU emulation; all 21 pinned images verified for both `linux/amd64` and `linux/arm64` manifests (`cloudflared` and `tailscale` verified via manifest check only — token-gated runtime). Hardware GPU overlays, rootless Docker full support, and live Discord status card PNGs remain outside CI.
+- **Honest scope:** Zero QEMU emulation; all 21 pinned images verified for both `linux/amd64` and `linux/arm64` manifests (`cloudflared` and `tailscale` verified via manifest check only — token-gated runtime). Hardware GPU overlays, thermal sensors, rootless Docker full support, external Caddy ACME TLS, and live Discord webhook API delivery (local transport mock tested only in BP88) remain outside CI.
 - **Value:** Replaces manual screenshot capture with an isolated synthetic-data browser job (token never shown in images) and verifies tests and Compose config natively on `arm64`/`aarch64`.
 - **Effort:** Small–Medium
 - **Dependencies:** None (placed in a separate/optional workflow to keep fast PR CI lean).

@@ -20,7 +20,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | Etappe | Punkte | Status | Ziel |
 | :--- | :--- | :--- | :--- |
 | **1. Diagnose & sicheres Recovery** | **#1** Read-only-`doctor`-Modus + **#7** `install_in_progress`-Marker & `--resume` | **Umgesetzt** | Sofortige einsteigerfreundliche Diagnose und sicheres Wiederaufnehmen nach Abbruch |
-| **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(Seerr/Bazarr manuell)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
+| **2. First-Run-Auto-Verdrahtung** | **#2** Optionales idempotentes `scripts/bootstrap_stack.py` v2 | **Umgesetzt** *(opt-in `--bazarr-link`; Seerr/Maintainerr geführt)* | Reibungslose lokale Verknüpfung (Root-Folder, Tags, Clients, Prowlarr→`*arr`) mit **0 Indexern** |
 | **3. Autorisiertes Web-Apply/Start** | **#3** Explizites Opt-in `--enable-apply` in `scripts/web_panel.py` | **Umgesetzt** *(Opt-in `--enable-apply`)* | Kontrolliertes `.env`-Schreiben und readiness-geprüfter Stack-Start direkt aus dem lokalen Panel |
 | **4. Web-Bootstrap-Integration** | **#4** Vorschau & explizites Apply-Gate für `bootstrap_stack.py` im Panel | **Umgesetzt** *(Opt-in `--enable-apply`)* | Vollständiger First-Run-Ablauf in der Loopback-UI ohne Offenlegung von Secret-Werten |
 | **5. Kontrollierte Stack-Updates** | **#5** `scripts/update_stack.py` (Dry-run-Standard, Image-Diff, Health-Prüfung, Rollback-Hinweis) | **Umgesetzt** *(CLI-only)* | Reproduzierbare, geprüfte Updates ohne `:latest`-Tags oder blindes Image-Pruning |
@@ -31,7 +31,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #1 — Read-only-`doctor`-Diagnosemodus *(Etappe 1, gemeinsam mit #7)*
 - **Status:** **Umgesetzt** (`scripts/toolkit/installer_doctor.py`, `python3 scripts/install.py --doctor [--lang en|de] [--json]`; Exitcodes: `0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed)
-- **Ehrliche Grenze:** Per synthetischer Fixtures, Fake-Compose-Runner und lokalem Loopback-HTTP-Testserver verifiziert; ein vollständiger Clean-Host-Laufzeittest mit echten Containern steht weiterhin unter Qualitätsaufgaben.
+- **Ehrliche Grenze:** Per synthetischer Fixtures, Fake-Compose-Runner, lokalem Loopback-HTTP-Testserver sowie Live-ARM64-Rootful-Prüfung (BP87r/BP88) verifiziert; ein eigenständiger `install.py --apply --yes`-Clean-Host-E2E steht weiterhin unter Qualitätsaufgaben.
 - **Nutzen:** Gibt Einsteigern einen einzigen Read-only-Befehl für Host-Voraussetzungen, unvollständige Installationszustände, Container-Health (`docker compose ps --format json`), HTTP-Erreichbarkeit und Mount-Canaries — samt konkreten Copy-Paste-Fix-Befehlen ohne Fehlalarme durch eigene laufende Ports.
 - **Aufwand:** Klein
 - **Abhängigkeiten:** Keine (gemeinsam mit #7, damit abgebrochene Zustände sofort erkannt werden).
@@ -55,7 +55,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #2 — Optionales idempotentes `scripts/bootstrap_stack.py` v2 *(Etappe 2)*
 - **Status:** **Umgesetzt** (`--discover-keys` mit `O_NOFOLLOW`-Pfadprüfung, Besitz-/Rechte-/Größenlimit, XML ohne DTD/Entities, `allow_redirects=False`, SSRF-Host-Allowlist, Recovery-Journal-Gate, nicht-interaktives `--apply --yes`, Prowlarr→Radarr/Sonarr mit **0 Indexern**).
-- **Ehrliche Abgrenzung:** Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin, und Bazarr wird nicht durch Live-CI-Mutationen verifiziert — beide liefern bewusst nur ehrliche `manual_step_required`-Hinweise statt ungeprüfter Mutationen.
+- **Ehrliche Abgrenzung:** Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin, und Maintainerr bleibt bewusst frei von automatisch angelegten Löschregeln — beide bleiben geführte Checklisten in [SERVICE_SETUP.de.md](SERVICE_SETUP.de.md). Die grundlegende Bazarr-Kopplung zu Radarr/Sonarr ist strikt opt-in (`--bazarr-link` / Web-Panel `bazarr_link`, 0 Provider, `0600`-Backup, Readback-geprüft); Sprachen/Provider bleiben manuell.
 - **Nutzen:** Schließt die Lücke zwischen „Container laufen“ und „Stack ist verknüpft und nutzbar“ durch optionale Dry-run-first-Verdrahtung: symlink-sichere lokale `config.xml`-Key-Erkennung (ohne Echo), Prowlarr→`*arr`-Registrierung und Seerr→Jellyfin/`*arr`-Verknüpfung — strikt mit **0 vordefinierten Indexern oder Usenet-Servern**.
 - **Aufwand:** Mittel
 - **Abhängigkeiten:** #1 (Readiness-Prüfung vor API-Aufrufen).
@@ -80,7 +80,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
   - Keine Secret-Werte oder privaten absoluten Host-Pfade in HTTP-Antworten oder Logs.
 
 ### #4 — Web-Panel-Vorschau & Apply-Gate für `bootstrap_stack.py` *(Etappe 4)*
-- **Status:** **Umgesetzt** (`POST /api/bootstrap/preview` read-only Standard + `POST /api/bootstrap/apply` hinter `--enable-apply`; gemeinsame `bootstrap_stack.py`-v2-Engine mit Proxy-freiem Loopback-HTTP, serverseitig fixierten Ports & internen URLs, opt-in In-Memory-`discover_keys` unter `authorized_data_root`, `.env` unverändert, gemeinsames Lock + Drift-Re-Check + Einmal-`"bootstrap"`-Nonce, **0 Indexer**, Seerr/Bazarr manuell geführt, erweitertes Live-API-E2E gegen gepinnte Prowlarr-/Radarr-/Sonarr-Container)
+- **Status:** **Umgesetzt** (`POST /api/bootstrap/preview` read-only Standard + `POST /api/bootstrap/apply` hinter `--enable-apply`; gemeinsame `bootstrap_stack.py`-v2-Engine mit Proxy-freiem Loopback-HTTP, serverseitig fixierten Ports & internen URLs, opt-in In-Memory-`discover_keys` unter `authorized_data_root`, `.env` unverändert, gemeinsames Lock + Drift-Re-Check + Einmal-`"bootstrap"`-Nonce, **0 Indexer**, optionales `bazarr_link` mit 0 Providern, Seerr/Maintainerr manuell geführt, erweitertes Live-API-E2E gegen gepinnte Prowlarr-/Radarr-/Sonarr-Container)
 - **Ehrliche Abgrenzung:** Vorschau- und Preset-Elemente im `#bootstrap-panel` sind über HTTP-/Statik-Tests, Live-API-E2E gegen gepinnte Container und den Playwright-Browser-E2E-Workflow (`tests/visual_browser_e2e.py`, `amd64` + `arm64`) verifiziert. Live-Bootstrap-Apply-Mutationen laufen im API-E2E-Harness (im Playwright-Job starten bewusst keine echten Upstream-Container).
 - **Nutzen:** Rundet den lokalen First-Run-Ablauf im Browser ab: zeigt geplante Dienstverknüpfungen secret-frei an und erlaubt `bootstrap_stack.py --apply` nur nach expliziter Freigabe.
 - **Aufwand:** Klein–Mittel
@@ -116,7 +116,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #8 — Reproduzierbare synthetische Screenshots / Browser-E2E & ARM64-CI-Matrix *(Etappe 7)*
 - **Status:** **Umgesetzt** (`scripts/verify_ci_arch.sh` + native `ubuntu-24.04`-/ `ubuntu-24.04-arm`-Matrizen in `ci.yml`, `e2e-clean-host.yml`, `e2e-live-api.yml`, `e2e-optional-profiles.yml` + `tests/visual_browser_e2e.py` / `.github/workflows/e2e-visual-browser.yml` mit gepinntem `playwright==1.66.1`, `1280×800` & `390×844`, `EN`/`DE`, Read-only & `--enable-apply`, 14 Tage Screenshot-Artefakte)
-- **Ehrliche Abgrenzung:** Keine QEMU-Emulation; alle 21 gepinnten Images besitzen verifizierte `linux/amd64`- und `linux/arm64`-Manifeste (`cloudflared` und `tailscale` nur per Manifest geprüft — token-gebundene Laufzeit). Hardware-GPU-Overlays, voller Rootless-Docker-Support und Live-Discord-Statuskarten-PNGs liegen weiter außerhalb der CI.
+- **Ehrliche Abgrenzung:** Keine QEMU-Emulation; alle 21 gepinnten Images besitzen verifizierte `linux/amd64`- und `linux/arm64`-Manifeste (`cloudflared` und `tailscale` nur per Manifest geprüft — token-gebundene Laufzeit). Hardware-GPU-Overlays, Thermalsensoren, voller Rootless-Docker-Support, externes Caddy-ACME-TLS und Live-Discord-Webhook-API-Zustellung (in BP88 nur per lokalem Transport-Mock getestet) liegen weiter außerhalb der CI.
 - **Nutzen:** Ersetzt manuelle Screenshot-Aufnahmen durch einen isolierten Browser-Job gegen synthetische Fixtures (Token nie sichtbar) und prüft Tests sowie Compose-Konfiguration nativ auf `arm64`/`aarch64`.
 - **Aufwand:** Klein–Mittel
 - **Abhängigkeiten:** Keine (in separatem/optionalem Workflow, damit schnelle PR-CI schlank bleibt).

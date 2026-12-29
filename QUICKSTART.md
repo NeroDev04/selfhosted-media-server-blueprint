@@ -1,7 +1,7 @@
 # Quick Start Guide (Wizard & Manual)
 
 > [!WARNING]
-> **Public Beta (`v0.4.0-beta.1` — Pre-release):** **179/179** isolated automated tests, Compose validation (base + 13 profiles / 20 services + 5 overlays), ShellCheck, CodeQL, hardened `media-sync` container builds, `web-panel-apply-e2e`, real isolated container `update-stack-e2e`, Single-Tier + Two-Tier Clean-Host E2E, optional profiles E2E (`recyclarr` CLI smoke), and live local API E2E (`bootstrap_stack.py` v2 + Web Panel bootstrap preview/apply, Jellyfin 12 `access_sync`/branding/`user_watch_items`/`BoxSet` removal + `RefreshLibrary` trigger pause/restore, SABnzbd 5.2.0 tuning/`pause`/`resume`/`is_throttled`/`queue_control` dry-run, Radarr reads, hybrid real-fs season quarantine/restore, auto-retention fail-closed dry-run guard, and Recyclarr `v9.1.0 sync --preview`) pass in CI. See [CHANGELOG.md](CHANGELOG.md) and [FEATURES.md](FEATURES.md) for full details, upgrade notes, and honest limits. **Three distinct retention modes (all default OFF):** `auto_retention` (immediate irreversible disk reclamation via `*arr` API, no extra quarantine wait), `season_quarantine` (reversible same-device move; disk NOT freed until manual hash-gated purge), and `deletion_sync` (`deleteFiles=false`, metadata/request-only `recovery_log`). Test first in an isolated environment using synthetic media, keep dry-run defaults enabled, and keep all real secrets strictly local.
+> **Public Beta (`v0.4.0-beta.1` — Pre-release):** On current `main`, **404/404** isolated automated tests (0 skips on native **`linux/amd64` & `linux/arm64`** CI), Compose validation (base + 13 profiles / 20 services + 5 overlays), ShellCheck, CodeQL, hardened `media-sync` container builds (stdlib, `INSTALL_FFMPEG=true`, `INSTALL_BANNERS=true`), `web-panel-apply-e2e`, real isolated container `update-stack-e2e`, Single-Tier + Two-Tier Clean-Host E2E, optional profiles E2E (`recyclarr:9.1.0` CLI smoke), visual browser E2E, and live local API E2E pass. See [FEATURES.md](FEATURES.md), [SERVICE_SETUP.md](SERVICE_SETUP.md), and [CHANGELOG.md](CHANGELOG.md) for full details and honest limits. **Three distinct retention modes (all default OFF):** `auto_retention` (immediate irreversible disk reclamation via `*arr` API, no extra quarantine wait), `season_quarantine` (reversible same-device move; disk NOT freed until manual hash-gated purge), and `deletion_sync` (`deleteFiles=false`, metadata/request-only `recovery_log`). Test first in an isolated environment using synthetic media, keep dry-run defaults enabled, and keep all real secrets strictly local.
 
 No AI assistant is required. Use either the guided setup wizard or the manual steps below.
 
@@ -14,21 +14,23 @@ No AI assistant is required. Use either the guided setup wizard or the manual st
 - Optional for off-site backups: `rclone` (ideally with an encrypted `crypt` remote)
 
 > [!NOTE]
-> Verified on Linux `x86_64`. On ARM64, macOS, or Windows, confirm image behavior, GNU `tar` options, and bind mounts locally before relying on them.
+> Verified natively in CI on **Linux `amd64` (`ubuntu-24.04`) and `arm64` (`ubuntu-24.04-arm`)** (0 skips). On macOS, Windows, or Podman, confirm image behavior, GNU `tar` options, and bind mounts locally before relying on them.
 
 ## 2. Option A: Guided Linux Installer (Recommended)
 
 `scripts/install.py` walks through host prerequisites, storage paths, mount separation, resource tier, all 13 optional Compose profiles, all 5 overlays (including GPU and optional EBML integrity hooks), and every opt-in environment feature with clear English explanations of purpose, prerequisites, impact, risk level, and safe defaults. It uses the versioned schema in `scripts/toolkit/installer_schema.json` and pure logic in `scripts/toolkit/installer_core.py` (reusing `setup_wizard.py`, `sync_config.py`, and `setup_host.sh`), so a future web control panel can reuse the exact same API.
 
 ```bash
-# Guided interactive walkthrough (defaults to dry-run; type 'q' at any prompt to abort)
+# Guided interactive walkthrough (defaults to dry-run; --lang de for German; type 'q' at any prompt to abort)
 python3 scripts/install.py
+python3 scripts/install.py --lang de
 
 # Browse every real option, prerequisite, impact, and default
 python3 scripts/install.py --list-options
 
-# Non-interactive prerequisite probe, validation, and JSON plan (zero changes)
+# Non-interactive prerequisite probe, read-only diagnostics, validation, and JSON plan (zero changes)
 python3 scripts/install.py --check-prereqs --json
+python3 scripts/install.py --doctor
 python3 scripts/install.py --profiles media-management,usenet,automation --overlays integrity-hooks --plan --json
 
 # Resume from previous non-secret state or apply explicitly (creates 0600 files; never asks for secrets or starts containers)
@@ -102,8 +104,8 @@ All profiles are disabled by default and bind strictly to `127.0.0.1`:
 | `usenet` | `sabnzbd` (`8080`), `prowlarr` (`9696`) | Authorized Usenet content only; add your own provider/indexers locally |
 | `requests` | `seerr` (`5055`) | Unpatched upstream image; connect locally after Jellyfin setup |
 | `retention` | `maintainerr` (`6246`) | Media mounted `:ro,rslave`; define your own rules in UI |
-| `quality-profiles` | `recyclarr` (one-shot) | Empty config dir; place your own `recyclarr.yml` before running `run --rm recyclarr sync` |
-| `automation` | `media-sync` (no port) | Set internal URLs (e.g. `http://jellyfin:8096`) and keys in `.env`; stays **dry-run** unless explicitly overridden |
+| `quality-profiles` | `recyclarr` (v9 server, no host port) | Writable `${CONFIG_DIR}/recyclarr`, `RECYCLARR_API_KEY` (>=32 chars), default `RECYCLARR_MEM_LIMIT=384m`; generate TRaSH references via `scripts/recyclarr_presets.py`, run `exec recyclarr recyclarr sync --preview`, restart after YAML edits |
+| `automation` | `media-sync` (no port) | Set internal URLs (e.g. `http://jellyfin:8096`) and keys in `.env`; stays **dry-run** unless **both** `MEDIA_SYNC_DRY_RUN=false` and `--apply` (via Compose override) are set (see [FIRST_RUN.md](FIRST_RUN.md)); rebuild after updates (`build media-sync`) |
 | `monitoring` | `socket-proxy` (internal only), `beszel` (`8090`), `beszel-agent`, `dozzle` (`8888`) | Set `DOCKER_GID` and `BESZEL_AGENT_KEY`/`TOKEN` locally (no host port `2375`) |
 | `updates` | `socket-proxy`, `diun` | Notification-only update collector (no auto-updates) |
 | `autoheal` | `autoheal` | Opt-in label `autoheal=true`; non-root `65534:${DOCKER_GID}`; mounts Docker socket RW (see [SECURITY.md](SECURITY.md)) |

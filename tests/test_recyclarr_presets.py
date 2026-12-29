@@ -317,6 +317,49 @@ class RecyclarrPresetsTests(unittest.TestCase):
             self.assertIn("Audio=compatible", cp_h.stdout)
             self.assertIn("Codec=allow-x265", cp_h.stdout)
 
+    def test_naming_jellyfin_id_opt_in_and_default_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "recyclarr.yml"
+            base = rp.run_generator(services=["radarr", "sonarr"], profile_lang="de", resolution="1080p", output_path=out, apply=False)
+            self.assertEqual(base["naming"], "none")
+            self.assertNotIn("media_naming:", base["yaml_preview"])
+
+            jf = rp.run_generator(
+                services=["radarr", "sonarr"],
+                profile_lang="de",
+                resolution="1080p",
+                naming="jellyfin-id",
+                output_path=out,
+                apply=False,
+            )
+            self.assertEqual(jf["naming"], "jellyfin-id")
+            self.assertNotEqual(base["plan_sha256"], jf["plan_sha256"])
+            yml = jf["yaml_preview"]
+            self.assertIn("folder: jellyfin-imdb", yml)
+            self.assertIn("standard: jellyfin-imdb", yml)
+            self.assertIn("series: jellyfin-tvdb", yml)
+            self.assertIn("season: default", yml)
+            self.assertIn("daily: default", yml)
+            self.assertIn("anime: default", yml)
+            self.assertIn("delete_old_custom_formats: false", yml)
+            self.assertIn("allowed: false", yml)
+            self.assertIn("enabled: false", yml)
+
+            with self.assertRaises(ValueError):
+                rp.render_recyclarr_yaml([], naming="plex-invalid")
+
+            # CLI rejects unknown --naming cleanly and accepts jellyfin-id
+            bad = subprocess.run(
+                [sys.executable, str(SCRIPTS / "recyclarr_presets.py"), "--naming", "plex-invalid", "--output", str(out)],
+                text=True, capture_output=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            ok_de = subprocess.run(
+                [sys.executable, str(SCRIPTS / "recyclarr_presets.py"), "--naming", "jellyfin-id", "--output", str(out), "--lang", "de", "--human"],
+                text=True, capture_output=True, check=True, timeout=15,
+            )
+            self.assertIn("Benennung=jellyfin-id", ok_de.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

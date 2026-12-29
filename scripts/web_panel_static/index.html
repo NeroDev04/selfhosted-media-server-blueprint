@@ -194,6 +194,32 @@
               </select>
             </div>
           </div>
+          <div class="option-card" id="bootstrap-preset-extras">
+            <p class="stat-label" id="bootstrap-extras-heading">Optional separate fine-tuning (all off by default)</p>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-jf-naming-cb">
+              <span id="bootstrap-jf-naming-lbl">Jellyfin ID naming ([imdbid-] / [tvdbid-]) on untouched Radarr/Sonarr naming only</span>
+            </label>
+            <div class="form-grid">
+              <div>
+                <label for="bootstrap-delay-input" id="bootstrap-delay-lbl" class="stat-label">Usenet delay profile (minutes, 0 = off, 15–1440)</label>
+                <input type="number" id="bootstrap-delay-input" min="0" max="1440" step="1" value="0">
+                <p class="tiny muted" id="bootstrap-delay-desc">E.g. 180 for DE-first waiting. Disables bypass-if-highest only on untouched default profile; preserves torrent setting verbatim.</p>
+              </div>
+            </div>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-sab-low-impact-cb">
+              <span id="bootstrap-sab-low-impact-lbl">SABnzbd 5.x low-impact/safety (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice -n 19, ionice -c3)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-arr-unmonitor-cb">
+              <span id="bootstrap-arr-unmonitor-lbl">Separate opt-in: autoUnmonitorPreviouslyDownloaded* (prevents re-download after manual/retention deletion)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-arr-empty-dirs-cb">
+              <span id="bootstrap-arr-empty-dirs-lbl">Separate opt-in: deleteEmptyFolders (empty folders only during Arr scans; no immediate scan/delete)</span>
+            </label>
+          </div>
           <div class="bootstrap-actions">
             <button type="button" class="btn btn-secondary" id="preview-bootstrap-btn">Preview API Links</button>
           </div>

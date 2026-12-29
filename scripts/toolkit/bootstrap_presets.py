@@ -39,6 +39,9 @@ SUPPORTED_SABNZBD_MAJOR = 5
 #   - lscr.io/linuxserver/radarr:7.1.2.11103-ls332
 #   - lscr.io/linuxserver/sonarr:4.0.20.3014-ls10
 #   - lscr.io/linuxserver/sabnzbd:5.2.0-ls288
+MIN_DELAY_MINUTES = 15
+MAX_DELAY_MINUTES = 1440
+
 RADARR_NAMING_DEFAULTS = {
     "standardMovieFormat": "{Movie Title} ({Release Year}) {Quality Full}",
     "movieFolderFormat": "{Movie Title} ({Release Year})",
@@ -49,6 +52,13 @@ RADARR_NAMING_PRESET = {
     "colonReplacementFormat": "smart",
     "standardMovieFormat": "{Movie CleanTitle} ({Release Year}) [{Quality Full}]",
     "movieFolderFormat": "{Movie CleanTitle} ({Release Year})",
+}
+RADARR_NAMING_JELLYFIN_ID_PRESET = {
+    "renameMovies": True,
+    "replaceIllegalCharacters": True,
+    "colonReplacementFormat": "smart",
+    "standardMovieFormat": "{Movie CleanTitle} ({Release Year}) [imdbid-{ImdbId}] [{Quality Full}]",
+    "movieFolderFormat": "{Movie CleanTitle} ({Release Year}) [imdbid-{ImdbId}]",
 }
 
 SONARR_NAMING_DEFAULTS = {
@@ -66,6 +76,15 @@ SONARR_NAMING_PRESET = {
     "seasonFolderFormat": "Season {season:00}",
     "specialsFolderFormat": "Specials",
 }
+SONARR_NAMING_JELLYFIN_ID_PRESET = {
+    "renameEpisodes": True,
+    "replaceIllegalCharacters": True,
+    "multiEpisodeStyle": 5,
+    "standardEpisodeFormat": "{Series CleanTitle} ({Series Year}) - S{season:00}E{episode:00} - {Episode CleanTitle} [{Quality Full}]",
+    "seriesFolderFormat": "{Series CleanTitle} ({Series Year}) [tvdbid-{TvdbId}]",
+    "seasonFolderFormat": "Season {season:00}",
+    "specialsFolderFormat": "Specials",
+}
 
 ARR_MEDIAMGMT_CHANGES: dict[str, tuple[Any, Any]] = {
     # field: (upstream_default, conservative_preset_value)
@@ -73,6 +92,13 @@ ARR_MEDIAMGMT_CHANGES: dict[str, tuple[Any, Any]] = {
     "minimumFreeSpaceWhenImporting": (100, 2048),
     "importExtraFiles": (False, True),
 }
+
+# Explicitly separate opt-in media-management flags (NEVER enabled by conservative alone).
+ARR_AUTO_UNMONITOR_FIELD: dict[str, str] = {
+    "radarr": "autoUnmonitorPreviouslyDownloadedMovies",
+    "sonarr": "autoUnmonitorPreviouslyDownloadedEpisodes",
+}
+ARR_DELETE_EMPTY_FOLDERS_FIELD = "deleteEmptyFolders"
 
 ARR_UI_DE_CHANGES: dict[str, tuple[Any, Any]] = {
     "firstDayOfWeek": (0, 1),
@@ -87,6 +113,15 @@ SAB_MISC_ALLOWLIST: frozenset[str] = frozenset({
     "check_new_rel",
     "language",
     "host_whitelist",
+    # Opt-in low-impact / safety allowlist (verified live on sabnzbd:5.2.0-ls288).
+    # Excludes deprecated `no_series_dupes` (auto-migrated to `no_smart_dupes` on startup)
+    # and host-sized `par2_threads` / `cache_limit`.
+    "ignore_samples",
+    "no_dupes",
+    "no_smart_dupes",
+    "pause_on_post_processing",
+    "nice",
+    "ionice",
 })
 
 SAB_MISC_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
@@ -94,6 +129,19 @@ SAB_MISC_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
     "complete_dir": ("Downloads/complete", "/data/usenet/complete"),
     "auto_browser": (1, 0),
     "check_new_rel": (1, 0),
+}
+
+# Verified live on lscr.io/linuxserver/sabnzbd:5.2.0-ls288:
+# - no_dupes=2 / no_smart_dupes=2 mean `nodupes-pause` (pause duplicates, never delete)
+# - ignore_samples=1 & pause_on_post_processing=1 read back as bool True
+# - /bin/nice and /bin/ionice are installed and execute cleanly inside container
+SAB_LOW_IMPACT_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
+    "ignore_samples": (0, 1),
+    "no_dupes": (0, 2),
+    "no_smart_dupes": (0, 2),
+    "pause_on_post_processing": (0, 1),
+    "nice": ("", "-n 19"),
+    "ionice": ("", "-c3"),
 }
 
 
@@ -106,6 +154,38 @@ def validate_preset_options(preset_profile: str, preset_lang: str) -> tuple[str,
     if lang not in PRESET_LANGS:
         raise ValueError(f"Unsupported preset language (allowed: {', '.join(PRESET_LANGS)}).")
     return prof, lang
+
+
+def validate_preset_extras(
+    *,
+    jellyfin_id_naming: Any = False,
+    delay_minutes: Any = 0,
+    arr_auto_unmonitor: Any = False,
+    arr_delete_empty_folders: Any = False,
+    sab_low_impact: Any = False,
+) -> dict[str, Any]:
+    """Validate separate opt-in Block B preset options strictly (reject bool-as-int)."""
+    for name, val in (
+        ("jellyfin_id_naming", jellyfin_id_naming),
+        ("arr_auto_unmonitor", arr_auto_unmonitor),
+        ("arr_delete_empty_folders", arr_delete_empty_folders),
+        ("sab_low_impact", sab_low_impact),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"{name} must be a boolean.")
+    if isinstance(delay_minutes, bool) or not isinstance(delay_minutes, int):
+        raise ValueError("delay_minutes must be an integer (0 to disable, or 15..1440).")
+    if delay_minutes != 0 and not (MIN_DELAY_MINUTES <= delay_minutes <= MAX_DELAY_MINUTES):
+        raise ValueError(
+            f"delay_minutes must be 0 (disabled) or between {MIN_DELAY_MINUTES} and {MAX_DELAY_MINUTES}."
+        )
+    return {
+        "jellyfin_id_naming": jellyfin_id_naming,
+        "delay_minutes": delay_minutes,
+        "arr_auto_unmonitor": arr_auto_unmonitor,
+        "arr_delete_empty_folders": arr_delete_empty_folders,
+        "sab_low_impact": sab_low_impact,
+    }
 
 
 def _sab_val_matches(cur: Any, expected: Any) -> bool:
@@ -189,6 +269,11 @@ def plan_and_apply_arr_presets(
     client: HttpClient,
     timeout: float,
     backup_file: Path | None,
+    include_conservative: bool = True,
+    jellyfin_id_naming: bool = False,
+    delay_minutes: int = 0,
+    arr_auto_unmonitor: bool = False,
+    arr_delete_empty_folders: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Inspect and optionally apply safe default-only presets for Radarr (7.x) or Sonarr (4.x)."""
     actions: list[dict[str, Any]] = []
@@ -200,11 +285,15 @@ def plan_and_apply_arr_presets(
 
     def _rec(target: str, status: str, detail: str = "") -> None:
         entry: dict[str, Any] = {"service": app, "kind": "preset", "target": target, "status": status}
-        if detail:
-            entry["detail"] = sanitize_text(detail)
-        else:
-            entry["detail"] = ""
+        entry["detail"] = sanitize_text(detail) if detail else ""
         actions.append(entry)
+
+    want_naming = include_conservative or jellyfin_id_naming
+    want_mm = include_conservative or arr_auto_unmonitor or arr_delete_empty_folders
+    want_ui = include_conservative and preset_lang == "de"
+    want_delay = delay_minutes > 0
+    if not (want_naming or want_mm or want_ui or want_delay):
+        return actions, errors, backup_sections
 
     # 1. Fail-closed upstream version check
     st_v, sys_status, err_v = client.request(
@@ -229,80 +318,94 @@ def plan_and_apply_arr_presets(
         _rec("version_check", "skipped_unsupported_version", f"expected major {expected_major}.x, found {raw_ver or 'unknown'}")
         return actions, errors, backup_sections
 
-    pending_puts: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    pending_puts: list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
 
-    # 2. Neutral Jellyfin-friendly naming preset (only when rename=false and formats equal upstream defaults)
-    st_n, naming, err_n = client.request(
-        "GET",
-        f"{base}/api/v3/config/naming",
-        headers=headers,
-        timeout=timeout,
-        service=app,
-        max_retries=0,
-        allow_redirects=False,
-        disable_proxy=True,
-    )
-    if err_n is not None or st_n != 200 or not isinstance(naming, dict):
-        msg = sanitize_text(err_n or f"HTTP {st_n}")
-        errors.append(f"{app}: failed reading config/naming ({msg})")
-        _rec("naming", "error", msg)
-    else:
-        rename_key = "renameMovies" if app == "radarr" else "renameEpisodes"
-        defaults = RADARR_NAMING_DEFAULTS if app == "radarr" else SONARR_NAMING_DEFAULTS
-        target_vals = RADARR_NAMING_PRESET if app == "radarr" else SONARR_NAMING_PRESET
-        already_match = all(naming.get(k) == v for k, v in target_vals.items())
-        is_fresh_default = (naming.get(rename_key) is False) and all(
-            naming.get(k) == v for k, v in defaults.items()
+    # 2. Neutral Jellyfin-friendly (or opt-in [imdbid-]/[tvdbid-]) naming preset
+    #    Only applies when rename=false and formats match upstream defaults (never renames existing library files).
+    if want_naming:
+        st_n, naming, err_n = client.request(
+            "GET",
+            f"{base}/api/v3/config/naming",
+            headers=headers,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
+            disable_proxy=True,
         )
-        if already_match:
-            _rec("naming", "exists")
-        elif not is_fresh_default:
-            _rec("naming", "skipped_customized", "existing naming settings preserved")
+        if err_n is not None or st_n != 200 or not isinstance(naming, dict):
+            msg = sanitize_text(err_n or f"HTTP {st_n}")
+            errors.append(f"{app}: failed reading config/naming ({msg})")
+            _rec("naming", "error", msg)
         else:
-            prev_fields = {k: naming.get(k) for k in target_vals}
-            updated = dict(naming)
-            updated.update(target_vals)
-            pending_puts.append(("naming", "/api/v3/config/naming", prev_fields, updated))
-
-    # 3. Conservative media-management defaults (per-field; never overwrites customized fields)
-    st_m, mm, err_m = client.request(
-        "GET",
-        f"{base}/api/v3/config/mediamanagement",
-        headers=headers,
-        timeout=timeout,
-        service=app,
-        max_retries=0,
-        allow_redirects=False,
-        disable_proxy=True,
-    )
-    if err_m is not None or st_m != 200 or not isinstance(mm, dict):
-        msg = sanitize_text(err_m or f"HTTP {st_m}")
-        errors.append(f"{app}: failed reading config/mediamanagement ({msg})")
-        _rec("mediamanagement", "error", msg)
-    else:
-        mm_updates: dict[str, Any] = {}
-        mm_prev: dict[str, Any] = {}
-        customized: list[str] = []
-        for field, (def_val, target_val) in ARR_MEDIAMGMT_CHANGES.items():
-            cur = mm.get(field)
-            if cur == target_val:
-                continue
-            if cur == def_val:
-                mm_prev[field] = cur
-                mm_updates[field] = target_val
+            rename_key = "renameMovies" if app == "radarr" else "renameEpisodes"
+            defaults = RADARR_NAMING_DEFAULTS if app == "radarr" else SONARR_NAMING_DEFAULTS
+            if app == "radarr":
+                target_vals = RADARR_NAMING_JELLYFIN_ID_PRESET if jellyfin_id_naming else RADARR_NAMING_PRESET
             else:
-                customized.append(field)
-        if mm_updates:
-            updated = dict(mm)
-            updated.update(mm_updates)
-            pending_puts.append(("mediamanagement", "/api/v3/config/mediamanagement", mm_prev, updated))
-        elif customized:
-            _rec("mediamanagement", "skipped_customized", f"preserved: {', '.join(sorted(customized))}")
-        else:
-            _rec("mediamanagement", "exists")
+                target_vals = SONARR_NAMING_JELLYFIN_ID_PRESET if jellyfin_id_naming else SONARR_NAMING_PRESET
+            target_label = "naming_jellyfin_id" if jellyfin_id_naming else "naming"
+            already_match = all(naming.get(k) == v for k, v in target_vals.items())
+            is_fresh_default = (naming.get(rename_key) is False) and all(
+                naming.get(k) == v for k, v in defaults.items()
+            )
+            if already_match:
+                _rec(target_label, "exists")
+            elif not is_fresh_default:
+                _rec(target_label, "skipped_customized", "existing naming settings preserved")
+            else:
+                prev_fields = {k: naming.get(k) for k in target_vals}
+                updated = dict(naming)
+                updated.update(target_vals)
+                pending_puts.append((target_label, "/api/v3/config/naming", prev_fields, updated, dict(target_vals)))
 
-    # 4. Optional German date/time UI locale defaults (only when preset_lang == "de")
-    if preset_lang == "de":
+    # 3. Media-management defaults (conservative + separate explicit opt-in flags)
+    if want_mm:
+        st_m, mm, err_m = client.request(
+            "GET",
+            f"{base}/api/v3/config/mediamanagement",
+            headers=headers,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
+            disable_proxy=True,
+        )
+        if err_m is not None or st_m != 200 or not isinstance(mm, dict):
+            msg = sanitize_text(err_m or f"HTTP {st_m}")
+            errors.append(f"{app}: failed reading config/mediamanagement ({msg})")
+            _rec("mediamanagement", "error", msg)
+        else:
+            mm_changes: dict[str, tuple[Any, Any]] = {}
+            if include_conservative:
+                mm_changes.update(ARR_MEDIAMGMT_CHANGES)
+            if arr_auto_unmonitor:
+                mm_changes[ARR_AUTO_UNMONITOR_FIELD[app]] = (False, True)
+            if arr_delete_empty_folders:
+                mm_changes[ARR_DELETE_EMPTY_FOLDERS_FIELD] = (False, True)
+            mm_updates: dict[str, Any] = {}
+            mm_prev: dict[str, Any] = {}
+            customized: list[str] = []
+            for field, (def_val, target_val) in mm_changes.items():
+                cur = mm.get(field)
+                if cur == target_val:
+                    continue
+                if cur == def_val:
+                    mm_prev[field] = cur
+                    mm_updates[field] = target_val
+                else:
+                    customized.append(field)
+            if mm_updates:
+                updated = dict(mm)
+                updated.update(mm_updates)
+                pending_puts.append(("mediamanagement", "/api/v3/config/mediamanagement", mm_prev, updated, dict(mm_updates)))
+            elif customized:
+                _rec("mediamanagement", "skipped_customized", f"preserved: {', '.join(sorted(customized))}")
+            else:
+                _rec("mediamanagement", "exists")
+
+    # 4. Optional German date/time UI locale defaults (only when conservative + preset_lang == "de")
+    if want_ui:
         st_u, ui, err_u = client.request(
             "GET",
             f"{base}/api/v3/config/ui",
@@ -333,22 +436,68 @@ def plan_and_apply_arr_presets(
             if ui_updates:
                 updated = dict(ui)
                 updated.update(ui_updates)
-                pending_puts.append(("ui_locale", "/api/v3/config/ui", ui_prev, updated))
+                pending_puts.append(("ui_locale", "/api/v3/config/ui", ui_prev, updated, dict(ui_updates)))
             elif ui_custom:
                 _rec("ui_locale", "skipped_customized", f"preserved: {', '.join(sorted(ui_custom))}")
             else:
                 _rec("ui_locale", "exists")
 
+    # 5. Optional DE Usenet delay profile (preserves enableTorrent / torrentDelay / preferredProtocol verbatim!)
+    if want_delay:
+        st_d, dps, err_d = client.request(
+            "GET",
+            f"{base}/api/v3/delayprofile",
+            headers=headers,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
+            disable_proxy=True,
+        )
+        if err_d is not None or st_d != 200 or not isinstance(dps, list):
+            msg = sanitize_text(err_d or f"HTTP {st_d}")
+            errors.append(f"{app}: failed reading delayprofile ({msg})")
+            _rec("delay_profile", "error", msg)
+        else:
+            default_dps = [d for d in dps if isinstance(d, dict) and not (d.get("tags") or [])]
+            if len(default_dps) != 1 or isinstance(default_dps[0].get("id"), bool) or not isinstance(default_dps[0].get("id"), int):
+                _rec("delay_profile", "skipped_customized", "ambiguous or missing default delay profile")
+            else:
+                dp = default_dps[0]
+                if dp.get("usenetDelay") == delay_minutes and dp.get("bypassIfHighestQuality") is False:
+                    _rec("delay_profile", "exists", f"usenetDelay={delay_minutes}m")
+                elif dp.get("enableUsenet") is not True or dp.get("usenetDelay") != 0 or dp.get("bypassIfHighestQuality") is not True:
+                    _rec("delay_profile", "skipped_customized", "existing delay profile preserved")
+                else:
+                    prev_dp = {
+                        "usenetDelay": dp.get("usenetDelay"),
+                        "bypassIfHighestQuality": dp.get("bypassIfHighestQuality"),
+                    }
+                    updated_dp = dict(dp)
+                    updated_dp["usenetDelay"] = delay_minutes
+                    updated_dp["bypassIfHighestQuality"] = False
+                    # Intentionally preserves enableTorrent, torrentDelay, preferredProtocol, tags, order verbatim!
+                    pending_puts.append(
+                        (
+                            "delay_profile",
+                            "/api/v3/delayprofile",
+                            prev_dp,
+                            updated_dp,
+                            {"usenetDelay": delay_minutes, "bypassIfHighestQuality": False},
+                        )
+                    )
+
     if not pending_puts:
         return actions, errors, backup_sections
 
     if not apply:
-        for target_name, _ep, _prev, _upd in pending_puts:
-            _rec(target_name, "planned")
+        for target_name, _ep, _prev, _upd, expected in pending_puts:
+            detail = f"usenetDelay={expected['usenetDelay']}m (torrent setting preserved)" if target_name == "delay_profile" else ""
+            _rec(target_name, "planned", detail)
         return actions, errors, backup_sections
 
     # Save non-secret pre-write backup BEFORE any mutation (fail-closed!)
-    for target_name, _ep, prev_fields, _upd in pending_puts:
+    for target_name, _ep, prev_fields, _upd, _exp in pending_puts:
         backup_sections[target_name] = prev_fields
     if backup_file is not None:
         try:
@@ -364,11 +513,11 @@ def plan_and_apply_arr_presets(
         except (OSError, ValueError) as exc:
             msg = f"preset backup failed ({sanitize_text(type(exc).__name__)}); refusing mutations"
             errors.append(f"{app}: {msg}")
-            for target_name, _ep, _prev, _upd in pending_puts:
+            for target_name, _ep, _prev, _upd, _exp in pending_puts:
                 _rec(target_name, "error", msg)
             return actions, errors, {}
 
-    for target_name, endpoint, _prev, payload in pending_puts:
+    for target_name, endpoint, _prev, payload, expected in pending_puts:
         ok, put_err = _arr_put_section(
             client=client,
             base=base,
@@ -381,6 +530,29 @@ def plan_and_apply_arr_presets(
         if not ok:
             errors.append(f"{app}: failed updating preset '{target_name}' ({put_err})")
             _rec(target_name, "error", put_err)
+            continue
+        # Readback verification: confirm persisted state matches target values
+        obj_id = payload.get("id")
+        rb_url = f"{base}{endpoint}/{obj_id}" if endpoint == "/api/v3/delayprofile" and isinstance(obj_id, int) else f"{base}{endpoint}"
+        st_rb, rb_obj, err_rb = client.request(
+            "GET",
+            rb_url,
+            headers=headers,
+            timeout=timeout,
+            service=app,
+            max_retries=0,
+            allow_redirects=False,
+            disable_proxy=True,
+        )
+        if err_rb is not None or st_rb != 200 or not isinstance(rb_obj, dict):
+            msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+            errors.append(f"{app}: preset '{target_name}' {msg}")
+            _rec(target_name, "error", msg)
+        elif any(rb_obj.get(k) != v for k, v in expected.items()):
+            bad_keys = sorted(k for k, v in expected.items() if rb_obj.get(k) != v)
+            msg = f"readback mismatch on {', '.join(bad_keys)}"
+            errors.append(f"{app}: preset '{target_name}' {msg}")
+            _rec(target_name, "error", msg)
         else:
             _rec(target_name, "updated")
 
@@ -398,6 +570,8 @@ def plan_and_apply_sabnzbd_presets(
     client: HttpClient,
     timeout: float,
     backup_file: Path | None,
+    include_conservative: bool = True,
+    sab_low_impact: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Inspect and optionally apply safe non-secret defaults for SABnzbd (5.x).
 
@@ -411,11 +585,11 @@ def plan_and_apply_sabnzbd_presets(
 
     def _rec(target: str, status: str, detail: str = "") -> None:
         entry: dict[str, Any] = {"service": "sabnzbd", "kind": "preset", "target": target, "status": status}
-        if detail:
-            entry["detail"] = sanitize_text(detail)
-        else:
-            entry["detail"] = ""
+        entry["detail"] = sanitize_text(detail) if detail else ""
         actions.append(entry)
+
+    if not (include_conservative or sab_low_impact):
+        return actions, errors, backup_sections
 
     def _sab_get(params: dict[str, Any]) -> tuple[int | None, Any, str | None]:
         q = urllib.parse.urlencode({**params, "output": "json", "apikey": api_key})
@@ -442,7 +616,7 @@ def plan_and_apply_sabnzbd_presets(
         _rec("version_check", "skipped_unsupported_version", f"expected major {SUPPORTED_SABNZBD_MAJOR}.x, found {raw_ver or 'unknown'}")
         return actions, errors, backup_sections
 
-    # 2. Read current misc & categories
+    # 2. Read current misc & categories (only read categories if conservative mode enabled)
     st_m, misc_obj, err_m = _sab_get({"mode": "get_config", "section": "misc"})
     if err_m is not None or st_m != 200 or not isinstance(misc_obj, dict):
         msg = sanitize_text(err_m or f"HTTP {st_m}")
@@ -455,9 +629,15 @@ def plan_and_apply_sabnzbd_presets(
         _rec("misc", "error", "unexpected misc config response")
         return actions, errors, backup_sections
 
+    targets: dict[str, tuple[Any, Any]] = {}
+    if include_conservative:
+        targets.update(SAB_MISC_DEFAULTS_AND_TARGETS)
+    if sab_low_impact:
+        targets.update(SAB_LOW_IMPACT_DEFAULTS_AND_TARGETS)
+
     pending_misc: dict[str, tuple[Any, str]] = {}
     customized: list[str] = []
-    for key, (def_val, target_val) in SAB_MISC_DEFAULTS_AND_TARGETS.items():
+    for key, (def_val, target_val) in targets.items():
         if key not in SAB_MISC_ALLOWLIST:
             continue
         cur = misc.get(key)
@@ -468,7 +648,7 @@ def plan_and_apply_sabnzbd_presets(
         else:
             customized.append(key)
 
-    if preset_lang == "de":
+    if include_conservative and preset_lang == "de":
         cur_lang = str(misc.get("language") or "").strip().lower()
         if cur_lang == "en":
             pending_misc["language"] = (cur_lang, "de")
@@ -476,30 +656,32 @@ def plan_and_apply_sabnzbd_presets(
             customized.append("language")
 
     # Additive-only host_whitelist: append 'sabnzbd' without removing container ID or adding '*'
-    raw_wl = misc.get("host_whitelist")
-    wl_list = [str(x).strip() for x in raw_wl if str(x).strip()] if isinstance(raw_wl, list) else [
-        p.strip() for p in str(raw_wl or "").split(",") if p.strip()
-    ]
-    if "sabnzbd" not in [x.lower() for x in wl_list]:
-        if "*" in wl_list:
-            customized.append("host_whitelist")
-        else:
-            new_wl = [*wl_list, "sabnzbd"]
-            pending_misc["host_whitelist"] = (list(wl_list), ",".join(new_wl))
+    if include_conservative:
+        raw_wl = misc.get("host_whitelist")
+        wl_list = [str(x).strip() for x in raw_wl if str(x).strip()] if isinstance(raw_wl, list) else [
+            p.strip() for p in str(raw_wl or "").split(",") if p.strip()
+        ]
+        if "sabnzbd" not in [x.lower() for x in wl_list]:
+            if "*" in wl_list:
+                customized.append("host_whitelist")
+            else:
+                new_wl = [*wl_list, "sabnzbd"]
+                pending_misc["host_whitelist"] = (list(wl_list), ",".join(new_wl))
 
-    # 3. Ensure movies/tv categories exist (never modifies existing categories)
-    st_c, cat_obj, err_c = _sab_get({"mode": "get_config", "section": "categories"})
-    existing_cats: set[str] = set()
-    if err_c is not None or st_c != 200 or not isinstance(cat_obj, dict):
-        msg = sanitize_text(err_c or f"HTTP {st_c}")
-        errors.append(f"sabnzbd: failed reading categories ({msg})")
-        _rec("categories", "error", msg)
-        missing_cats: list[str] = []
-    else:
-        cat_rows = cat_obj.get("config", {}).get("categories", [])
-        if isinstance(cat_rows, list):
-            existing_cats = {str(r.get("name") or "").strip().lower() for r in cat_rows if isinstance(r, dict)}
-        missing_cats = [c for c in (movies_category, tv_category) if c and c.strip().lower() not in existing_cats]
+    # 3. Ensure movies/tv categories exist (conservative mode only; never modifies existing categories)
+    missing_cats: list[str] = []
+    if include_conservative:
+        st_c, cat_obj, err_c = _sab_get({"mode": "get_config", "section": "categories"})
+        existing_cats: set[str] = set()
+        if err_c is not None or st_c != 200 or not isinstance(cat_obj, dict):
+            msg = sanitize_text(err_c or f"HTTP {st_c}")
+            errors.append(f"sabnzbd: failed reading categories ({msg})")
+            _rec("categories", "error", msg)
+        else:
+            cat_rows = cat_obj.get("config", {}).get("categories", [])
+            if isinstance(cat_rows, list):
+                existing_cats = {str(r.get("name") or "").strip().lower() for r in cat_rows if isinstance(r, dict)}
+            missing_cats = [c for c in (movies_category, tv_category) if c and c.strip().lower() not in existing_cats]
 
     if not pending_misc:
         if customized:
@@ -510,11 +692,12 @@ def plan_and_apply_sabnzbd_presets(
         for k in sorted(pending_misc):
             _rec(f"misc.{k}", "planned")
 
-    if not missing_cats and not any(a["target"] == "categories" and a["status"] == "error" for a in actions):
-        _rec("categories", "exists")
-    elif missing_cats and not apply:
-        for c in missing_cats:
-            _rec(f"category.{c}", "planned")
+    if include_conservative:
+        if not missing_cats and not any(a["target"] == "categories" and a["status"] == "error" for a in actions):
+            _rec("categories", "exists")
+        elif missing_cats and not apply:
+            for c in missing_cats:
+                _rec(f"category.{c}", "planned")
 
     if not apply or (not pending_misc and not missing_cats):
         return actions, errors, backup_sections
@@ -544,6 +727,7 @@ def plan_and_apply_sabnzbd_presets(
                 _rec(f"category.{c}", "error", msg)
             return actions, errors, {}
 
+    updated_misc_keys: dict[str, str] = {}
     for key in sorted(pending_misc):
         if key not in SAB_MISC_ALLOWLIST:
             continue
@@ -555,7 +739,35 @@ def plan_and_apply_sabnzbd_presets(
             errors.append(f"sabnzbd: failed updating misc.{key} ({msg})")
             _rec(f"misc.{key}", "error", msg)
         else:
-            _rec(f"misc.{key}", "updated")
+            updated_misc_keys[key] = new_val
+
+    # Readback verification for updated SABnzbd misc keys (normalizes bool/int & host_whitelist lists)
+    if updated_misc_keys:
+        st_rb, rb_obj, err_rb = _sab_get({"mode": "get_config", "section": "misc"})
+        rb_misc = rb_obj.get("config", {}).get("misc", {}) if (err_rb is None and st_rb == 200 and isinstance(rb_obj, dict)) else None
+        if not isinstance(rb_misc, dict):
+            msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+            errors.append(f"sabnzbd: {msg}")
+            for key in sorted(updated_misc_keys):
+                _rec(f"misc.{key}", "error", msg)
+        else:
+            for key in sorted(updated_misc_keys):
+                exp = updated_misc_keys[key]
+                cur_rb = rb_misc.get(key)
+                if key == "host_whitelist":
+                    rb_items = [str(x).strip().lower() for x in cur_rb] if isinstance(cur_rb, list) else [
+                        p.strip().lower() for p in str(cur_rb or "").split(",") if p.strip()
+                    ]
+                    exp_items = [p.strip().lower() for p in exp.split(",") if p.strip()]
+                    matched = rb_items == exp_items
+                else:
+                    matched = _sab_val_matches(cur_rb, exp)
+                if matched:
+                    _rec(f"misc.{key}", "updated")
+                else:
+                    msg = f"readback mismatch for misc.{key}"
+                    errors.append(f"sabnzbd: {msg}")
+                    _rec(f"misc.{key}", "error", msg)
 
     for cat in missing_cats:
         st_sc, res_sc, err_sc = _sab_get({"mode": "set_config", "section": "categories", "name": cat, "dir": cat, "priority": -100})

@@ -530,6 +530,11 @@ def compute_bootstrap_plan_sha256(
     discover_keys: bool = False,
     preset_profile: str = "none",
     preset_lang: str = "en",
+    jellyfin_id_naming: bool = False,
+    delay_minutes: int = 0,
+    arr_auto_unmonitor: bool = False,
+    arr_delete_empty_folders: bool = False,
+    sab_low_impact: bool = False,
 ) -> str:
     """Compute canonical SHA-256 binding previewed bootstrap actions, scope, and service state."""
     canonical = {
@@ -537,6 +542,11 @@ def compute_bootstrap_plan_sha256(
         "discover_keys": bool(discover_keys),
         "preset_profile": str(preset_profile or "none"),
         "preset_lang": str(preset_lang or "en"),
+        "jellyfin_id_naming": bool(jellyfin_id_naming),
+        "delay_minutes": int(delay_minutes),
+        "arr_auto_unmonitor": bool(arr_auto_unmonitor),
+        "arr_delete_empty_folders": bool(arr_delete_empty_folders),
+        "sab_low_impact": bool(sab_low_impact),
         "configured_services": list(report.get("configured_services") or []),
         "discovered_key_names": list(report.get("discovered_key_names") or []),
         "actions": [
@@ -1129,9 +1139,30 @@ def run_bootstrap(
     preset_lang: str = "en",
     preset_backup_file: Path | None = None,
     enable_jellyfin_realtime_monitor: bool = False,
+    jellyfin_id_naming: bool = False,
+    delay_minutes: int = 0,
+    arr_auto_unmonitor: bool = False,
+    arr_delete_empty_folders: bool = False,
+    sab_low_impact: bool = False,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
     clean_preset, clean_preset_lang = bp.validate_preset_options(preset_profile, preset_lang)
+    extras = bp.validate_preset_extras(
+        jellyfin_id_naming=jellyfin_id_naming,
+        delay_minutes=delay_minutes,
+        arr_auto_unmonitor=arr_auto_unmonitor,
+        arr_delete_empty_folders=arr_delete_empty_folders,
+        sab_low_impact=sab_low_impact,
+    )
+    include_conservative = clean_preset == "conservative"
+    want_sab_presets = include_conservative or extras["sab_low_impact"]
+    want_arr_presets = (
+        include_conservative
+        or extras["jellyfin_id_naming"]
+        or extras["delay_minutes"] > 0
+        or extras["arr_auto_unmonitor"]
+        or extras["arr_delete_empty_folders"]
+    )
     client = http_client or HttpClient(user_agent="mediaserver-bootstrap/2.0")
     tag_list = tags if tags is not None else ["keep", "favorite", "protected"]
     selected_services = _selected_services_from_profiles(profiles)
@@ -1260,7 +1291,7 @@ def run_bootstrap(
     #    Zero Usenet servers; additive host_whitelist ('sabnzbd') and missing categories must precede
     #    Radarr/Sonarr POST /api/v3/downloadclient on fresh stacks.
     sab_prereq_error = ""
-    if clean_preset != "none" and _svc_enabled("sabnzbd"):
+    if want_sab_presets and _svc_enabled("sabnzbd"):
         sab_explicit = bool(sab_key or (not force_internal_urls and _val("SABNZBD_URL")) or (profiles is not None and "usenet" in profiles))
         if sab_explicit:
             if not sab_key:
@@ -1279,7 +1310,7 @@ def run_bootstrap(
                     s_url = _validate_service_url(raw_s_url, use_loopback=use_loopback, label="sabnzbd")
                 except ValueError as exc:
                     errors.append(str(exc))
-                    if apply:
+                    if apply and include_conservative:
                         sab_prereq_error = "invalid SABnzbd URL"
                 else:
                     if "sabnzbd" not in configured:
@@ -1295,12 +1326,14 @@ def run_bootstrap(
                             client=client,
                             timeout=timeout_val,
                             backup_file=preset_backup_file if apply else None,
+                            include_conservative=include_conservative,
+                            sab_low_impact=extras["sab_low_impact"],
                         )
                         actions.extend(sa)
                         errors.extend(se)
                         if s_bk and preset_backup_file is not None:
                             preset_backup_saved = True
-                        if apply and se:
+                        if apply and include_conservative and se:
                             prereq_targets = {
                                 "version_check",
                                 "misc",
@@ -1314,7 +1347,7 @@ def run_bootstrap(
                     except Exception as exc:
                         err_name = type(exc).__name__
                         errors.append(f"sabnzbd: {err_name}")
-                        if apply:
+                        if apply and include_conservative:
                             sab_prereq_error = f"SABnzbd preset exception ({err_name})"
 
     # 2. Radarr & Sonarr (existing v1 contract preserved)
@@ -1364,7 +1397,7 @@ def run_bootstrap(
             )
             actions.extend(a)
             errors.extend(e)
-            if clean_preset != "none":
+            if want_arr_presets:
                 pa, pe, p_bk = bp.plan_and_apply_arr_presets(
                     app=app,
                     base_url=url,
@@ -1374,6 +1407,11 @@ def run_bootstrap(
                     client=client,
                     timeout=timeout_val,
                     backup_file=preset_backup_file if apply else None,
+                    include_conservative=include_conservative,
+                    jellyfin_id_naming=extras["jellyfin_id_naming"],
+                    delay_minutes=extras["delay_minutes"],
+                    arr_auto_unmonitor=extras["arr_auto_unmonitor"],
+                    arr_delete_empty_folders=extras["arr_delete_empty_folders"],
                 )
                 actions.extend(pa)
                 errors.extend(pe)
@@ -1462,6 +1500,11 @@ def run_bootstrap(
         "dry_run": not apply,
         "preset_profile": clean_preset,
         "preset_lang": clean_preset_lang,
+        "jellyfin_id_naming": extras["jellyfin_id_naming"],
+        "delay_minutes": extras["delay_minutes"],
+        "arr_auto_unmonitor": extras["arr_auto_unmonitor"],
+        "arr_delete_empty_folders": extras["arr_delete_empty_folders"],
+        "sab_low_impact": extras["sab_low_impact"],
         "preset_backup_saved": preset_backup_saved,
         "configured_services": configured,
         "discovered_key_names": sorted(discovered_names),
@@ -1505,6 +1548,12 @@ def _localize_note(text: str, lang: str) -> str:
         ("blocked by failed SABnzbd preset prerequisite (", "blockiert wegen fehlgeschlagener SABnzbd-Preset-Voraussetzung ("),
         ("SABnzbd host_whitelist/category/backup prerequisite failed", "SABnzbd-Voraussetzung (host_whitelist/Kategorie/Backup) fehlgeschlagen"),
         ("invalid SABnzbd URL", "ungültige SABnzbd-URL"),
+        ("ambiguous or missing default delay profile", "mehrdeutiges oder fehlendes Standard-Delay-Profil"),
+        ("existing delay profile preserved", "bestehendes Delay-Profil beibehalten"),
+        ("(torrent setting preserved)", "(Torrent-Einstellung unverändert)"),
+        ("readback failed (", "Readback fehlgeschlagen ("),
+        ("readback mismatch on ", "Readback-Abweichung bei "),
+        ("readback mismatch for ", "Readback-Abweichung bei "),
     )
     for src, dst in replacements:
         out = out.replace(src, dst)
@@ -1611,6 +1660,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tags", default="keep,favorite,protected", help="Comma-separated protection tags.")
     parser.add_argument("--preset", choices=("none", "conservative"), default="none", help="Opt-in safe first-run preset profile for Radarr 7.x / Sonarr 4.x / SABnzbd 5.x (default: none).")
     parser.add_argument("--preset-lang", choices=("en", "de"), default="en", help="Locale preference for optional --preset (default: en).")
+    parser.add_argument("--jellyfin-id-naming", action="store_true", help="Opt-in: use Jellyfin ID tags ([imdbid-]/[tvdbid-]) in Radarr/Sonarr naming when untouched.")
+    parser.add_argument("--delay-minutes", type=int, default=0, help="Opt-in: set default Usenet delay profile in minutes (15..1440, e.g. 180; 0 disables; preserves torrent settings verbatim).")
+    parser.add_argument("--arr-auto-unmonitor", action="store_true", help="Opt-in (separate): enable autoUnmonitorPreviouslyDownloaded* on Radarr/Sonarr when still false.")
+    parser.add_argument("--arr-delete-empty-folders", action="store_true", help="Opt-in (separate): enable deleteEmptyFolders on Radarr/Sonarr when still false (empty folders only; no immediate scan/delete).")
+    parser.add_argument("--sab-low-impact", action="store_true", help="Opt-in (separate): apply verified SABnzbd 5.x low-impact/safety misc allowlist (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice, ionice).")
     parser.add_argument("--preset-backup-file", type=Path, default=None, help="Path for 0600 non-secret pre-write preset backup snapshot (default: <env-dir>/runtime/bootstrap-presets-backup.json).")
     parser.add_argument("--enable-jellyfin-realtime-monitor", action="store_true", help="Opt-in with --apply: enable EnableRealtimeMonitor=true on existing Jellyfin movies/tvshows libraries for LOCAL filesystems only (not NFS/SMB; preserves other LibraryOptions).")
     parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
@@ -1674,8 +1728,16 @@ def main(argv: list[str] | None = None) -> int:
 
     env_vals = load_env_file(args.env_file)
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    any_preset_enabled = (
+        args.preset != "none"
+        or bool(args.jellyfin_id_naming)
+        or args.delay_minutes > 0
+        or bool(args.arr_auto_unmonitor)
+        or bool(args.arr_delete_empty_folders)
+        or bool(args.sab_low_impact)
+    )
     backup_path = None
-    if apply_mode and args.preset != "none":
+    if apply_mode and any_preset_enabled:
         backup_path = args.preset_backup_file or (args.env_file.resolve().parent / "runtime" / "bootstrap-presets-backup.json")
     try:
         report = run_bootstrap(
@@ -1697,6 +1759,11 @@ def main(argv: list[str] | None = None) -> int:
             preset_lang=args.preset_lang,
             preset_backup_file=backup_path,
             enable_jellyfin_realtime_monitor=bool(args.enable_jellyfin_realtime_monitor),
+            jellyfin_id_naming=bool(args.jellyfin_id_naming),
+            delay_minutes=args.delay_minutes,
+            arr_auto_unmonitor=bool(args.arr_auto_unmonitor),
+            arr_delete_empty_folders=bool(args.arr_delete_empty_folders),
+            sab_low_impact=bool(args.sab_low_impact),
         )
     except ValueError as exc:
         err = sanitize_text(str(exc))

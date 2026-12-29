@@ -58,6 +58,13 @@ const WEB_UI = {
     bootstrap_preset_lang_lbl: "Preset locale",
     bootstrap_preset_lang_en: "English (keep upstream date/UI defaults)",
     bootstrap_preset_lang_de: "German (DE date/time defaults + SABnzbd UI DE)",
+    bootstrap_extras_heading: "Optional separate fine-tuning (all off by default)",
+    bootstrap_jf_naming_lbl: "Jellyfin ID naming ([imdbid-] / [tvdbid-]) on untouched Radarr/Sonarr naming only",
+    bootstrap_delay_lbl: "Usenet delay profile (minutes, 0 = off, 15–1440)",
+    bootstrap_delay_desc: "E.g. 180 for DE-first waiting. Disables bypass-if-highest only on untouched default profile; preserves torrent setting verbatim.",
+    bootstrap_sab_low_impact_lbl: "SABnzbd 5.x low-impact/safety (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_arr_unmonitor_lbl: "Separate opt-in: autoUnmonitorPreviouslyDownloaded* (prevents re-download after manual/retention deletion)",
+    bootstrap_arr_empty_dirs_lbl: "Separate opt-in: deleteEmptyFolders (empty folders only during Arr scans; no immediate scan/delete)",
     bootstrap_preset_backup_note: "Saved non-secret pre-write preset backup snapshot (mode 0600).",
     preview_bootstrap_btn: "Preview API Links",
     bootstrap_confirm_lbl: "I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)",
@@ -212,6 +219,13 @@ const WEB_UI = {
     bootstrap_preset_lang_lbl: "Preset-Sprache",
     bootstrap_preset_lang_en: "Englisch (Standard-Datums-/UI-Werte behalten)",
     bootstrap_preset_lang_de: "Deutsch (DE-Datum/Uhrzeit + SABnzbd-UI Deutsch)",
+    bootstrap_extras_heading: "Optionale getrennte Feineinstellungen (Standard: alle aus)",
+    bootstrap_jf_naming_lbl: "Jellyfin-ID-Benennung ([imdbid-] / [tvdbid-]) nur bei unverändertem Radarr-/Sonarr-Standard",
+    bootstrap_delay_lbl: "Usenet-Delay-Profil (Minuten, 0 = aus, 15–1440)",
+    bootstrap_delay_desc: "Z. B. 180 für DE-Wartefenster. Deaktiviert Bypass-bei-höchster-Qualität nur im unveränderten Standardprofil; Torrent-Einstellung bleibt unverändert.",
+    bootstrap_sab_low_impact_lbl: "SABnzbd 5.x Low-Impact/Sicherheit (ignore_samples, no_dupes=2 Pause, no_smart_dupes=2 Pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_arr_unmonitor_lbl: "Getrenntes Opt-in: autoUnmonitorPreviouslyDownloaded* (verhindert Nachladen nach manueller/Retention-Löschung)",
+    bootstrap_arr_empty_dirs_lbl: "Getrenntes Opt-in: deleteEmptyFolders (nur leere Ordner bei Arr-Scans; kein sofortiger Scan/Delete)",
     bootstrap_preset_backup_note: "Secret-freier Preset-Backup-Snapshot vor Änderung gespeichert (Modus 0600).",
     preview_bootstrap_btn: "API-Verknüpfungen prüfen (Vorschau)",
     bootstrap_confirm_lbl: "Alle geplanten Verknüpfungen oben geprüft — Anwendung autorisieren (0 Indexer, .env unverändert)",
@@ -538,6 +552,13 @@ function applyStaticLabels() {
   document.getElementById("bootstrap-preset-lang-lbl").textContent = ui("bootstrap_preset_lang_lbl");
   document.getElementById("bootstrap-preset-lang-opt-en").textContent = ui("bootstrap_preset_lang_en");
   document.getElementById("bootstrap-preset-lang-opt-de").textContent = ui("bootstrap_preset_lang_de");
+  document.getElementById("bootstrap-extras-heading").textContent = ui("bootstrap_extras_heading");
+  document.getElementById("bootstrap-jf-naming-lbl").textContent = ui("bootstrap_jf_naming_lbl");
+  document.getElementById("bootstrap-delay-lbl").textContent = ui("bootstrap_delay_lbl");
+  document.getElementById("bootstrap-delay-desc").textContent = ui("bootstrap_delay_desc");
+  document.getElementById("bootstrap-sab-low-impact-lbl").textContent = ui("bootstrap_sab_low_impact_lbl");
+  document.getElementById("bootstrap-arr-unmonitor-lbl").textContent = ui("bootstrap_arr_unmonitor_lbl");
+  document.getElementById("bootstrap-arr-empty-dirs-lbl").textContent = ui("bootstrap_arr_empty_dirs_lbl");
   document.getElementById("preview-bootstrap-btn").textContent = ui("preview_bootstrap_btn");
   document.getElementById("bootstrap-confirm-lbl").textContent = ui("bootstrap_confirm_lbl");
   document.getElementById("execute-bootstrap-btn").textContent = ui("execute_bootstrap_btn");
@@ -1293,6 +1314,20 @@ function bindEvents() {
     resetBootstrapNonce();
   });
   document.getElementById("bootstrap-preset-lang-select").addEventListener("change", resetBootstrapNonce);
+  for (const elId of ["bootstrap-jf-naming-cb", "bootstrap-delay-input", "bootstrap-sab-low-impact-cb", "bootstrap-arr-unmonitor-cb", "bootstrap-arr-empty-dirs-cb"]) {
+    document.getElementById(elId).addEventListener("change", resetBootstrapNonce);
+  }
+  const readBootstrapExtras = () => {
+    const rawDelay = document.getElementById("bootstrap-delay-input").value.trim();
+    const parsedDelay = rawDelay === "" ? 0 : Number.parseInt(rawDelay, 10);
+    return {
+      jellyfin_id_naming: document.getElementById("bootstrap-jf-naming-cb").checked,
+      delay_minutes: Number.isNaN(parsedDelay) ? 0 : parsedDelay,
+      sab_low_impact: document.getElementById("bootstrap-sab-low-impact-cb").checked,
+      arr_auto_unmonitor: document.getElementById("bootstrap-arr-unmonitor-cb").checked,
+      arr_delete_empty_folders: document.getElementById("bootstrap-arr-empty-dirs-cb").checked,
+    };
+  };
   document.getElementById("preview-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_previewing", async () => {
     resetBootstrapNonce();
     state.bootstrapError = null;
@@ -1303,6 +1338,7 @@ function bindEvents() {
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
         preset_profile: document.getElementById("bootstrap-preset-select").value,
         preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
+        ...readBootstrapExtras(),
         lang: state.lang,
       }),
     });
@@ -1332,6 +1368,7 @@ function bindEvents() {
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
         preset_profile: document.getElementById("bootstrap-preset-select").value,
         preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
+        ...readBootstrapExtras(),
         nonce: state.bootstrapNonce,
         plan_sha256: state.bootstrapPlanSha,
         confirm_bootstrap: document.getElementById("bootstrap-confirm-cb").checked,
@@ -1370,6 +1407,11 @@ function bindEvents() {
     document.getElementById("bootstrap-preset-select").value = "none";
     document.getElementById("bootstrap-preset-lang-select").value = "en";
     document.getElementById("bootstrap-preset-lang-wrap").classList.add("hidden");
+    document.getElementById("bootstrap-jf-naming-cb").checked = false;
+    document.getElementById("bootstrap-delay-input").value = "0";
+    document.getElementById("bootstrap-sab-low-impact-cb").checked = false;
+    document.getElementById("bootstrap-arr-unmonitor-cb").checked = false;
+    document.getElementById("bootstrap-arr-empty-dirs-cb").checked = false;
     document.getElementById("bootstrap-result").classList.add("hidden");
     document.getElementById("bootstrap-warnings").classList.add("hidden");
     document.getElementById("bootstrap-summary").classList.add("hidden");

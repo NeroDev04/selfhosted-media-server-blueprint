@@ -650,6 +650,8 @@ class BootstrapPresetTests(unittest.TestCase):
                 "arr_auto_unmonitor": False,
                 "arr_delete_empty_folders": False,
                 "sab_low_impact": True,
+                "sab_allow_internal_host": False,
+                "bazarr_link": False,
             },
         )
         for bad_delay in (True, False, -1, 14, 1441, "180"):
@@ -723,6 +725,8 @@ class BootstrapPresetTests(unittest.TestCase):
                 sab_low_impact=True,
             )
             self.assertNotEqual(sha_plain, sha_b)
+            # Pre-seed exact internal host so Block B preset=none test isolates Block B flags from bp82r guard
+            fake.sab_misc["host_whitelist"].append("sabnzbd")
 
             rep1 = bootstrap_stack.run_bootstrap(
                 self.env,
@@ -761,7 +765,7 @@ class BootstrapPresetTests(unittest.TestCase):
             self.assertEqual(fake.sab_misc["nice"], "-n 19")
             self.assertEqual(fake.sab_misc["ionice"], "-c3")
             # Standalone sab_low_impact must NOT alter host_whitelist or categories
-            self.assertEqual(fake.sab_misc["host_whitelist"], ["abc123def456"])
+            self.assertEqual(fake.sab_misc["host_whitelist"], ["abc123def456", "sabnzbd"])
             self.assertNotIn("tv", [c["name"] for c in fake.sab_cats])
 
             # Second apply MUST be idempotent (0 extra mutations)
@@ -828,6 +832,259 @@ class BootstrapPresetTests(unittest.TestCase):
             )
             self.assertFalse(rep_rb["ok"])
             self.assertTrue(any("readback mismatch on usenetDelay" in e for e in rep_rb["errors"]), rep_rb["errors"])
+
+    def test_block_c_sab_host_whitelist_guard_and_opt_in(self) -> None:
+        # 1. preset=none + fresh SAB without 'sabnzbd' blocks cleanly without blind POST /downloadclient
+        fake_blk = _FakeHttpClient()
+        fake_blk.require_sab_whitelist_for_client = True
+        dry = bootstrap_stack.run_bootstrap(
+            self.env,
+            apply=False,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake_blk,
+            profiles={"media-management", "usenet"},
+            preset_profile="none",
+        )
+        self.assertTrue(dry["ok"], dry)
+        dl_dry = [a for a in dry["actions"] if a["kind"] == "download_client"]
+        self.assertEqual({a["status"] for a in dl_dry}, {"skipped"})
+        self.assertTrue(any("host_whitelist" in s for s in dry["next_steps"]))
+        self.assertEqual(fake_blk.mutations(), [])
+
+        app_blk = bootstrap_stack.run_bootstrap(
+            self.env,
+            apply=True,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake_blk,
+            profiles={"media-management", "usenet"},
+            preset_profile="none",
+        )
+        self.assertFalse(app_blk["ok"])
+        dl_app = [a for a in app_blk["actions"] if a["kind"] == "download_client"]
+        self.assertEqual({a["status"] for a in dl_app}, {"error"})
+        self.assertFalse(any(p.endswith("/downloadclient") for _m, p, _b in fake_blk.mutations()))
+        self.assertNotIn("sabnzbd", [str(x).lower() for x in fake_blk.sab_misc["host_whitelist"]])
+
+        # 2. preset=none + sab_allow_internal_host=True adds 'sabnzbd' additively, keeps container ID, 0600 backup, idempotent
+        fake_ok = _FakeHttpClient()
+        fake_ok.require_sab_whitelist_for_client = True
+        init_cats = list(fake_ok.sab_cats)
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk-sab-wl.json"
+            rep1 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake_ok,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                sab_allow_internal_host=True,
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep1["ok"], rep1)
+            self.assertTrue(rep1["preset_backup_saved"])
+            self.assertEqual(stat.S_IMODE(bk.stat().st_mode), 0o600)
+            self.assertEqual(fake_ok.sab_misc["host_whitelist"], ["abc123def456", "sabnzbd"])
+            self.assertNotIn("*", fake_ok.sab_misc["host_whitelist"])
+            # Other conservative settings and categories must remain untouched!
+            self.assertEqual(fake_ok.sab_misc["auto_browser"], 1)
+            self.assertEqual(fake_ok.sab_cats, init_cats)
+            mut_cnt = len(fake_ok.mutations())
+            rep2 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake_ok,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                sab_allow_internal_host=True,
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep2["ok"], rep2)
+            self.assertEqual(len(fake_ok.mutations()), mut_cnt)
+
+        # 3. Existing wildcard '*' is preserved (never rewritten) and triggers advisory warning
+        fake_wc = _FakeHttpClient()
+        fake_wc.sab_misc["host_whitelist"] = ["*"]
+        rep_wc = bootstrap_stack.run_bootstrap(
+            self.env,
+            apply=False,
+            use_loopback=True,
+            use_os_env=False,
+            http_client=fake_wc,
+            profiles={"media-management", "usenet"},
+            preset_profile="none",
+        )
+        self.assertTrue(rep_wc["ok"])
+        self.assertTrue(any("'*'" in w for w in rep_wc["warnings"]))
+        self.assertEqual(fake_wc.sab_misc["host_whitelist"], ["*"])
+
+        # 4. Bool validation rejects non-bools for new Block C flags
+        for field in ("sab_allow_internal_host", "bazarr_link"):
+            with self.assertRaises(ValueError):
+                bp.validate_preset_extras(**{field: 1})
+
+    def test_block_c_bazarr_opt_in_links_backup_readback_and_idempotency(self) -> None:
+        class _FakeBazarrClient:
+            def __init__(self, *, version: str = "1.6.3", custom_radarr: bool = False, bad_readback: bool = False) -> None:
+                self.version = version
+                self.bad_readback = bad_readback
+                self.posts: list[dict[str, str]] = []
+                self.settings: dict[str, object] = {
+                    "general": {"use_radarr": custom_radarr, "use_sonarr": False},
+                    "radarr": {
+                        "ip": "custom-radarr" if custom_radarr else "127.0.0.1",
+                        "port": 17878 if custom_radarr else 7878,
+                        "base_url": "/radarr" if custom_radarr else "/",
+                        "ssl": False,
+                        "apikey": "customkey123456" if custom_radarr else "",
+                    },
+                    "sonarr": {"ip": "127.0.0.1", "port": 8989, "base_url": "/", "ssl": False, "apikey": ""},
+                }
+
+            def request(self, method: str, url: str, headers=None, data=None, *, form_data=None, **_kw):
+                if method == "GET" and url.endswith("/api/system/status"):
+                    return 200, {"data": {"bazarr_version": self.version}}, None
+                if method == "GET" and url.endswith("/api/system/settings"):
+                    return 200, json.loads(json.dumps(self.settings)), None
+                if method == "POST" and url.endswith("/api/system/settings"):
+                    assert form_data is not None and data is None
+                    self.posts.append(dict(form_data))
+                    gen = self.settings["general"]
+                    for app in ("radarr", "sonarr"):
+                        if f"settings-general-use_{app}" in form_data:
+                            gen[f"use_{app}"] = form_data[f"settings-general-use_{app}"] == "true"
+                            sec = self.settings[app]
+                            sec["ip"] = "wrong-host" if self.bad_readback else form_data[f"settings-{app}-ip"]
+                            sec["port"] = int(form_data[f"settings-{app}-port"])
+                            # Match Bazarr v1.6.3 live normalization: '/' -> ''
+                            sec["base_url"] = "" if form_data[f"settings-{app}-base_url"] == "/" else form_data[f"settings-{app}-base_url"]
+                            sec["ssl"] = form_data[f"settings-{app}-ssl"] == "true"
+                            sec["apikey"] = form_data[f"settings-{app}-apikey"]
+                    return 204, None, None
+                return 404, None, f"HTTP 404 for {url}"
+
+        rk = "radarr_secret_baz_test_123456"
+        sk = "sonarr_secret_baz_test_123456"
+        bk_key = "bazarr_secret_baz_test_123456"
+        # Default off: 0 requests to Bazarr
+        fc_off = _FakeBazarrClient()
+        a_off, e_off, b_off = bp.plan_and_apply_bazarr_links(
+            base_url="http://127.0.0.1:6767", api_key=bk_key, targets=[], apply=False, client=fc_off, timeout=5.0, backup_file=None
+        )
+        self.assertEqual((a_off, e_off, b_off), ([], [], {}))
+        self.assertEqual(fc_off.posts, [])
+
+        # Dry-run plans both links with 0 POSTs and 0 backup file
+        fc = _FakeBazarrClient()
+        with tempfile.TemporaryDirectory() as td:
+            bk_file = Path(td) / "baz-bk.json"
+            da, de, _db = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767",
+                api_key=bk_key,
+                targets=[("radarr", "http://radarr:7878", rk), ("sonarr", "http://sonarr:8989", sk)],
+                apply=False,
+                client=fc,
+                timeout=5.0,
+                backup_file=None,
+            )
+            self.assertEqual(de, [])
+            self.assertEqual([a["status"] for a in da], ["planned", "planned"])
+            self.assertEqual(fc.posts, [])
+            self.assertFalse(bk_file.exists())
+
+            # Apply saves non-secret 0600 backup, posts form data, verifies normalized readback, leaks zero secrets
+            aa, ae, ab = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767",
+                api_key=bk_key,
+                targets=[("radarr", "http://radarr:7878", rk), ("sonarr", "http://sonarr:8989", sk)],
+                apply=True,
+                client=fc,
+                timeout=5.0,
+                backup_file=bk_file,
+            )
+            self.assertEqual(ae, [])
+            self.assertEqual([a["status"] for a in aa], ["updated", "updated"])
+            self.assertTrue(ab)
+            self.assertEqual(stat.S_IMODE(bk_file.stat().st_mode), 0o600)
+            bk_txt = bk_file.read_text(encoding="utf-8")
+            for sec in (rk, sk, bk_key):
+                self.assertNotIn(sec, bk_txt)
+                self.assertNotIn(sec, json.dumps(aa))
+            self.assertEqual(len(fc.posts), 1)
+
+            # Second apply is idempotent (0 new POSTs)
+            ia, ie, _ib = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767",
+                api_key=bk_key,
+                targets=[("radarr", "http://radarr:7878", rk), ("sonarr", "http://sonarr:8989", sk)],
+                apply=True,
+                client=fc,
+                timeout=5.0,
+                backup_file=bk_file,
+            )
+            self.assertEqual(ie, [])
+            self.assertEqual([a["status"] for a in ia], ["exists", "exists"])
+            self.assertEqual(len(fc.posts), 1)
+
+            # Custom Radarr preserved, wrong major version skipped, readback mismatch fails closed
+            fc_cust = _FakeBazarrClient(custom_radarr=True)
+            ca, ce, _ = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767",
+                api_key=bk_key,
+                targets=[("radarr", "http://radarr:7878", rk), ("sonarr", "http://sonarr:8989", sk)],
+                apply=True,
+                client=fc_cust,
+                timeout=5.0,
+                backup_file=bk_file,
+            )
+            self.assertEqual(ce, [])
+            self.assertEqual({a["target"]: a["status"] for a in ca}, {"Radarr": "skipped_customized", "Sonarr": "updated"})
+            self.assertEqual(fc_cust.settings["radarr"]["ip"], "custom-radarr")
+
+            fc_ver = _FakeBazarrClient(version="2.0.0")
+            va, ve, _ = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767", api_key=bk_key, targets=[("radarr", "http://radarr:7878", rk)],
+                apply=True, client=fc_ver, timeout=5.0, backup_file=bk_file,
+            )
+            self.assertEqual(ve, [])
+            self.assertEqual(va[0]["status"], "skipped_unsupported_version")
+            self.assertEqual(fc_ver.posts, [])
+
+            fc_bad = _FakeBazarrClient(bad_readback=True)
+            ba_res, be_res, _ = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767", api_key=bk_key, targets=[("radarr", "http://radarr:7878", rk)],
+                apply=True, client=fc_bad, timeout=5.0, backup_file=bk_file,
+            )
+            self.assertTrue(be_res and any("readback mismatch" in e for e in be_res))
+            self.assertEqual(ba_res[0]["status"], "error")
+
+            # Symlinked backup path fails closed with 0 POSTs
+            fc_sym = _FakeBazarrClient()
+            sym_bk = Path(td) / "sym-bk.json"
+            sym_target = Path(td) / "real.json"
+            sym_target.write_text("{}", encoding="utf-8")
+            os.symlink(sym_target, sym_bk)
+            sa_res, se_res, _ = bp.plan_and_apply_bazarr_links(
+                base_url="http://127.0.0.1:6767", api_key=bk_key, targets=[("radarr", "http://radarr:7878", rk)],
+                apply=True, client=fc_sym, timeout=5.0, backup_file=sym_bk,
+            )
+            self.assertTrue(se_res)
+            self.assertEqual(sa_res[0]["status"], "error")
+            self.assertEqual(fc_sym.posts, [])
+
+        # Plan hash binds both new Block C flags
+        base_rep = {"configured_services": [], "discovered_key_names": [], "actions": [], "warnings": [], "errors": [], "next_steps": []}
+        h0 = bootstrap_stack.compute_bootstrap_plan_sha256(base_rep)
+        h_wl = bootstrap_stack.compute_bootstrap_plan_sha256(base_rep, sab_allow_internal_host=True)
+        h_bz = bootstrap_stack.compute_bootstrap_plan_sha256(base_rep, bazarr_link=True)
+        self.assertNotEqual(h0, h_wl)
+        self.assertNotEqual(h0, h_bz)
+        self.assertNotEqual(h_wl, h_bz)
 
 
 if __name__ == "__main__":

@@ -916,7 +916,8 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     self.assertGreaterEqual(mk["summary"]["missing_key"], 3)
                     self.assertEqual(rad_state["gets"], [])
                     self.assertIn("Seerr erfordert zuerst", raw_mk.decode("utf-8"))
-                    self.assertIn("Bazarr-API-Verdrahtung", raw_mk.decode("utf-8"))
+                    self.assertIn("Bazarr bleibt standardmäßig manuell", raw_mk.decode("utf-8"))
+                    self.assertIn("SERVICE_SETUP.de.md", raw_mk.decode("utf-8"))
 
                     # Redirect endpoint rejected with redirect_blocked hint & zero key leak
                     env_file.write_text(base_env.replace(f"RADARR_PORT={rad_port}", f"RADARR_PORT={redir_port}"), encoding="utf-8")
@@ -1092,31 +1093,39 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     self.assertFalse(pp_obj["preset_backup_saved"])
                     self.assertFalse((state_file.parent / "bootstrap-presets-backup.json").exists())
 
-                    # Block B extra preset validation (reject bool-as-int, out-of-range delay, non-bool flags -> 400)
+                    # Block B/C extra preset validation (reject bool-as-int, out-of-range delay, non-bool flags -> 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": True}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 10}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 1500}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_low_impact": "yes"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_allow_internal_host": 1}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "bazarr_link": "true"}, sess_a)[0], 400)
 
-                    # Nonce issued for delay_minutes=0 MUST be rejected when apply flips delay_minutes=180 (409 drift)
+                    # Nonce issued for delay_minutes=0 MUST be rejected when apply flips delay_minutes=180 or bazarr_link/sab_allow_internal_host (409 drift)
                     prev_no_delay = json.loads(
                         self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none", "delay_minutes": 0}, sess_a)[2]
                     )
-                    st_ddrift, _, raw_ddrift = self._req(
-                        p_port,
-                        "POST",
-                        "/api/bootstrap/apply",
-                        {
-                            "config": cfg_both,
-                            "preset_profile": "none",
-                            "delay_minutes": 180,
-                            "nonce": prev_no_delay["nonce"],
-                            "plan_sha256": prev_no_delay["plan_sha256"],
-                            "confirm_bootstrap": True,
-                        },
-                        sess_a,
-                    )
-                    self.assertEqual(st_ddrift, 409, raw_ddrift)
+                    for drifted in (
+                        {"delay_minutes": 180},
+                        {"sab_allow_internal_host": True},
+                        {"bazarr_link": True},
+                    ):
+                        st_ddrift, _, raw_ddrift = self._req(
+                            p_port,
+                            "POST",
+                            "/api/bootstrap/apply",
+                            {
+                                "config": cfg_both,
+                                "preset_profile": "none",
+                                "delay_minutes": 0,
+                                **drifted,
+                                "nonce": prev_no_delay["nonce"],
+                                "plan_sha256": prev_no_delay["plan_sha256"],
+                                "confirm_bootstrap": True,
+                            },
+                            sess_a,
+                        )
+                        self.assertEqual(st_ddrift, 409, (drifted, raw_ddrift))
                 finally:
                     p_srv.shutdown()
                     p_srv.server_close()

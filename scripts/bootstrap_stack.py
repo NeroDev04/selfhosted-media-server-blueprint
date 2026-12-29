@@ -64,6 +64,7 @@ DEFAULT_SERVICE_PORTS: dict[str, int] = {
     "sonarr": 8989,
     "prowlarr": 9696,
     "sabnzbd": 8080,
+    "bazarr": 6767,
 }
 PORT_ENV_KEYS: dict[str, str] = {
     "jellyfin": "JELLYFIN_PORT",
@@ -71,6 +72,7 @@ PORT_ENV_KEYS: dict[str, str] = {
     "sonarr": "SONARR_PORT",
     "prowlarr": "PROWLARR_PORT",
     "sabnzbd": "SABNZBD_PORT",
+    "bazarr": "BAZARR_PORT",
 }
 
 HINT_TEXT: dict[str, dict[str, str]] = {
@@ -110,6 +112,7 @@ KEY_FILE_SPECS: dict[str, tuple[str, str, str, str]] = {
     "SONARR_API_KEY": ("sonarr", "config.xml", "xml", "sonarr"),
     "PROWLARR_API_KEY": ("prowlarr", "config.xml", "xml", "prowlarr"),
     "SABNZBD_API_KEY": ("sabnzbd", "sabnzbd.ini", "ini", "sabnzbd"),
+    "BAZARR_API_KEY": ("bazarr/config", "config.yaml", "yaml_auth", "bazarr"),
 }
 
 _MESSAGES: dict[str, dict[str, str]] = {
@@ -129,8 +132,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "aborted": "Aborted. No API changes were made.",
         "err_yes": "Non-interactive --apply requires --yes after reviewing --dry-run output.",
         "err_recovery": "Blocked: installer recovery journal reports incomplete/invalid state. Run `python3 scripts/install.py --doctor` first.",
-        "seerr_manual": "Seerr requires personal owner sign-in via Jellyfin first; complete the Seerr wizard locally and add Radarr/Sonarr there (no automated mutation performed).",
-        "bazarr_manual": "Bazarr API auto-wiring is intentionally left manual (not covered by live CI mutation verification); link Radarr/Sonarr inside Bazarr locally.",
+        "seerr_manual": "Seerr requires personal owner sign-in via Jellyfin first; complete the Seerr wizard locally and add Radarr/Sonarr there (see SERVICE_SETUP.md; no automated mutation performed).",
+        "bazarr_manual": "Bazarr stays manual by default (see SERVICE_SETUP.md for language/score/provider checklist, or opt in via --bazarr-link to wire Radarr/Sonarr only with 0 providers).",
+        "maintainerr_manual": "Maintainerr deletion rules are never auto-created; review forceSeerr, arrAction, and visibleOnHome=false locally (see SERVICE_SETUP.md).",
+        "sab_whitelist_missing": "SABnzbd host_whitelist does not include '{host}'. Add '{host}' under SABnzbd Config -> Special -> host_whitelist (keep host checking ON, never '*'), or opt in via --sab-allow-internal-host / --preset conservative (fresh SABnzbd also needs 'movies'/'tv' categories).",
         "jellyfin_manual": "Jellyfin API key missing: finish Jellyfin's personal first-run wizard and create an API key locally in Dashboard -> API Keys (or pass JELLYFIN_API_KEY in .env).",
         "jellyfin_realtime_note": "One or more Jellyfin movies/tvshows libraries have EnableRealtimeMonitor=false (imports stay hidden until the 12h scan even after Media/Updated 204). Enable it for local drives (or opt in via --enable-jellyfin-realtime-monitor --apply); on NFS/SMB keep manual scan or 12h fallback.",
         "jellyfin_library_missing_note": "Create Jellyfin movies/tvshows libraries in Dashboard -> Libraries with Real-time monitoring enabled for local drives (NFS/SMB: use manual scan or 12h fallback).",
@@ -152,8 +157,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "aborted": "Abgebrochen. Keine API-Änderungen vorgenommen.",
         "err_yes": "Nicht-interaktives --apply erfordert --yes nach Prüfung der --dry-run-Ausgabe.",
         "err_recovery": "Blockiert: Installer-Recovery-Journal meldet unvollständigen/ungültigen Zustand. Zuerst `python3 scripts/install.py --doctor` ausführen.",
-        "seerr_manual": "Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin; Wizard lokal abschließen und Radarr/Sonarr dort eintragen (keine automatische Mutation).",
-        "bazarr_manual": "Bazarr-API-Verdrahtung bleibt bewusst manuell (nicht durch Live-CI-Mutation verifiziert); Radarr/Sonarr lokal in Bazarr verbinden.",
+        "seerr_manual": "Seerr erfordert zuerst eine persönliche Erstanmeldung über Jellyfin; Wizard lokal abschließen und Radarr/Sonarr dort eintragen (siehe SERVICE_SETUP.de.md; keine automatische Mutation).",
+        "bazarr_manual": "Bazarr bleibt standardmäßig manuell (siehe SERVICE_SETUP.de.md für Sprach-/Score-/Provider-Checkliste oder Opt-in --bazarr-link nur für Radarr/Sonarr mit 0 Providern).",
+        "maintainerr_manual": "Maintainerr-Löschregeln werden niemals automatisch angelegt; forceSeerr, arrAction und visibleOnHome=false lokal prüfen (siehe SERVICE_SETUP.de.md).",
+        "sab_whitelist_missing": "SABnzbd host_whitelist enthält '{host}' nicht. '{host}' lokal unter SABnzbd Config -> Special -> host_whitelist ergänzen (Host-Prüfung aktiv lassen, niemals '*') oder Opt-in --sab-allow-internal-host / --preset conservative nutzen (frisches SABnzbd benötigt zusätzlich Kategorien 'movies'/'tv').",
         "jellyfin_manual": "Jellyfin-API-Key fehlt: persönlichen First-Run-Wizard abschließen und API-Key lokal unter Dashboard -> API-Schlüssel anlegen (oder JELLYFIN_API_KEY in .env eintragen).",
         "jellyfin_realtime_note": "Mindestens eine Jellyfin-Film-/Serienbibliothek hat EnableRealtimeMonitor=false (Importe bleiben bis zum 12h-Scan unsichtbar, auch bei Media/Updated 204). Für lokale Laufwerke aktivieren (oder per Opt-in --enable-jellyfin-realtime-monitor --apply); bei NFS/SMB manuellen Scan/12h-Fallback beibehalten.",
         "jellyfin_library_missing_note": "Jellyfin-Film-/Serienbibliotheken unter Dashboard -> Bibliotheken anlegen und für lokale Laufwerke die Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
@@ -269,7 +276,22 @@ def _open_nofollow_regular(config_dir: Path, subdir: str, filename: str, *, max_
             return None, _describe_open_oserror(exc, f"CONFIG_DIR path ({subdir}/{filename})")
 
         try:
-            sub_fd = os.open(subdir, dir_flags, dir_fd=base_fd)
+            walk_fd = base_fd
+            opened_intermediate: list[int] = []
+            try:
+                for seg in Path(subdir).parts:
+                    if seg in ("", "."):
+                        continue
+                    nxt = os.open(seg, dir_flags, dir_fd=walk_fd)
+                    opened_intermediate.append(nxt)
+                    walk_fd = nxt
+                sub_fd = opened_intermediate.pop()
+            finally:
+                for ifd in opened_intermediate:
+                    try:
+                        os.close(ifd)
+                    except OSError:
+                        pass
         except FileNotFoundError:
             return None, ""
         except OSError as exc:
@@ -325,6 +347,9 @@ _PARSE_ERROR_MESSAGES: dict[str, str] = {
     "sab_invalid_encoding": "invalid UTF-8 in sabnzbd.ini",
     "sab_missing_apikey": "missing api_key",
     "sab_invalid_format": "SABnzbd API key format rejected",
+    "bazarr_invalid_encoding": "invalid UTF-8 in config.yaml",
+    "bazarr_missing_apikey": "missing auth.apikey",
+    "bazarr_invalid_format": "Bazarr API key format rejected",
 }
 
 
@@ -364,6 +389,32 @@ def _extract_sab_apikey_code(raw: bytes) -> tuple[str, str]:
     if not VALID_API_KEY_RE.fullmatch(val):
         return "", "sab_invalid_format"
     return val, ""
+
+
+def _extract_bazarr_apikey_code(raw: bytes) -> tuple[str, str]:
+    """Parse auth.apikey from Bazarr config.yaml without PyYAML (top-level auth section only)."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", "bazarr_invalid_encoding"
+    section = ""
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m_sec = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
+        if m_sec:
+            section = m_sec.group(1)
+            continue
+        if section == "auth":
+            m_key = re.match(r"^  apikey:\s*([^\s#]+)\s*(?:#.*)?$", line)
+            if m_key:
+                val = m_key.group(1).strip().strip('"').strip("'")
+                if not val or val in ("''", '""'):
+                    return "", "bazarr_missing_apikey"
+                if not VALID_API_KEY_RE.fullmatch(val):
+                    return "", "bazarr_invalid_format"
+                return val, ""
+    return "", "bazarr_missing_apikey"
 
 
 def _extract_xml_apikey(raw: bytes) -> tuple[str, str]:
@@ -411,7 +462,12 @@ def discover_local_api_keys(
             continue
         if raw is None:
             continue
-        val, err_code = _extract_xml_apikey_code(raw) if kind == "xml" else _extract_sab_apikey_code(raw)
+        if kind == "xml":
+            val, err_code = _extract_xml_apikey_code(raw)
+        elif kind == "yaml_auth":
+            val, err_code = _extract_bazarr_apikey_code(raw)
+        else:
+            val, err_code = _extract_sab_apikey_code(raw)
         if err_code:
             warnings.append(f"{subdir}/{filename}: {_PARSE_ERROR_MESSAGES.get(err_code, 'invalid config format')}")
             continue
@@ -535,6 +591,8 @@ def compute_bootstrap_plan_sha256(
     arr_auto_unmonitor: bool = False,
     arr_delete_empty_folders: bool = False,
     sab_low_impact: bool = False,
+    sab_allow_internal_host: bool = False,
+    bazarr_link: bool = False,
 ) -> str:
     """Compute canonical SHA-256 binding previewed bootstrap actions, scope, and service state."""
     canonical = {
@@ -547,6 +605,8 @@ def compute_bootstrap_plan_sha256(
         "arr_auto_unmonitor": bool(arr_auto_unmonitor),
         "arr_delete_empty_folders": bool(arr_delete_empty_folders),
         "sab_low_impact": bool(sab_low_impact),
+        "sab_allow_internal_host": bool(sab_allow_internal_host),
+        "bazarr_link": bool(bazarr_link),
         "configured_services": list(report.get("configured_services") or []),
         "discovered_key_names": list(report.get("discovered_key_names") or []),
         "actions": [
@@ -690,6 +750,7 @@ def _plan_and_apply_arr(
     client: HttpClient,
     timeout: float = 8.0,
     sab_prereq_error: str = "",
+    sab_host_whitelist_missing: str = "",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -775,6 +836,13 @@ def _plan_and_apply_arr(
             _record("download_client", "SABnzbd", "skipped", "SABNZBD_API_KEY not set")
         elif sab_prereq_error and apply:
             _record("download_client", "SABnzbd", "skipped", f"blocked by failed SABnzbd preset prerequisite ({sab_prereq_error})")
+        elif sab_host_whitelist_missing:
+            msg = _msg("sab_whitelist_missing", "en", host=sab_host_whitelist_missing)
+            if apply:
+                errors.append(f"{app}: {msg}")
+                _record("download_client", "SABnzbd", "error", msg)
+            else:
+                _record("download_client", "SABnzbd", "skipped", msg)
         else:
             host, port, use_ssl = _parse_host_port(sab_url, "sabnzbd", 8080)
             payload = _build_sab_payload(
@@ -1144,6 +1212,8 @@ def run_bootstrap(
     arr_auto_unmonitor: bool = False,
     arr_delete_empty_folders: bool = False,
     sab_low_impact: bool = False,
+    sab_allow_internal_host: bool = False,
+    bazarr_link: bool = False,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
     clean_preset, clean_preset_lang = bp.validate_preset_options(preset_profile, preset_lang)
@@ -1153,9 +1223,11 @@ def run_bootstrap(
         arr_auto_unmonitor=arr_auto_unmonitor,
         arr_delete_empty_folders=arr_delete_empty_folders,
         sab_low_impact=sab_low_impact,
+        sab_allow_internal_host=sab_allow_internal_host,
+        bazarr_link=bazarr_link,
     )
     include_conservative = clean_preset == "conservative"
-    want_sab_presets = include_conservative or extras["sab_low_impact"]
+    want_sab_presets = include_conservative or extras["sab_low_impact"] or extras["sab_allow_internal_host"]
     want_arr_presets = (
         include_conservative
         or extras["jellyfin_id_naming"]
@@ -1207,7 +1279,11 @@ def run_bootstrap(
         if config_dir is None:
             warnings.append("Key discovery requested, but no CONFIG_DIR was provided.")
         else:
-            discover_targets = selected_services if selected_services is not None else {"radarr", "sonarr", "prowlarr", "sabnzbd"}
+            discover_targets = set(selected_services) if selected_services is not None else {"radarr", "sonarr", "prowlarr", "sabnzbd"}
+            if not extras["bazarr_link"]:
+                discover_targets.discard("bazarr")
+            elif selected_services is None or "bazarr" in selected_services:
+                discover_targets.add("bazarr")
             raw_disc, _raw_names, disc_warns = discover_local_api_keys(
                 config_dir,
                 services=discover_targets,
@@ -1237,6 +1313,8 @@ def run_bootstrap(
     preset_backup_saved = False
 
     sab_url = "http://sabnzbd:8080" if force_internal_urls else (_val("SABNZBD_URL") or "http://sabnzbd:8080")
+    sab_host_parsed, _sab_p_parsed, _sab_ssl_parsed = _parse_host_port(sab_url, "sabnzbd", 8080)
+    sab_internal_host = sab_host_parsed.lower() if sab_host_parsed.lower() in INTERNAL_SERVICE_HOSTS else ""
     sab_key = _key("SABNZBD_API_KEY") if _svc_enabled("sabnzbd") else ""
     jf_url = "http://jellyfin:8096" if force_internal_urls else (_val("JELLYFIN_URL") or "http://jellyfin:8096")
     jf_key = _key("JELLYFIN_API_KEY") if _svc_enabled("jellyfin") else ""
@@ -1291,6 +1369,8 @@ def run_bootstrap(
     #    Zero Usenet servers; additive host_whitelist ('sabnzbd') and missing categories must precede
     #    Radarr/Sonarr POST /api/v3/downloadclient on fresh stacks.
     sab_prereq_error = ""
+    sab_host_whitelist_missing = ""
+    want_sab_whitelist_opt = include_conservative or (extras["sab_allow_internal_host"] and bool(sab_internal_host))
     if want_sab_presets and _svc_enabled("sabnzbd"):
         sab_explicit = bool(sab_key or (not force_internal_urls and _val("SABNZBD_URL")) or (profiles is not None and "usenet" in profiles))
         if sab_explicit:
@@ -1310,7 +1390,7 @@ def run_bootstrap(
                     s_url = _validate_service_url(raw_s_url, use_loopback=use_loopback, label="sabnzbd")
                 except ValueError as exc:
                     errors.append(str(exc))
-                    if apply and include_conservative:
+                    if apply and want_sab_whitelist_opt:
                         sab_prereq_error = "invalid SABnzbd URL"
                 else:
                     if "sabnzbd" not in configured:
@@ -1328,12 +1408,14 @@ def run_bootstrap(
                             backup_file=preset_backup_file if apply else None,
                             include_conservative=include_conservative,
                             sab_low_impact=extras["sab_low_impact"],
+                            sab_allow_internal_host=bool(extras["sab_allow_internal_host"] and sab_internal_host),
+                            sab_internal_host=sab_internal_host or "sabnzbd",
                         )
                         actions.extend(sa)
                         errors.extend(se)
                         if s_bk and preset_backup_file is not None:
                             preset_backup_saved = True
-                        if apply and include_conservative and se:
+                        if apply and want_sab_whitelist_opt and se:
                             prereq_targets = {
                                 "version_check",
                                 "misc",
@@ -1347,8 +1429,46 @@ def run_bootstrap(
                     except Exception as exc:
                         err_name = type(exc).__name__
                         errors.append(f"sabnzbd: {err_name}")
-                        if apply and include_conservative:
+                        if apply and want_sab_whitelist_opt:
                             sab_prereq_error = f"SABnzbd preset exception ({err_name})"
+
+    # Read-only bp82r guard: when preset=none and --sab-allow-internal-host is OFF, inspect SABnzbd
+    # host_whitelist before Radarr/Sonarr POST /api/v3/downloadclient (zero mutation, never adds '*').
+    if (
+        not want_sab_whitelist_opt
+        and _svc_enabled("sabnzbd")
+        and sab_key
+        and sab_internal_host
+        and (_svc_enabled("radarr") or _svc_enabled("sonarr"))
+        and (use_loopback or _val("SABNZBD_URL"))
+    ):
+        raw_s_chk_url = _app_url("SABNZBD", "sabnzbd", ports["sabnzbd"], DEFAULT_SERVICE_PORTS["sabnzbd"])
+        try:
+            s_chk_url = _validate_service_url(raw_s_chk_url, use_loopback=use_loopback, label="sabnzbd")
+        except ValueError:
+            s_chk_url = ""
+        if s_chk_url:
+            q_chk = urllib.parse.urlencode({"mode": "get_config", "section": "misc", "output": "json", "apikey": sab_key})
+            st_chk, obj_chk, err_chk = client.request(
+                "GET",
+                f"{s_chk_url}/api?{q_chk}",
+                timeout=timeout_val,
+                service="sabnzbd",
+                max_retries=0,
+                allow_redirects=False,
+                disable_proxy=True,
+            )
+            misc_chk = obj_chk.get("config", {}).get("misc", {}) if (err_chk is None and st_chk == 200 and isinstance(obj_chk, dict)) else None
+            if isinstance(misc_chk, dict) and "host_whitelist" in misc_chk:
+                raw_wl = misc_chk.get("host_whitelist")
+                wl_items = [str(x).strip().lower() for x in raw_wl if str(x).strip()] if isinstance(raw_wl, list) else [
+                    p.strip().lower() for p in str(raw_wl or "").split(",") if p.strip()
+                ]
+                if "*" in wl_items:
+                    warnings.append("SABnzbd host_whitelist currently contains '*' (preserved; consider restricting to exact internal hostnames).")
+                elif sab_internal_host not in wl_items:
+                    sab_host_whitelist_missing = sab_internal_host
+                    next_steps.append(_msg("sab_whitelist_missing", "en", host=sab_internal_host))
 
     # 2. Radarr & Sonarr (existing v1 contract preserved)
     radarr_key = _key("RADARR_API_KEY") if _svc_enabled("radarr") else ""
@@ -1394,6 +1514,7 @@ def run_bootstrap(
                 client=client,
                 timeout=timeout_val,
                 sab_prereq_error=sab_prereq_error,
+                sab_host_whitelist_missing=sab_host_whitelist_missing,
             )
             actions.extend(a)
             errors.extend(e)
@@ -1464,7 +1585,7 @@ def run_bootstrap(
                     except Exception as exc:
                         errors.append(f"prowlarr: {type(exc).__name__}")
 
-    # 3. Seerr & Bazarr — honest manual steps only (zero unverified mutations!)
+    # 4. Seerr & Maintainerr stay guided manual steps; Bazarr wires Radarr/Sonarr ONLY when opted in
     if profiles is not None and "requests" in profiles:
         actions.append(
             {
@@ -1476,7 +1597,60 @@ def run_bootstrap(
             }
         )
         next_steps.append(_msg("seerr_manual", "en"))
-    if profiles is not None and "media-management" in profiles:
+    if profiles is not None and "retention" in profiles:
+        actions.append(
+            {
+                "service": "maintainerr",
+                "kind": "integration",
+                "target": "maintainerr",
+                "status": "manual_step_required",
+                "detail": _msg("maintainerr_manual", "en"),
+            }
+        )
+        next_steps.append(_msg("maintainerr_manual", "en"))
+    if extras["bazarr_link"] and _svc_enabled("bazarr"):
+        bazarr_key = _key("BAZARR_API_KEY")
+        if not bazarr_key:
+            actions.append(
+                {
+                    "service": "bazarr",
+                    "kind": "integration",
+                    "target": "bazarr",
+                    "status": "skipped",
+                    "detail": "BAZARR_API_KEY not set",
+                }
+            )
+        else:
+            raw_b_url = _app_url("BAZARR", "bazarr", ports["bazarr"], DEFAULT_SERVICE_PORTS["bazarr"])
+            try:
+                b_url = _validate_service_url(raw_b_url, use_loopback=use_loopback, label="bazarr")
+            except ValueError as exc:
+                errors.append(str(exc))
+            else:
+                b_targets: list[tuple[str, str, str]] = []
+                if _svc_enabled("radarr"):
+                    b_targets.append(("radarr", "http://radarr:7878", radarr_key))
+                if _svc_enabled("sonarr"):
+                    b_targets.append(("sonarr", "http://sonarr:8989", sonarr_key))
+                if b_targets:
+                    configured.append("bazarr")
+                    try:
+                        ba, be, b_bk = bp.plan_and_apply_bazarr_links(
+                            base_url=b_url,
+                            api_key=bazarr_key,
+                            targets=b_targets,
+                            apply=apply,
+                            client=client,
+                            timeout=timeout_val,
+                            backup_file=preset_backup_file if apply else None,
+                        )
+                        actions.extend(ba)
+                        errors.extend(be)
+                        if b_bk and preset_backup_file is not None:
+                            preset_backup_saved = True
+                    except Exception as exc:
+                        errors.append(f"bazarr: {type(exc).__name__}")
+    elif profiles is not None and "media-management" in profiles:
         actions.append(
             {
                 "service": "bazarr",
@@ -1505,6 +1679,8 @@ def run_bootstrap(
         "arr_auto_unmonitor": extras["arr_auto_unmonitor"],
         "arr_delete_empty_folders": extras["arr_delete_empty_folders"],
         "sab_low_impact": extras["sab_low_impact"],
+        "sab_allow_internal_host": extras["sab_allow_internal_host"],
+        "bazarr_link": extras["bazarr_link"],
         "preset_backup_saved": preset_backup_saved,
         "configured_services": configured,
         "discovered_key_names": sorted(discovered_names),
@@ -1520,10 +1696,20 @@ def run_bootstrap(
 def _localize_note(text: str, lang: str) -> str:
     if lang != "de" or not text:
         return text
-    for key in ("seerr_manual", "bazarr_manual", "jellyfin_manual", "jellyfin_realtime_note", "jellyfin_library_missing_note", "prowlarr_indexers_note"):
+    for key in ("seerr_manual", "bazarr_manual", "maintainerr_manual", "jellyfin_manual", "jellyfin_realtime_note", "jellyfin_library_missing_note", "prowlarr_indexers_note"):
         if text == _MESSAGES["en"][key]:
             return _MESSAGES["de"][key]
     out = text
+    out = re.sub(
+        r"^SABnzbd host_whitelist does not include '([^']+)'\. Add '\1' under SABnzbd Config -> Special -> host_whitelist \(keep host checking ON, never '\*'\), or opt in via --sab-allow-internal-host / --preset conservative \(fresh SABnzbd also needs 'movies'/'tv' categories\)\.$",
+        r"SABnzbd host_whitelist enthält '\1' nicht. '\1' lokal unter SABnzbd Config -> Special -> host_whitelist ergänzen (Host-Prüfung aktiv lassen, niemals '*') oder Opt-in --sab-allow-internal-host / --preset conservative nutzen (frisches SABnzbd benötigt zusätzlich Kategorien 'movies'/'tv').",
+        out,
+    )
+    out = out.replace(
+        "SABnzbd host_whitelist currently contains '*' (preserved; consider restricting to exact internal hostnames).",
+        "SABnzbd host_whitelist enthält derzeit '*' (beibehalten; idealerweise auf exakte interne Hostnamen einschränken).",
+    )
+    out = out.replace("(0 subtitle providers)", "(0 Untertitel-Provider)")
     # Deterministic German translations for safe structured HTTP errors & discovery warnings
     replacements = (
         ("EnableRealtimeMonitor=false (local drives: enable; NFS/SMB: manual/12h fallback)", "EnableRealtimeMonitor=false (lokale Laufwerke: aktivieren; NFS/SMB: manuell/12h-Fallback)"),
@@ -1600,6 +1786,9 @@ def _localize_note(text: str, lang: str) -> str:
         ("invalid UTF-8 in sabnzbd.ini", "ungültiges UTF-8 in sabnzbd.ini"),
         ("missing api_key", "api_key fehlt"),
         ("SABnzbd API key format rejected", "SABnzbd-API-Key-Format abgelehnt"),
+        ("invalid UTF-8 in config.yaml", "ungültiges UTF-8 in config.yaml"),
+        ("missing auth.apikey", "auth.apikey fehlt"),
+        ("Bazarr API key format rejected", "Bazarr-API-Key-Format abgelehnt"),
     )
     for src, dst in parse_replacements:
         out = out.replace(src, dst)
@@ -1665,6 +1854,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arr-auto-unmonitor", action="store_true", help="Opt-in (separate): enable autoUnmonitorPreviouslyDownloaded* on Radarr/Sonarr when still false.")
     parser.add_argument("--arr-delete-empty-folders", action="store_true", help="Opt-in (separate): enable deleteEmptyFolders on Radarr/Sonarr when still false (empty folders only; no immediate scan/delete).")
     parser.add_argument("--sab-low-impact", action="store_true", help="Opt-in (separate): apply verified SABnzbd 5.x low-impact/safety misc allowlist (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice, ionice).")
+    parser.add_argument("--sab-allow-internal-host", action="store_true", help="Opt-in (separate): add exact internal SABnzbd hostname (e.g. 'sabnzbd') additively to host_whitelist (never '*', keeps host checking ON, 0600 backup).")
+    parser.add_argument("--bazarr-link", action="store_true", help="Opt-in (separate): link Bazarr 1.x to Radarr/Sonarr internal URLs only (0 subtitle providers, 0 profiles, 0600 backup, readback-verified).")
     parser.add_argument("--preset-backup-file", type=Path, default=None, help="Path for 0600 non-secret pre-write preset backup snapshot (default: <env-dir>/runtime/bootstrap-presets-backup.json).")
     parser.add_argument("--enable-jellyfin-realtime-monitor", action="store_true", help="Opt-in with --apply: enable EnableRealtimeMonitor=true on existing Jellyfin movies/tvshows libraries for LOCAL filesystems only (not NFS/SMB; preserves other LibraryOptions).")
     parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
@@ -1735,6 +1926,8 @@ def main(argv: list[str] | None = None) -> int:
         or bool(args.arr_auto_unmonitor)
         or bool(args.arr_delete_empty_folders)
         or bool(args.sab_low_impact)
+        or bool(args.sab_allow_internal_host)
+        or bool(args.bazarr_link)
     )
     backup_path = None
     if apply_mode and any_preset_enabled:
@@ -1764,6 +1957,8 @@ def main(argv: list[str] | None = None) -> int:
             arr_auto_unmonitor=bool(args.arr_auto_unmonitor),
             arr_delete_empty_folders=bool(args.arr_delete_empty_folders),
             sab_low_impact=bool(args.sab_low_impact),
+            sab_allow_internal_host=bool(args.sab_allow_internal_host),
+            bazarr_link=bool(args.bazarr_link),
         )
     except ValueError as exc:
         err = sanitize_text(str(exc))

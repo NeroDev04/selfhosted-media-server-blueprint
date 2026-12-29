@@ -1250,6 +1250,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         arr_auto_unmonitor=body.get("arr_auto_unmonitor", False),
                         arr_delete_empty_folders=body.get("arr_delete_empty_folders", False),
                         sab_low_impact=body.get("sab_low_impact", False),
+                        sab_allow_internal_host=body.get("sab_allow_internal_host", False),
+                        bazarr_link=body.get("bazarr_link", False),
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": "invalid_preset_option", "detail": str(exc)})
@@ -1261,6 +1263,8 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     or preset_extras["arr_auto_unmonitor"]
                     or preset_extras["arr_delete_empty_folders"]
                     or preset_extras["sab_low_impact"]
+                    or preset_extras["sab_allow_internal_host"]
+                    or preset_extras["bazarr_link"]
                 )
                 req_lang = str(body.get("lang") or "en").strip().lower()
                 lang = req_lang if req_lang in i18n.SUPPORTED_LANGS else i18n.DEFAULT_LANG

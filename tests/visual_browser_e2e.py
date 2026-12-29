@@ -407,6 +407,24 @@ def _run_apply_suite(
                     key_selectors=["#apply-result", "#start-confirm-box"],
                 )
 
+                # Step 3: Delay-input validation (input event blocks Preview/Apply, translates EN/DE, clears nonce)
+                assert not page.locator("#bootstrap-sab-host-cb").is_checked()
+                assert not page.locator("#bootstrap-bazarr-link-cb").is_checked()
+                delay_inp = page.locator("#bootstrap-delay-input")
+                for bad_val in ("", "5", "1441", "12.5"):
+                    delay_inp.fill(bad_val)
+                    page.locator("#bootstrap-delay-error").wait_for(state="visible", timeout=2000)
+                    assert page.locator("#preview-bootstrap-btn").is_disabled(), f"Preview must be disabled for delay={bad_val!r}"
+                    assert delay_inp.get_attribute("aria-invalid") == "true"
+                err_before = page.locator("#bootstrap-delay-error").inner_text()
+                _switch_lang(page, other)
+                err_after = page.locator("#bootstrap-delay-error").inner_text()
+                assert err_before.strip() and err_after.strip() and err_before != err_after, "Delay error must translate on lang switch"
+                _switch_lang(page, lang)
+                delay_inp.fill("180")
+                assert page.locator("#bootstrap-delay-error").is_hidden()
+                assert page.locator("#preview-bootstrap-btn").is_enabled()
+
                 # Step 3: Preset UI + Bootstrap read-only preview (shows missing keys / warnings cleanly, 0 mutations)
                 page.select_option("#bootstrap-preset-select", "conservative")
                 page.locator("#bootstrap-preset-lang-wrap").wait_for(state="visible", timeout=3000)
@@ -416,6 +434,13 @@ def _run_apply_suite(
                 page.locator("#bootstrap-summary").wait_for(state="visible", timeout=8000)
                 page.locator("#bootstrap-result").wait_for(state="visible", timeout=8000)
                 assert page.locator("#bootstrap-table-wrap").is_visible()
+                # Typing an invalid delay after preview immediately invalidates any confirm box / nonce
+                delay_inp.fill("7")
+                assert page.locator("#bootstrap-confirm-box").is_hidden()
+                assert page.locator("#preview-bootstrap-btn").is_disabled()
+                delay_inp.fill("0")
+                assert page.locator("#bootstrap-delay-error").is_hidden()
+                assert page.locator("#preview-bootstrap-btn").is_enabled()
                 _snap(
                     page,
                     out_dir,

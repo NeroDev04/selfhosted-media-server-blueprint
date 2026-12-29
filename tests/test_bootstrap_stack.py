@@ -701,6 +701,63 @@ class BootstrapStackTests(unittest.TestCase):
             self.assertEqual(names_ok, ["RADARR_API_KEY"])
             self.assertEqual(disc_ok["RADARR_API_KEY"], "validSynthRadKey1234")
 
+    def test_bazarr_multisegment_yaml_key_discovery_and_i18n(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "config"
+            baz_cfg_dir = cfg_dir / "bazarr" / "config"
+            baz_cfg_dir.mkdir(parents=True)
+            sample_tok = "baz_sample_0123456789abcdef"
+            other_tok = "other_section_999999"
+            (baz_cfg_dir / "config.yaml").write_text(
+                "\n".join([
+                    "jellyfin:",
+                    f"  apikey: {other_tok}",
+                    "auth:",
+                    f"  apikey: '{sample_tok}'",
+                    "  type: null",
+                    "radarr:",
+                    f"  apikey: {other_tok}",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            disc, names, warns = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"bazarr"}, authorized_root=root)
+            self.assertEqual(warns, [])
+            self.assertEqual(names, ["BAZARR_API_KEY"])
+            self.assertEqual(disc["BAZARR_API_KEY"], sample_tok)
+
+            # Reject bad format without echoing marker
+            bad_fmt = "bad!baz@sample"
+            (baz_cfg_dir / "config.yaml").write_text(f"auth:\n  apikey: {bad_fmt}\n", encoding="utf-8")
+            disc_b, _, warns_b = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"bazarr"}, authorized_root=root)
+            self.assertEqual(disc_b, {})
+            self.assertTrue(any("Bazarr API key format rejected" in w for w in warns_b))
+            self.assertNotIn(bad_fmt, json.dumps(warns_b))
+
+            # Reject symlinked intermediate directory (`bazarr/config`)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "config.yaml").write_text(f"auth:\n  apikey: {sample_tok}\n", encoding="utf-8")
+            (baz_cfg_dir / "config.yaml").unlink()
+            baz_cfg_dir.rmdir()
+            os.symlink(outside, baz_cfg_dir)
+            disc_s, _, warns_s = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"bazarr"}, authorized_root=root)
+            self.assertEqual(disc_s, {})
+            # Linux returns ENOTDIR ("not a directory") or ELOOP ("symlink") for O_DIRECTORY|O_NOFOLLOW on dir symlinks
+            self.assertTrue(any(("symlink" in w.lower() or "not a directory" in w.lower()) for w in warns_s), warns_s)
+
+            # Verify German localization for new Block C messages
+            de_wl = bootstrap_stack._localize_note(
+                bootstrap_stack._msg("sab_whitelist_missing", "en", host="sabnzbd"), "de"
+            )
+            self.assertIn("enthält 'sabnzbd' nicht", de_wl)
+            self.assertIn("--sab-allow-internal-host", de_wl)
+            de_bz = bootstrap_stack._localize_note(bootstrap_stack._msg("bazarr_manual", "en"), "de")
+            self.assertIn("SERVICE_SETUP.de.md", de_bz)
+            de_mt = bootstrap_stack._localize_note(bootstrap_stack._msg("maintainerr_manual", "en"), "de")
+            self.assertIn("SERVICE_SETUP.de.md", de_mt)
+
 
 if __name__ == "__main__":
     unittest.main()

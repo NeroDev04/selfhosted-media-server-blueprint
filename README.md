@@ -199,6 +199,7 @@ This blueprint grew out of a personal media-server setup evolved over several mo
 | [ROADMAP.md](ROADMAP.md) | Prioritized development roadmap, dependencies, non-goals & acceptance tests ([DE](ROADMAP.de.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, wizard, manual setup, mount guard, enabling opt-in profiles |
 | [FIRST_RUN.md](FIRST_RUN.md) | Service wiring (`bootstrap_stack.py`), Single- vs. Two-Tier storage, LAN/Caddy proxy, upgrade/rollback |
+| [SERVICE_SETUP.md](SERVICE_SETUP.md) | Guided checklists for Bazarr, Seerr, Maintainerr, optional Jellyfin plugins, and hardware-dependent tuning |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Repository layout, `media-sync` safety flow, source-level parity matrix |
 | [SECURITY.md](SECURITY.md) | Threat model, loopback/Web Panel guarantees, opt-in risks (`docker.sock`, APIs) |
 | [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Consistent SQLite backup/restore, tar-slip/symlink guards, optional encrypted `rclone` |

@@ -49,7 +49,7 @@ const WEB_UI = {
     bootstrap_heading: "Step 3 — Optional Local API Linking (bootstrap_stack.py v2)",
     bootstrap_badge_off: "PREVIEW ONLY (READ-ONLY)",
     bootstrap_badge_on: "APPLY ENABLED (--enable-apply)",
-    bootstrap_desc: "Run only after your selected services are started and healthy. Links root folders, protection tags, SABnzbd/Jellyfin, and Prowlarr apps with 0 indexers and 0 Usenet servers. Seerr and Bazarr stay guided manual steps.",
+    bootstrap_desc: "Run only after your selected services are started and healthy. Links root folders, protection tags, SABnzbd/Jellyfin, and Prowlarr apps with 0 indexers and 0 Usenet servers. Bazarr links only via opt-in; Seerr and Maintainerr stay guided checklists (SERVICE_SETUP.md).",
     bootstrap_discover_lbl: "Opt-in: allow safe local API-key discovery from authorized CONFIG_DIR (kept in backend memory only, never saved to .env or sent to the browser)",
     bootstrap_preset_lbl: "First-run presets (opt-in)",
     bootstrap_preset_none: "None (links & tags only)",
@@ -62,7 +62,10 @@ const WEB_UI = {
     bootstrap_jf_naming_lbl: "Jellyfin ID naming ([imdbid-] / [tvdbid-]) on untouched Radarr/Sonarr naming only",
     bootstrap_delay_lbl: "Usenet delay profile (minutes, 0 = off, 15–1440)",
     bootstrap_delay_desc: "E.g. 180 for DE-first waiting. Disables bypass-if-highest only on untouched default profile; preserves torrent setting verbatim.",
+    bootstrap_delay_err: "Enter 0 (disabled) or a whole number between 15 and 1440.",
+    bootstrap_sab_host_lbl: "Separate opt-in: add exact internal hostname (e.g. 'sabnzbd') to SABnzbd host_whitelist (never wildcard, host check stays ON)",
     bootstrap_sab_low_impact_lbl: "SABnzbd 5.x low-impact/safety (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_bazarr_link_lbl: "Separate opt-in: link Bazarr 1.x to Radarr/Sonarr only (0 subtitle providers, 0 profiles, .env unchanged)",
     bootstrap_arr_unmonitor_lbl: "Separate opt-in: autoUnmonitorPreviouslyDownloaded* (prevents re-download after manual/retention deletion)",
     bootstrap_arr_empty_dirs_lbl: "Separate opt-in: deleteEmptyFolders (empty folders only during Arr scans; no immediate scan/delete)",
     bootstrap_preset_backup_note: "Saved non-secret pre-write preset backup snapshot (mode 0600).",
@@ -210,7 +213,7 @@ const WEB_UI = {
     bootstrap_heading: "Schritt 3 — Optionale lokale API-Verdrahtung (bootstrap_stack.py v2)",
     bootstrap_badge_off: "NUR VORSCHAU (READ-ONLY)",
     bootstrap_badge_on: "APPLY AKTIV (--enable-apply)",
-    bootstrap_desc: "Erst ausführen, wenn die gewählten Dienste gestartet und healthy sind. Verknüpft Root-Ordner, Schutz-Tags, SABnzbd/Jellyfin und Prowlarr-Apps mit 0 Indexern und 0 Usenet-Servern. Seerr und Bazarr bleiben geführte manuelle Schritte.",
+    bootstrap_desc: "Erst ausführen, wenn die gewählten Dienste gestartet und healthy sind. Verknüpft Root-Ordner, Schutz-Tags, SABnzbd/Jellyfin und Prowlarr-Apps mit 0 Indexern und 0 Usenet-Servern. Bazarr nur per Opt-in; Seerr und Maintainerr bleiben geführte Checklisten (SERVICE_SETUP.de.md).",
     bootstrap_discover_lbl: "Opt-in: sichere lokale Key-Erkennung aus autorisiertem CONFIG_DIR erlauben (nur im Backend-RAM, nie in .env gespeichert, nie an den Browser gesendet)",
     bootstrap_preset_lbl: "Erstsetup-Presets (Opt-in)",
     bootstrap_preset_none: "Keine (nur Verknüpfungen & Tags)",
@@ -223,7 +226,10 @@ const WEB_UI = {
     bootstrap_jf_naming_lbl: "Jellyfin-ID-Benennung ([imdbid-] / [tvdbid-]) nur bei unverändertem Radarr-/Sonarr-Standard",
     bootstrap_delay_lbl: "Usenet-Delay-Profil (Minuten, 0 = aus, 15–1440)",
     bootstrap_delay_desc: "Z. B. 180 für DE-Wartefenster. Deaktiviert Bypass-bei-höchster-Qualität nur im unveränderten Standardprofil; Torrent-Einstellung bleibt unverändert.",
+    bootstrap_delay_err: "Bitte 0 (aus) oder eine ganze Zahl zwischen 15 und 1440 eingeben.",
+    bootstrap_sab_host_lbl: "Getrenntes Opt-in: exakten internen Hostnamen (z. B. 'sabnzbd') zu SABnzbd host_whitelist hinzufügen (kein Wildcard, Host-Prüfung bleibt AN)",
     bootstrap_sab_low_impact_lbl: "SABnzbd 5.x Low-Impact/Sicherheit (ignore_samples, no_dupes=2 Pause, no_smart_dupes=2 Pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_bazarr_link_lbl: "Getrenntes Opt-in: Bazarr 1.x nur mit Radarr/Sonarr verbinden (0 Untertitel-Provider, 0 Profile, .env unverändert)",
     bootstrap_arr_unmonitor_lbl: "Getrenntes Opt-in: autoUnmonitorPreviouslyDownloaded* (verhindert Nachladen nach manueller/Retention-Löschung)",
     bootstrap_arr_empty_dirs_lbl: "Getrenntes Opt-in: deleteEmptyFolders (nur leere Ordner bei Arr-Scans; kein sofortiger Scan/Delete)",
     bootstrap_preset_backup_note: "Secret-freier Preset-Backup-Snapshot vor Änderung gespeichert (Modus 0600).",
@@ -398,7 +404,41 @@ async function withBusyButton(btn, busyKey, fn) {
   } finally {
     btn.textContent = orig;
     btn.disabled = false;
+    if (typeof syncBootstrapDelayUi === "function") syncBootstrapDelayUi();
   }
+}
+
+function parseBootstrapDelayInput() {
+  const input = document.getElementById("bootstrap-delay-input");
+  if (!input) return { valid: true, value: 0 };
+  if (input.validity && input.validity.badInput) return { valid: false, value: null };
+  const raw = String(input.value || "").trim();
+  if (!/^\d+$/.test(raw)) return { valid: false, value: null };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return { valid: false, value: null };
+  if (parsed !== 0 && (parsed < 15 || parsed > 1440)) return { valid: false, value: null };
+  return { valid: true, value: parsed };
+}
+
+function syncBootstrapDelayUi() {
+  const input = document.getElementById("bootstrap-delay-input");
+  const errEl = document.getElementById("bootstrap-delay-error");
+  const prevBtn = document.getElementById("preview-bootstrap-btn");
+  const execBtn = document.getElementById("execute-bootstrap-btn");
+  const res = parseBootstrapDelayInput();
+  if (input) input.setAttribute("aria-invalid", res.valid ? "false" : "true");
+  if (errEl) {
+    errEl.textContent = res.valid ? "" : ui("bootstrap_delay_err");
+    errEl.classList.toggle("hidden", res.valid);
+  }
+  if (!res.valid) {
+    if (prevBtn) prevBtn.disabled = true;
+    if (execBtn) execBtn.disabled = true;
+  } else {
+    if (prevBtn && prevBtn.textContent !== ui("busy_previewing")) prevBtn.disabled = false;
+    if (execBtn && execBtn.textContent !== ui("busy_bootstrapping")) execBtn.disabled = false;
+  }
+  return res;
 }
 
 function ui(key) {
@@ -556,12 +596,15 @@ function applyStaticLabels() {
   document.getElementById("bootstrap-jf-naming-lbl").textContent = ui("bootstrap_jf_naming_lbl");
   document.getElementById("bootstrap-delay-lbl").textContent = ui("bootstrap_delay_lbl");
   document.getElementById("bootstrap-delay-desc").textContent = ui("bootstrap_delay_desc");
+  document.getElementById("bootstrap-sab-host-lbl").textContent = ui("bootstrap_sab_host_lbl");
   document.getElementById("bootstrap-sab-low-impact-lbl").textContent = ui("bootstrap_sab_low_impact_lbl");
+  document.getElementById("bootstrap-bazarr-link-lbl").textContent = ui("bootstrap_bazarr_link_lbl");
   document.getElementById("bootstrap-arr-unmonitor-lbl").textContent = ui("bootstrap_arr_unmonitor_lbl");
   document.getElementById("bootstrap-arr-empty-dirs-lbl").textContent = ui("bootstrap_arr_empty_dirs_lbl");
   document.getElementById("preview-bootstrap-btn").textContent = ui("preview_bootstrap_btn");
   document.getElementById("bootstrap-confirm-lbl").textContent = ui("bootstrap_confirm_lbl");
   document.getElementById("execute-bootstrap-btn").textContent = ui("execute_bootstrap_btn");
+  syncBootstrapDelayUi();
   document.getElementById("dash-prereq-heading").textContent = ui("dash_prereq");
   document.getElementById("dash-selected-heading").textContent = ui("dash_selected");
   document.getElementById("dash-roadmap-heading").textContent = ui("dash_roadmap");
@@ -1314,16 +1357,24 @@ function bindEvents() {
     resetBootstrapNonce();
   });
   document.getElementById("bootstrap-preset-lang-select").addEventListener("change", resetBootstrapNonce);
-  for (const elId of ["bootstrap-jf-naming-cb", "bootstrap-delay-input", "bootstrap-sab-low-impact-cb", "bootstrap-arr-unmonitor-cb", "bootstrap-arr-empty-dirs-cb"]) {
+  for (const elId of ["bootstrap-jf-naming-cb", "bootstrap-sab-host-cb", "bootstrap-sab-low-impact-cb", "bootstrap-bazarr-link-cb", "bootstrap-arr-unmonitor-cb", "bootstrap-arr-empty-dirs-cb"]) {
     document.getElementById(elId).addEventListener("change", resetBootstrapNonce);
   }
+  const onDelayMutate = () => {
+    resetBootstrapNonce();
+    syncBootstrapDelayUi();
+  };
+  document.getElementById("bootstrap-delay-input").addEventListener("input", onDelayMutate);
+  document.getElementById("bootstrap-delay-input").addEventListener("change", onDelayMutate);
   const readBootstrapExtras = () => {
-    const rawDelay = document.getElementById("bootstrap-delay-input").value.trim();
-    const parsedDelay = rawDelay === "" ? 0 : Number.parseInt(rawDelay, 10);
+    const delayCheck = syncBootstrapDelayUi();
+    if (!delayCheck.valid) return null;
     return {
       jellyfin_id_naming: document.getElementById("bootstrap-jf-naming-cb").checked,
-      delay_minutes: Number.isNaN(parsedDelay) ? 0 : parsedDelay,
+      delay_minutes: delayCheck.value,
+      sab_allow_internal_host: document.getElementById("bootstrap-sab-host-cb").checked,
       sab_low_impact: document.getElementById("bootstrap-sab-low-impact-cb").checked,
+      bazarr_link: document.getElementById("bootstrap-bazarr-link-cb").checked,
       arr_auto_unmonitor: document.getElementById("bootstrap-arr-unmonitor-cb").checked,
       arr_delete_empty_folders: document.getElementById("bootstrap-arr-empty-dirs-cb").checked,
     };
@@ -1331,6 +1382,8 @@ function bindEvents() {
   document.getElementById("preview-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_previewing", async () => {
     resetBootstrapNonce();
     state.bootstrapError = null;
+    const extras = readBootstrapExtras();
+    if (!extras) return;
     const res = await apiFetch("/api/bootstrap/preview", {
       method: "POST",
       body: JSON.stringify({
@@ -1338,7 +1391,7 @@ function bindEvents() {
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
         preset_profile: document.getElementById("bootstrap-preset-select").value,
         preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
-        ...readBootstrapExtras(),
+        ...extras,
         lang: state.lang,
       }),
     });
@@ -1361,6 +1414,11 @@ function bindEvents() {
   }));
   document.getElementById("execute-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_bootstrapping", async () => {
     state.bootstrapError = null;
+    const extras = readBootstrapExtras();
+    if (!extras) {
+      resetBootstrapNonce();
+      return;
+    }
     const res = await apiFetch("/api/bootstrap/apply", {
       method: "POST",
       body: JSON.stringify({
@@ -1368,7 +1426,7 @@ function bindEvents() {
         discover_keys: document.getElementById("bootstrap-discover-cb").checked,
         preset_profile: document.getElementById("bootstrap-preset-select").value,
         preset_lang: document.getElementById("bootstrap-preset-lang-select").value,
-        ...readBootstrapExtras(),
+        ...extras,
         nonce: state.bootstrapNonce,
         plan_sha256: state.bootstrapPlanSha,
         confirm_bootstrap: document.getElementById("bootstrap-confirm-cb").checked,
@@ -1409,9 +1467,12 @@ function bindEvents() {
     document.getElementById("bootstrap-preset-lang-wrap").classList.add("hidden");
     document.getElementById("bootstrap-jf-naming-cb").checked = false;
     document.getElementById("bootstrap-delay-input").value = "0";
+    document.getElementById("bootstrap-sab-host-cb").checked = false;
     document.getElementById("bootstrap-sab-low-impact-cb").checked = false;
+    document.getElementById("bootstrap-bazarr-link-cb").checked = false;
     document.getElementById("bootstrap-arr-unmonitor-cb").checked = false;
     document.getElementById("bootstrap-arr-empty-dirs-cb").checked = false;
+    syncBootstrapDelayUi();
     document.getElementById("bootstrap-result").classList.add("hidden");
     document.getElementById("bootstrap-warnings").classList.add("hidden");
     document.getElementById("bootstrap-summary").classList.add("hidden");

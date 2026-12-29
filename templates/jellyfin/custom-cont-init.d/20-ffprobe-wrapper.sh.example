@@ -9,7 +9,9 @@
 #   4. Optionally set FFPROBE_PROBESIZE / FFPROBE_ANALYZEDURATION in .env.
 #
 # NOTE: Modifying binaries inside a container image is container-specific and
-# must be re-tested after every Jellyfin image update.
+# must be re-tested after every Jellyfin image update. This wrapper only caps
+# -probesize / -analyzeduration when Jellyfin explicitly passes those flags
+# (it does not inject missing flags or add a hard execution timeout).
 
 set -euo pipefail
 
@@ -17,6 +19,17 @@ FFPROBE_BIN="${FFPROBE_BIN:-/usr/lib/jellyfin-ffmpeg/ffprobe}"
 FFPROBE_REAL="${FFPROBE_REAL:-${FFPROBE_BIN}.real}"
 PROBESIZE="${FFPROBE_PROBESIZE:-50M}"
 ANALYZEDURATION="${FFPROBE_ANALYZEDURATION:-10M}"
+
+if [[ ! "$PROBESIZE" =~ ^[0-9]+[KMGkmg]?$ ]]; then
+    echo "[ffprobe-guard] Invalid FFPROBE_PROBESIZE value (expected e.g. 50M); aborting." >&2
+    exit 1
+fi
+if [[ ! "$ANALYZEDURATION" =~ ^[0-9]+[KMGkmg]?$ ]]; then
+    echo "[ffprobe-guard] Invalid FFPROBE_ANALYZEDURATION value (expected e.g. 10M); aborting." >&2
+    exit 1
+fi
+
+printf -v FFPROBE_REAL_Q '%q' "$FFPROBE_REAL"
 
 if [ -f "$FFPROBE_BIN" ] && [ ! -f "$FFPROBE_REAL" ]; then
     mv "$FFPROBE_BIN" "$FFPROBE_REAL"
@@ -42,7 +55,7 @@ while [ "\$#" -gt 0 ]; do
             ;;
     esac
 done
-exec "${FFPROBE_REAL}" "\${args[@]}"
+exec ${FFPROBE_REAL_Q} "\${args[@]}"
 EOF
     chmod 0755 "$FFPROBE_BIN"
     echo "[ffprobe-guard] Installed wrapper with probesize=${PROBESIZE}, analyzeduration=${ANALYZEDURATION}"

@@ -359,6 +359,8 @@ th { color: var(--muted); font-weight: 600; }
 #bootstrap-next-steps { margin-top: 10px; overflow-wrap: anywhere; }
 .alert { overflow-wrap: anywhere; }
 .alert ul { margin: 6px 0 0; padding-left: 18px; }
+.alert-inline { color: var(--danger); margin: 4px 0 0; font-weight: 600; }
+input[aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.22); }
 
 @media (max-width: 860px) {
   html, body { overflow-x: clip; }

@@ -20,10 +20,10 @@ Starte mit einem minimalen Jellyfin-Kern auf `127.0.0.1:8096` und aktiviere nur 
 ## Warum dieser Blueprint?
 
 - **Minimaler Kern, modularer Ausbau:** `docker compose up -d` startet nur Jellyfin (Medien read-only). 13 optionale Profile (20 Dienste) und 5 Overlays bleiben bis zum Opt-in aus.
-- **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json`, `installer_core.py` und die zentralen DE/EN-Kataloge.
+- **Eine gemeinsame Konfigurations-Engine:** CLI-Installer (`scripts/install.py`), lokales Web-Control-Panel (`scripts/web_panel.py`) und JSON-Exporte nutzen dasselbe versionierte `installer_schema.json` (`1.1.0`, abwärtskompatibel zu `1.0.0`), `installer_core.py`, die zentralen DE/EN-Kataloge und den statischen Paritätstest (`tests/test_wp4_parity.py`).
 - **Fail-closed-Sicherheit ab Werk:** Nur Loopback-Ports (`127.0.0.1`), leere `.env.example`-Secrets, Mount-Canary-Guards, Dry-run-Vorschauen und explizite Bestätigungen vor jeder ändernden Aktion.
 - **Keine Python-Drittpakete:** Alle Skripte, der Daemon, der Installer und das Web-Panel laufen rein auf Python `3.10+`-Standardbibliothek und POSIX-/GNU-Shell-Tools.
-- **Ehrliche Verifikation:** Die automatisierte CI prüft **404/404** isolierte Unit-/Integrationstests auf **nativen `linux/amd64`- und `linux/arm64`-Runnern (0 Skips in CI)**, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
+- **Ehrliche Verifikation:** Die automatisierte CI prüft **429/429** isolierte Unit-/Integrationstests auf **nativen `linux/amd64`- und `linux/arm64`-Runnern (0 Skips in CI)**, Compose-Validierung, ShellCheck, Container-Builds, einen realen isolierten Container-Update-E2E und Live-Local-API-E2E-Checks. Vollständige Matrix & Grenzen: [FEATURES.de.md](FEATURES.de.md).
 
 ## Schneller Einstieg
 

@@ -31,10 +31,15 @@ from toolkit.sync_config import SyncSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().with_name("installer_schema.json")
-SUPPORTED_SCHEMA_VERSION = "1.0.0"
+SUPPORTED_SCHEMA_VERSION = "1.1.0"
+ACCEPTED_CONFIG_SCHEMA_VERSIONS = frozenset({"1.0.0", "1.1.0"})
 
 SECRET_KEY_RE = re.compile(r"(?i)(?:api_?key|password|token|secret|webhook_url)")
 UNSAFE_VALUE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+RE_POSTER_HOST = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+RE_DOCKER_MEM = re.compile(r"^([1-9][0-9]*)([kKmMgG])$")
 SUPPORTED_HOST_ACTIONS = frozenset({"prepare_directories", "create_mount_canary"})
 
 
@@ -202,9 +207,12 @@ def normalize_config(raw: dict[str, Any], schema: dict[str, Any]) -> dict[str, A
     unknown_top = sorted(set(raw.keys()) - allowed_top)
     if unknown_top:
         raise ValueError(f"Unknown top-level config keys: {', '.join(unknown_top)}")
-    if "schema_version" in raw and raw["schema_version"] != schema["schema_version"]:
+    if "schema_version" in raw and (
+        not isinstance(raw["schema_version"], str)
+        or raw["schema_version"] not in ACCEPTED_CONFIG_SCHEMA_VERSIONS
+    ):
         raise ValueError(
-            f"Unsupported config schema_version: {raw['schema_version']!r} (expected {schema['schema_version']})"
+            f"Unsupported config schema_version: {raw['schema_version']!r} (expected one of {', '.join(sorted(ACCEPTED_CONFIG_SCHEMA_VERSIONS))})"
         )
 
     if "base" in raw:
@@ -427,6 +435,31 @@ def validate_config(config: dict[str, Any], schema: dict[str, Any]) -> dict[str,
         warnings.append(
             "MEDIA_SYNC_LIVE_CARDS_MINIMIZE_DATA=false may expose release names and paths in webhook messages."
         )
+
+    raw_poster_hosts = options.get("media_sync_live_cards_poster_hosts")
+    if isinstance(raw_poster_hosts, str) and raw_poster_hosts.strip():
+        for raw_host in raw_poster_hosts.split(","):
+            h = raw_host.strip()
+            if not h or "*" in h or not RE_POSTER_HOST.match(h):
+                errors.append(
+                    "options.media_sync_live_cards_poster_hosts must contain comma-separated exact hostnames only (no wildcards, schemes, or paths)."
+                )
+                break
+
+    raw_rec_mem = options.get("recyclarr_mem_limit")
+    if isinstance(raw_rec_mem, str):
+        m_mem = RE_DOCKER_MEM.match(raw_rec_mem.strip())
+        if not m_mem:
+            errors.append(
+                "options.recyclarr_mem_limit must use a positive integer with k, m, or g suffix (e.g. 384m)."
+            )
+        else:
+            qty, unit = int(m_mem.group(1)), m_mem.group(2).lower()
+            mib = (qty / 1024.0) if unit == "k" else (qty * 1024.0 if unit == "g" else float(qty))
+            if mib < 384.0:
+                warnings.append(
+                    "RECYCLARR_MEM_LIMIT below 384m may cause cgroup OOMKilled (exit 137) during `recyclarr sync --preview`."
+                )
 
     for ha_id, enabled in host_actions.items():
         if not isinstance(enabled, bool):

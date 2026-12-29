@@ -295,13 +295,20 @@ def _format_bootstrap_response(
         "discover_keys": bool(discover_keys),
         "preset_profile": str(report.get("preset_profile") or "none"),
         "preset_lang": str(report.get("preset_lang") or "en"),
+        "enable_jellyfin_realtime_monitor": bool(report.get("enable_jellyfin_realtime_monitor")),
         "jellyfin_id_naming": bool(report.get("jellyfin_id_naming")),
         "delay_minutes": int(report.get("delay_minutes") or 0),
+        "delay_bypass_cf_score": int(report.get("delay_bypass_cf_score") or 0),
         "arr_auto_unmonitor": bool(report.get("arr_auto_unmonitor")),
         "arr_delete_empty_folders": bool(report.get("arr_delete_empty_folders")),
+        "arr_remove_completed": bool(report.get("arr_remove_completed")),
+        "arr_remove_failed": bool(report.get("arr_remove_failed")),
+        "prowlarr_anime_categories": bool(report.get("prowlarr_anime_categories")),
         "sab_low_impact": bool(report.get("sab_low_impact")),
+        "sab_safety": bool(report.get("sab_safety")),
         "sab_allow_internal_host": bool(report.get("sab_allow_internal_host")),
         "bazarr_link": bool(report.get("bazarr_link")),
+        "bazarr_defaults": bool(report.get("bazarr_defaults")),
         "preset_backup_saved": bool(report.get("preset_backup_saved")),
         "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
         "summary": bootstrap_stack.summarize_bootstrap_actions(report),
@@ -1244,16 +1251,27 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                 if not isinstance(raw_preset, str) or not isinstance(raw_preset_lang, str):
                     self._send_json(400, {"error": "invalid_preset_option"})
                     return
+                raw_jf_rt = body.get("enable_jellyfin_realtime_monitor", False)
+                if not isinstance(raw_jf_rt, bool):
+                    self._send_json(400, {"error": "invalid_preset_option", "detail": "enable_jellyfin_realtime_monitor must be a boolean."})
+                    return
+                enable_jf_rt = raw_jf_rt
                 try:
                     preset_profile, preset_lang = bp.validate_preset_options(raw_preset, raw_preset_lang)
                     preset_extras = bp.validate_preset_extras(
                         jellyfin_id_naming=body.get("jellyfin_id_naming", False),
                         delay_minutes=body.get("delay_minutes", 0),
+                        delay_bypass_cf_score=body.get("delay_bypass_cf_score", 0),
                         arr_auto_unmonitor=body.get("arr_auto_unmonitor", False),
                         arr_delete_empty_folders=body.get("arr_delete_empty_folders", False),
+                        arr_remove_completed=body.get("arr_remove_completed", False),
+                        arr_remove_failed=body.get("arr_remove_failed", False),
+                        prowlarr_anime_categories=body.get("prowlarr_anime_categories", False),
                         sab_low_impact=body.get("sab_low_impact", False),
+                        sab_safety=body.get("sab_safety", False),
                         sab_allow_internal_host=body.get("sab_allow_internal_host", False),
                         bazarr_link=body.get("bazarr_link", False),
+                        bazarr_defaults=body.get("bazarr_defaults", False),
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": "invalid_preset_option", "detail": str(exc)})
@@ -1262,11 +1280,17 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     preset_profile != "none"
                     or preset_extras["jellyfin_id_naming"]
                     or preset_extras["delay_minutes"] > 0
+                    or preset_extras["delay_bypass_cf_score"] > 0
                     or preset_extras["arr_auto_unmonitor"]
                     or preset_extras["arr_delete_empty_folders"]
+                    or preset_extras["arr_remove_completed"]
+                    or preset_extras["arr_remove_failed"]
+                    or preset_extras["prowlarr_anime_categories"]
                     or preset_extras["sab_low_impact"]
+                    or preset_extras["sab_safety"]
                     or preset_extras["sab_allow_internal_host"]
                     or preset_extras["bazarr_link"]
+                    or preset_extras["bazarr_defaults"]
                 )
                 req_lang = str(body.get("lang") or "en").strip().lower()
                 lang = req_lang if req_lang in i18n.SUPPORTED_LANGS else i18n.DEFAULT_LANG
@@ -1431,6 +1455,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         preset_profile=preset_profile,
                         preset_lang=preset_lang,
                         preset_backup_file=None,
+                        enable_jellyfin_realtime_monitor=enable_jf_rt,
                         **preset_extras,
                     )
                     plan_sha = bootstrap_stack.compute_bootstrap_plan_sha256(
@@ -1439,6 +1464,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         discover_keys=discover_keys,
                         preset_profile=preset_profile,
                         preset_lang=preset_lang,
+                        enable_jellyfin_realtime_monitor=enable_jf_rt,
                         **preset_extras,
                     )
                     ctx_sha = hashlib.sha256(
@@ -1452,6 +1478,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                                 "discover_keys": bool(discover_keys),
                                 "preset_profile": preset_profile,
                                 "preset_lang": preset_lang,
+                                "enable_jellyfin_realtime_monitor": enable_jf_rt,
                                 **preset_extras,
                                 "ports": ports,
                                 "plan_sha256": plan_sha,
@@ -1566,6 +1593,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                             preset_profile=preset_profile,
                             preset_lang=preset_lang,
                             preset_backup_file=backup_path,
+                            enable_jellyfin_realtime_monitor=enable_jf_rt,
                             **preset_extras,
                         )
                         payload = _format_bootstrap_response(

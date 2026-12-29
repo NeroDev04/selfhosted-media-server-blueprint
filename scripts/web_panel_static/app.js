@@ -63,11 +63,20 @@ const WEB_UI = {
     bootstrap_delay_lbl: "Usenet delay profile (minutes, 0 = off, 15–1440)",
     bootstrap_delay_desc: "E.g. 180 for DE-first waiting. Disables bypass-if-highest only on untouched default profile; preserves torrent setting verbatim.",
     bootstrap_delay_err: "Enter 0 (disabled) or a whole number between 15 and 1440.",
+    bootstrap_delay_bypass_lbl: "Delay bypass CF score (0 = off, 1–100000)",
+    bootstrap_delay_bypass_desc: "Requires delay minutes > 0. Sets bypassIfAboveCustomFormatScore (e.g. 10000); preserves torrent settings.",
+    bootstrap_delay_bypass_err: "Enter 0 (disabled) or a whole number between 1 and 100000 (requires delay minutes > 0).",
+    bootstrap_jf_realtime_lbl: "Separate opt-in: enable Jellyfin EnableRealtimeMonitor on existing libraries (LOCAL drives only — not NFS/SMB)",
     bootstrap_sab_host_lbl: "Separate opt-in: add exact internal hostname (e.g. 'sabnzbd') to SABnzbd host_whitelist (never wildcard, host check stays ON)",
     bootstrap_sab_low_impact_lbl: "SABnzbd 5.x low-impact/safety (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_sab_safety_lbl: "Separate opt-in: verify/enforce portable SABnzbd 5.x integrity defaults (safe_postproc, sfv_check, fail_hopeless_jobs, deobfuscate, enable_par_cleanup, flat_unpack=0, folder_rename, direct_unpack=0)",
+    bootstrap_prowlarr_anime_lbl: "Separate opt-in: set Sonarr animeSyncCategories=[5070] in Prowlarr (0 indexers created; keeps custom categories)",
     bootstrap_bazarr_link_lbl: "Separate opt-in: link Bazarr 1.x to Radarr/Sonarr only (0 subtitle providers, 0 profiles, .env unchanged)",
+    bootstrap_bazarr_defaults_lbl: "Separate opt-in: safe provider-free Bazarr 1.x general defaults (auto_update=false, utf8_encode, embedded subs, subfolder=current; 0 providers, 0 auth changes)",
     bootstrap_arr_unmonitor_lbl: "Separate opt-in: autoUnmonitorPreviouslyDownloaded* (prevents re-download after manual/retention deletion)",
     bootstrap_arr_empty_dirs_lbl: "Separate opt-in: deleteEmptyFolders (empty folders only during Arr scans; no immediate scan/delete)",
+    bootstrap_arr_remove_completed_lbl: "Separate opt-in: removeCompletedDownloads on Radarr/Sonarr SABnzbd client (default off to preserve history)",
+    bootstrap_arr_remove_failed_lbl: "Separate opt-in: removeFailedDownloads on Radarr/Sonarr SABnzbd client (default off to preserve diagnostics)",
     bootstrap_preset_backup_note: "Saved non-secret pre-write preset backup snapshot (mode 0600).",
     preview_bootstrap_btn: "Preview API Links",
     bootstrap_confirm_lbl: "I reviewed every planned link above and authorize applying them (0 indexers, .env unchanged)",
@@ -227,11 +236,20 @@ const WEB_UI = {
     bootstrap_delay_lbl: "Usenet-Delay-Profil (Minuten, 0 = aus, 15–1440)",
     bootstrap_delay_desc: "Z. B. 180 für DE-Wartefenster. Deaktiviert Bypass-bei-höchster-Qualität nur im unveränderten Standardprofil; Torrent-Einstellung bleibt unverändert.",
     bootstrap_delay_err: "Bitte 0 (aus) oder eine ganze Zahl zwischen 15 und 1440 eingeben.",
+    bootstrap_delay_bypass_lbl: "Delay-Bypass-CF-Score (0 = aus, 1–100000)",
+    bootstrap_delay_bypass_desc: "Erfordert Delay-Minuten > 0. Setzt bypassIfAboveCustomFormatScore (z. B. 10000); Torrent-Einstellungen bleiben unverändert.",
+    bootstrap_delay_bypass_err: "Bitte 0 (aus) oder eine ganze Zahl zwischen 1 und 100000 eingeben (erfordert Delay-Minuten > 0).",
+    bootstrap_jf_realtime_lbl: "Getrenntes Opt-in: Jellyfin EnableRealtimeMonitor auf bestehenden Bibliotheken aktivieren (nur LOKALE Laufwerke — nicht NFS/SMB)",
     bootstrap_sab_host_lbl: "Getrenntes Opt-in: exakten internen Hostnamen (z. B. 'sabnzbd') zu SABnzbd host_whitelist hinzufügen (kein Wildcard, Host-Prüfung bleibt AN)",
     bootstrap_sab_low_impact_lbl: "SABnzbd 5.x Low-Impact/Sicherheit (ignore_samples, no_dupes=2 Pause, no_smart_dupes=2 Pause, pause_on_post_processing, nice -n 19, ionice -c3)",
+    bootstrap_sab_safety_lbl: "Getrenntes Opt-in: portable SABnzbd-5.x-Integritäts-Defaults prüfen/setzen (safe_postproc, sfv_check, fail_hopeless_jobs, deobfuscate, enable_par_cleanup, flat_unpack=0, folder_rename, direct_unpack=0)",
+    bootstrap_prowlarr_anime_lbl: "Getrenntes Opt-in: Sonarr animeSyncCategories=[5070] in Prowlarr setzen (0 Indexer angelegt; eigene Kategorien bleiben erhalten)",
     bootstrap_bazarr_link_lbl: "Getrenntes Opt-in: Bazarr 1.x nur mit Radarr/Sonarr verbinden (0 Untertitel-Provider, 0 Profile, .env unverändert)",
+    bootstrap_bazarr_defaults_lbl: "Getrenntes Opt-in: provider-freie Bazarr-1.x-Defaults (auto_update=false, utf8_encode, eingebettete Untertitel, subfolder=current; 0 Provider, keine Auth-Änderung)",
     bootstrap_arr_unmonitor_lbl: "Getrenntes Opt-in: autoUnmonitorPreviouslyDownloaded* (verhindert Nachladen nach manueller/Retention-Löschung)",
     bootstrap_arr_empty_dirs_lbl: "Getrenntes Opt-in: deleteEmptyFolders (nur leere Ordner bei Arr-Scans; kein sofortiger Scan/Delete)",
+    bootstrap_arr_remove_completed_lbl: "Getrenntes Opt-in: removeCompletedDownloads am Radarr/Sonarr-SABnzbd-Client (Standard aus zum Verlaufserhalt)",
+    bootstrap_arr_remove_failed_lbl: "Getrenntes Opt-in: removeFailedDownloads am Radarr/Sonarr-SABnzbd-Client (Standard aus für Fehlerdiagnose)",
     bootstrap_preset_backup_note: "Secret-freier Preset-Backup-Snapshot vor Änderung gespeichert (Modus 0600).",
     preview_bootstrap_btn: "API-Verknüpfungen prüfen (Vorschau)",
     bootstrap_confirm_lbl: "Alle geplanten Verknüpfungen oben geprüft — Anwendung autorisieren (0 Indexer, .env unverändert)",
@@ -420,25 +438,48 @@ function parseBootstrapDelayInput() {
   return { valid: true, value: parsed };
 }
 
+function parseBootstrapDelayBypassInput(delayVal) {
+  const input = document.getElementById("bootstrap-delay-bypass-input");
+  if (!input) return { valid: true, value: 0 };
+  if (input.validity && input.validity.badInput) return { valid: false, value: null };
+  const raw = String(input.value || "").trim();
+  if (!/^\d+$/.test(raw)) return { valid: false, value: null };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return { valid: false, value: null };
+  if (parsed !== 0 && (parsed < 1 || parsed > 100000 || !delayVal || delayVal <= 0)) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: parsed };
+}
+
 function syncBootstrapDelayUi() {
   const input = document.getElementById("bootstrap-delay-input");
   const errEl = document.getElementById("bootstrap-delay-error");
+  const bpInput = document.getElementById("bootstrap-delay-bypass-input");
+  const bpErrEl = document.getElementById("bootstrap-delay-bypass-error");
   const prevBtn = document.getElementById("preview-bootstrap-btn");
   const execBtn = document.getElementById("execute-bootstrap-btn");
   const res = parseBootstrapDelayInput();
+  const bpRes = parseBootstrapDelayBypassInput(res.valid ? res.value : 0);
+  const allValid = res.valid && bpRes.valid;
   if (input) input.setAttribute("aria-invalid", res.valid ? "false" : "true");
   if (errEl) {
     errEl.textContent = res.valid ? "" : ui("bootstrap_delay_err");
     errEl.classList.toggle("hidden", res.valid);
   }
-  if (!res.valid) {
+  if (bpInput) bpInput.setAttribute("aria-invalid", bpRes.valid ? "false" : "true");
+  if (bpErrEl) {
+    bpErrEl.textContent = bpRes.valid ? "" : ui("bootstrap_delay_bypass_err");
+    bpErrEl.classList.toggle("hidden", bpRes.valid);
+  }
+  if (!allValid) {
     if (prevBtn) prevBtn.disabled = true;
     if (execBtn) execBtn.disabled = true;
   } else {
     if (prevBtn && prevBtn.textContent !== ui("busy_previewing")) prevBtn.disabled = false;
     if (execBtn && execBtn.textContent !== ui("busy_bootstrapping")) execBtn.disabled = false;
   }
-  return res;
+  return { valid: allValid, value: res.value, bypassValue: bpRes.value };
 }
 
 function ui(key) {
@@ -571,6 +612,10 @@ function applyStaticLabels() {
   document.getElementById("apply-step1-desc").textContent = ui("apply_step1_desc");
   document.getElementById("prepare-apply-btn").textContent = ui("prepare_apply_btn");
   document.getElementById("apply-overwrite-lbl").textContent = ui("apply_overwrite_lbl");
+  const svBadge = document.getElementById("schema-version-badge");
+  if (svBadge && state.schema && state.schema.schema_version) {
+    svBadge.textContent = `v${state.schema.schema_version} schema`;
+  }
   document.getElementById("apply-risk-lbl").textContent = ui("apply_risk_lbl");
   document.getElementById("apply-confirm-lbl").textContent = ui("apply_confirm_lbl");
   document.getElementById("execute-apply-btn").textContent = ui("execute_apply_btn");
@@ -596,11 +641,19 @@ function applyStaticLabels() {
   document.getElementById("bootstrap-jf-naming-lbl").textContent = ui("bootstrap_jf_naming_lbl");
   document.getElementById("bootstrap-delay-lbl").textContent = ui("bootstrap_delay_lbl");
   document.getElementById("bootstrap-delay-desc").textContent = ui("bootstrap_delay_desc");
+  document.getElementById("bootstrap-delay-bypass-lbl").textContent = ui("bootstrap_delay_bypass_lbl");
+  document.getElementById("bootstrap-delay-bypass-desc").textContent = ui("bootstrap_delay_bypass_desc");
+  document.getElementById("bootstrap-jf-realtime-lbl").textContent = ui("bootstrap_jf_realtime_lbl");
   document.getElementById("bootstrap-sab-host-lbl").textContent = ui("bootstrap_sab_host_lbl");
   document.getElementById("bootstrap-sab-low-impact-lbl").textContent = ui("bootstrap_sab_low_impact_lbl");
+  document.getElementById("bootstrap-sab-safety-lbl").textContent = ui("bootstrap_sab_safety_lbl");
+  document.getElementById("bootstrap-prowlarr-anime-lbl").textContent = ui("bootstrap_prowlarr_anime_lbl");
   document.getElementById("bootstrap-bazarr-link-lbl").textContent = ui("bootstrap_bazarr_link_lbl");
+  document.getElementById("bootstrap-bazarr-defaults-lbl").textContent = ui("bootstrap_bazarr_defaults_lbl");
   document.getElementById("bootstrap-arr-unmonitor-lbl").textContent = ui("bootstrap_arr_unmonitor_lbl");
   document.getElementById("bootstrap-arr-empty-dirs-lbl").textContent = ui("bootstrap_arr_empty_dirs_lbl");
+  document.getElementById("bootstrap-arr-remove-completed-lbl").textContent = ui("bootstrap_arr_remove_completed_lbl");
+  document.getElementById("bootstrap-arr-remove-failed-lbl").textContent = ui("bootstrap_arr_remove_failed_lbl");
   document.getElementById("preview-bootstrap-btn").textContent = ui("preview_bootstrap_btn");
   document.getElementById("bootstrap-confirm-lbl").textContent = ui("bootstrap_confirm_lbl");
   document.getElementById("execute-bootstrap-btn").textContent = ui("execute_bootstrap_btn");
@@ -885,6 +938,10 @@ function renderWizard() {
           }
           sel.addEventListener("change", () => { state.config.options[opt.id] = sel.value; refreshPlan(); });
           control = el("div", {}, [el("strong", { text: loc.title }), sel]);
+        } else if (opt.type === "string" || opt.type === "path") {
+          const inp = el("input", { type: "text", class: "option-control", value: String(cur ?? "") });
+          inp.addEventListener("change", () => { state.config.options[opt.id] = inp.value; refreshPlan(); });
+          control = el("div", {}, [el("strong", { text: loc.title }), inp]);
         } else {
           const inp = el("input", { type: "number", class: "option-control", value: String(cur), min: opt.min, max: opt.max, step: opt.type === "float" ? "0.5" : "1" });
           inp.addEventListener("change", () => {
@@ -1357,7 +1414,20 @@ function bindEvents() {
     resetBootstrapNonce();
   });
   document.getElementById("bootstrap-preset-lang-select").addEventListener("change", resetBootstrapNonce);
-  for (const elId of ["bootstrap-jf-naming-cb", "bootstrap-sab-host-cb", "bootstrap-sab-low-impact-cb", "bootstrap-bazarr-link-cb", "bootstrap-arr-unmonitor-cb", "bootstrap-arr-empty-dirs-cb"]) {
+  for (const elId of [
+    "bootstrap-jf-naming-cb",
+    "bootstrap-jf-realtime-cb",
+    "bootstrap-sab-host-cb",
+    "bootstrap-sab-low-impact-cb",
+    "bootstrap-sab-safety-cb",
+    "bootstrap-prowlarr-anime-cb",
+    "bootstrap-bazarr-link-cb",
+    "bootstrap-bazarr-defaults-cb",
+    "bootstrap-arr-unmonitor-cb",
+    "bootstrap-arr-empty-dirs-cb",
+    "bootstrap-arr-remove-completed-cb",
+    "bootstrap-arr-remove-failed-cb",
+  ]) {
     document.getElementById(elId).addEventListener("change", resetBootstrapNonce);
   }
   const onDelayMutate = () => {
@@ -1366,17 +1436,26 @@ function bindEvents() {
   };
   document.getElementById("bootstrap-delay-input").addEventListener("input", onDelayMutate);
   document.getElementById("bootstrap-delay-input").addEventListener("change", onDelayMutate);
+  document.getElementById("bootstrap-delay-bypass-input").addEventListener("input", onDelayMutate);
+  document.getElementById("bootstrap-delay-bypass-input").addEventListener("change", onDelayMutate);
   const readBootstrapExtras = () => {
     const delayCheck = syncBootstrapDelayUi();
     if (!delayCheck.valid) return null;
     return {
+      enable_jellyfin_realtime_monitor: document.getElementById("bootstrap-jf-realtime-cb").checked,
       jellyfin_id_naming: document.getElementById("bootstrap-jf-naming-cb").checked,
       delay_minutes: delayCheck.value,
+      delay_bypass_cf_score: delayCheck.bypassValue,
       sab_allow_internal_host: document.getElementById("bootstrap-sab-host-cb").checked,
       sab_low_impact: document.getElementById("bootstrap-sab-low-impact-cb").checked,
+      sab_safety: document.getElementById("bootstrap-sab-safety-cb").checked,
+      prowlarr_anime_categories: document.getElementById("bootstrap-prowlarr-anime-cb").checked,
       bazarr_link: document.getElementById("bootstrap-bazarr-link-cb").checked,
+      bazarr_defaults: document.getElementById("bootstrap-bazarr-defaults-cb").checked,
       arr_auto_unmonitor: document.getElementById("bootstrap-arr-unmonitor-cb").checked,
       arr_delete_empty_folders: document.getElementById("bootstrap-arr-empty-dirs-cb").checked,
+      arr_remove_completed: document.getElementById("bootstrap-arr-remove-completed-cb").checked,
+      arr_remove_failed: document.getElementById("bootstrap-arr-remove-failed-cb").checked,
     };
   };
   document.getElementById("preview-bootstrap-btn").addEventListener("click", (ev) => withBusyButton(ev.currentTarget, "busy_previewing", async () => {

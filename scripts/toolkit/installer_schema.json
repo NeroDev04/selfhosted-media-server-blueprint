@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "title": "Self-Hosted Media Server Blueprint Installer Schema",
   "description": "Machine-readable, versioned configuration schema shared by the guided CLI installer and future web control panel. Contains zero secrets and zero invented features; every entry maps directly to docker-compose.yml, compose/*.yml, .env.example, and existing scripts.",
   "secret_env_keys": [
@@ -571,6 +571,45 @@
       "risk_level": "low"
     },
     {
+      "id": "media_sync_lang",
+      "env_key": "MEDIA_SYNC_LANG",
+      "category": "notifications",
+      "type": "enum",
+      "choices": ["en", "de"],
+      "title": "MediaSync Notification Language",
+      "description": "Selects English (default) or German for media-sync logs, event cards, and Discord alerts.",
+      "prerequisites": [],
+      "impact": "Changes localized message strings only; technical IDs and safety gates stay unchanged.",
+      "default": "en",
+      "risk_level": "low"
+    },
+    {
+      "id": "notify_lang",
+      "env_key": "NOTIFY_LANG",
+      "category": "notifications",
+      "type": "enum",
+      "choices": ["", "en", "de"],
+      "title": "Legacy Notification Language Fallback (NOTIFY_LANG)",
+      "description": "Optional legacy fallback used by Compose only when MEDIA_SYNC_LANG is unset.",
+      "prerequisites": [],
+      "impact": "Leave empty to use MEDIA_SYNC_LANG explicitly.",
+      "default": "",
+      "risk_level": "low"
+    },
+    {
+      "id": "media_sync_install_banners",
+      "env_key": "MEDIA_SYNC_INSTALL_BANNERS",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Install Optional Cinema Banner Dependencies",
+      "description": "Build-time opt-in adding pinned Pillow and Noto fonts from requirements-banners.txt for modern Discord banner PNGs.",
+      "prerequisites": ["Rebuild media-sync image after changing (`docker compose --profile automation build media-sync`)."],
+      "impact": "Increases media-sync image size and installs pillow==13.0.0 (ImageMath unused; track GHSA-rr9w-vmjp-9cg9 until upstream patch ships).",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
       "id": "discord_card_style",
       "env_key": "DISCORD_CARD_STYLE",
       "category": "notifications",
@@ -624,6 +663,73 @@
       "impact": "Keep enabled for privacy; disabling exposes release names and paths to webhook recipients.",
       "default": true,
       "risk_level": "low"
+    },
+    {
+      "id": "media_sync_live_cards_mode",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_MODE",
+      "category": "notifications",
+      "type": "enum",
+      "choices": ["simple", "pipeline"],
+      "title": "Live Card Display Mode",
+      "description": "Choose simple queue embeds (default) or pipeline-grouped cards combining request, download, and import stages.",
+      "prerequisites": ["Profile `automation` and `media_sync_live_cards` enabled."],
+      "impact": "Changes Discord embed grouping only; does not enable extra API mutations.",
+      "default": "simple",
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "media_sync_live_cards_show_requester",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_SHOW_REQUESTER",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Show Seerr Requester Name in Live Cards",
+      "description": "Optionally displays the Seerr requester name on pipeline cards.",
+      "prerequisites": ["Profile `requests` and `media_sync_live_cards` enabled."],
+      "impact": "PRIVACY: shares requester display names with webhook channel recipients.",
+      "default": false,
+      "risk_level": "medium",
+      "security_sensitive": true,
+      "requires_profiles": ["automation", "requests"]
+    },
+    {
+      "id": "media_sync_live_cards_show_storage",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_SHOW_STORAGE",
+      "category": "notifications",
+      "type": "bool",
+      "title": "Show Free Storage Summary in Live Cards",
+      "description": "Optionally appends free disk space percentages to pipeline cards.",
+      "prerequisites": ["Profile `automation` and `media_sync_live_cards` enabled."],
+      "impact": "Exposes aggregate free/used storage numbers to webhook recipients.",
+      "default": false,
+      "risk_level": "low",
+      "requires_profiles": ["automation"]
+    },
+    {
+      "id": "media_sync_live_cards_poster_hosts",
+      "env_key": "MEDIA_SYNC_LIVE_CARDS_POSTER_HOSTS",
+      "category": "notifications",
+      "type": "string",
+      "title": "Allowed Poster/Backdrop Image Hosts",
+      "description": "Comma-separated HTTPS hostname allowlist for optional cinema banner poster/backdrop fetches (leave empty to disable fetches).",
+      "prerequisites": [],
+      "impact": "Restricts outbound SSRF-safe artwork requests strictly to exact hostnames (no wildcards, schemes, or paths).",
+      "default": "image.tmdb.org,images.tmdb.org,artworks.thetvdb.com",
+      "risk_level": "medium",
+      "security_sensitive": true
+    },
+    {
+      "id": "recyclarr_mem_limit",
+      "env_key": "RECYCLARR_MEM_LIMIT",
+      "category": "media",
+      "type": "string",
+      "title": "Recyclarr Memory Limit",
+      "description": "Container memory cap for Recyclarr v9 server and concurrent `exec recyclarr sync --preview` runs.",
+      "prerequisites": ["Profile `quality-profiles` enabled."],
+      "impact": "Values below 384m can trigger cgroup OOMKilled (exit 137) during `sync --preview`.",
+      "default": "384m",
+      "risk_level": "low",
+      "requires_profiles": ["quality-profiles"]
     },
     {
       "id": "media_sync_live_cards_delete_on_complete",

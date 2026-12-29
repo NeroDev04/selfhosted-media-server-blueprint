@@ -264,6 +264,17 @@ def _run_readonly_suite(
                     key_selectors=["#wizard-prev", "#wizard-next"],
                 )
 
+                # Verify schema 1.1.0 string options render as text inputs (never number inputs) & badge synced
+                badge_txt = page.locator("#schema-version-badge").inner_text()
+                assert "1.1.0" in badge_txt, f"Stale schema version badge: {badge_txt!r}"
+                page.locator("#wizard-steps .step-chip").nth(3).click()
+                page.wait_for_timeout(150)
+                text_vals = page.locator("#wizard-body input[type='text']").evaluate_all("els => els.map(e => e.value)")
+                assert "384m" in text_vals, f"Expected recyclarr_mem_limit text input with '384m', got {text_vals}"
+                assert "image.tmdb.org,images.tmdb.org,artworks.thetvdb.com" in text_vals, (
+                    f"Expected poster hosts text input, got {text_vals}"
+                )
+
                 # Plan preview (read-only)
                 page.click("#nav-plan")
                 page.wait_for_timeout(200)
@@ -407,10 +418,21 @@ def _run_apply_suite(
                     key_selectors=["#apply-result", "#start-confirm-box"],
                 )
 
-                # Step 3: Delay-input validation (input event blocks Preview/Apply, translates EN/DE, clears nonce)
-                assert not page.locator("#bootstrap-sab-host-cb").is_checked()
-                assert not page.locator("#bootstrap-bazarr-link-cb").is_checked()
+                # Step 3: Delay & WP-4 controls validation (defaults OFF / 0, translates EN/DE, clears nonce)
+                for wp4_cb in (
+                    "#bootstrap-jf-realtime-cb",
+                    "#bootstrap-sab-host-cb",
+                    "#bootstrap-sab-safety-cb",
+                    "#bootstrap-prowlarr-anime-cb",
+                    "#bootstrap-bazarr-link-cb",
+                    "#bootstrap-bazarr-defaults-cb",
+                    "#bootstrap-arr-remove-completed-cb",
+                    "#bootstrap-arr-remove-failed-cb",
+                ):
+                    assert not page.locator(wp4_cb).is_checked(), f"{wp4_cb} must default unchecked"
                 delay_inp = page.locator("#bootstrap-delay-input")
+                bypass_inp = page.locator("#bootstrap-delay-bypass-input")
+                assert bypass_inp.input_value() == "0", bypass_inp.input_value()
                 for bad_val in ("", "5", "1441", "12.5"):
                     delay_inp.fill(bad_val)
                     page.locator("#bootstrap-delay-error").wait_for(state="visible", timeout=2000)
@@ -421,8 +443,29 @@ def _run_apply_suite(
                 err_after = page.locator("#bootstrap-delay-error").inner_text()
                 assert err_before.strip() and err_after.strip() and err_before != err_after, "Delay error must translate on lang switch"
                 _switch_lang(page, lang)
+
+                # Negative check: CF bypass score > 0 with delay_minutes=0 must block preview/apply
+                delay_inp.fill("0")
+                bypass_inp.fill("10000")
+                page.locator("#bootstrap-delay-bypass-error").wait_for(state="visible", timeout=2000)
+                assert page.locator("#preview-bootstrap-btn").is_disabled(), "Preview must be disabled for bypass score without delay"
+                assert bypass_inp.get_attribute("aria-invalid") == "true"
+                bp_err_before = page.locator("#bootstrap-delay-bypass-error").inner_text()
+                _switch_lang(page, other)
+                bp_err_after = page.locator("#bootstrap-delay-bypass-error").inner_text()
+                assert bp_err_before.strip() and bp_err_after.strip() and bp_err_before != bp_err_after, "Bypass error must translate on lang switch"
+                _switch_lang(page, lang)
+
+                # Out-of-range CF bypass score with valid delay must stay disabled
                 delay_inp.fill("180")
+                bypass_inp.fill("100001")
+                page.locator("#bootstrap-delay-bypass-error").wait_for(state="visible", timeout=2000)
+                assert page.locator("#preview-bootstrap-btn").is_disabled(), "Preview must be disabled for bypass=100001"
+
+                # Valid delay + bypass score re-enables preview cleanly
+                bypass_inp.fill("10000")
                 assert page.locator("#bootstrap-delay-error").is_hidden()
+                assert page.locator("#bootstrap-delay-bypass-error").is_hidden()
                 assert page.locator("#preview-bootstrap-btn").is_enabled()
 
                 # Step 3: Preset UI + Bootstrap read-only preview (shows missing keys / warnings cleanly, 0 mutations)
@@ -434,12 +477,18 @@ def _run_apply_suite(
                 page.locator("#bootstrap-summary").wait_for(state="visible", timeout=8000)
                 page.locator("#bootstrap-result").wait_for(state="visible", timeout=8000)
                 assert page.locator("#bootstrap-table-wrap").is_visible()
+                # Toggling a WP-4 checkbox after preview immediately clears nonce/confirm box
+                page.check("#bootstrap-jf-realtime-cb")
+                assert page.locator("#bootstrap-confirm-box").is_hidden()
+                page.uncheck("#bootstrap-jf-realtime-cb")
                 # Typing an invalid delay after preview immediately invalidates any confirm box / nonce
                 delay_inp.fill("7")
                 assert page.locator("#bootstrap-confirm-box").is_hidden()
                 assert page.locator("#preview-bootstrap-btn").is_disabled()
                 delay_inp.fill("0")
+                bypass_inp.fill("0")
                 assert page.locator("#bootstrap-delay-error").is_hidden()
+                assert page.locator("#bootstrap-delay-bypass-error").is_hidden()
                 assert page.locator("#preview-bootstrap-btn").is_enabled()
                 _snap(
                     page,
@@ -447,7 +496,7 @@ def _run_apply_suite(
                     shots,
                     filename=f"{arch}_apply_{lang}_{vp_name}_04_bootstrap_presets.png",
                     token=token,
-                    key_selectors=["#preview-bootstrap-btn", "#bootstrap-preset-select"],
+                    key_selectors=["#preview-bootstrap-btn", "#bootstrap-preset-select", "#bootstrap-jf-realtime-cb", "#bootstrap-sab-safety-cb"],
                 )
 
                 assert not external_blocks, f"Unexpected external requests blocked: {external_blocks}"

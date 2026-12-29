@@ -5,7 +5,7 @@ English | [Deutsch](ROADMAP.de.md) | [← Back to README](README.md)
 This roadmap prioritizes the next engineering stages toward reliable, secure, **plug-and-play setup for own or lawfully obtained/authorized media** — while keeping personal providers, indexers, and user accounts strictly individual and locally managed.
 
 > [!NOTE]
-> **Status:** **All 7 prioritized roadmap milestones (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)**, the **Jellyfin 12 `BoxSet` timing test fix** (PR #24), and the **standalone `install.py --apply --yes` clean-host E2E** (`tests/installer_clean_host_e2e.sh` in `e2e-clean-host.yml`, native `amd64`/`arm64`) are **implemented** (see individual honest scope/limits below). Existing safe defaults and security boundaries remain unchanged on `main`.
+> **Status:** **All 7 prioritized roadmap milestones (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)**, the **Jellyfin 12 `BoxSet` timing test fix** (PR #24), the **standalone `install.py --apply --yes` clean-host E2E** (`tests/installer_clean_host_e2e.sh` in `e2e-clean-host.yml`, native `amd64`/`arm64`), and the **post-beta.2 hardening, preset & parity wave** (`oom_score_adj` expert defaults, `pending_alerts` integrity retry, dry-run lock-free `media_sync` + heartbeat `fsync`, backup device guards, opt-in presets across Radarr/Sonarr/Prowlarr/SABnzbd/Bazarr/Jellyfin, schema `1.1.0`, full Web Panel parity for all 14 bootstrap opt-ins, and static parity tests `tests/test_wp4_parity.py`) are **implemented** (see individual honest scope/limits below). Existing safe defaults and security boundaries remain unchanged on `main`.
 
 ## Non-Negotiable Principles & Security Boundaries
 

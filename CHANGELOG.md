@@ -9,6 +9,15 @@ All notable public changes to **Self-Hosted Media Server Blueprint** are documen
 
 ---
 
+## Unreleased (since `v0.4.0-beta.2`)
+
+- **Hardening & resilience (`#85`):** Neutral portable `${<SVC>_OOM_SCORE_ADJ:-0}` across all 20 services + thermal overlay (rootful suggestions commented in `.env.example`, zero extra capabilities), bounded persistent `pending_alerts` retry queue in `media_integrity_guard.py watch` (`0600`+`fsync`), lock-free `media_sync.py --once --dry-run` + heartbeat `fsync`, and `backup_configs.sh` `BACKUP_DEV`/`CONFIG_DEV`/`DATA_DEV != MIRROR_DEV` guard + `MIN_SQLITE_DBS=0` warning.
+- **Decisions, retention & runtime hygiene (`#86`, `#87`):** Deprecated/removed unused `SSD_EMERGENCY_FREE_GB` (non-fatal `--config-check` warning), documented `build_panorama_embed_payload()` as a read-only preview helper, hardened `sab_queue_control` (`active_target_nzos`, `series_aliases`, `episode_by_nzo`), `sync_auto_retention` (`exhausted_alert` / Stage-1/2 resume persistence), and wired `MissingItemTracker.prune()` into `MediaSyncRuntime.run_cycle()`.
+- **Opt-in first-run presets & checklists (`#88`):** Added `--delay-bypass-cf-score`, `--arr-remove-completed`, `--arr-remove-failed`, `--prowlarr-anime-categories`, `--sab-safety`, `--bazarr-defaults`, Jellyfin resume/metrics allowlist keys, Seerr least-privilege checklist, `templates/maintainerr/` non-executable rule reference, and Recyclarr naming-coordination docs.
+- **Schema `1.1.0`, Web Panel parity & docs:** Bumped `installer_schema.json` to `1.1.0` (backwards-compatible with `1.0.0`, adding `MEDIA_SYNC_LANG`, `NOTIFY_LANG` fallback, `MEDIA_SYNC_INSTALL_BANNERS`, `MEDIA_SYNC_LIVE_CARDS_MODE`, `MEDIA_SYNC_LIVE_CARDS_SHOW_REQUESTER`, `MEDIA_SYNC_LIVE_CARDS_SHOW_STORAGE`, `MEDIA_SYNC_LIVE_CARDS_POSTER_HOSTS`, `RECYCLARR_MEM_LIMIT`), added `string` option support in both CLI & Web wizards, kept 21 `*_OOM_SCORE_ADJ` keys on `EXPERT_COMPOSE_ONLY_ALLOWLIST`, mirrored all 14 bootstrap opt-ins in `scripts/web_panel.py`, added static parity test `tests/test_wp4_parity.py`, extended Playwright visual E2E, and synced EN/DE documentation.
+
+---
+
 ## `v0.4.0-beta.2` (Pre-release — 2026-12-29)
 
 **Status:** Public Beta pre-release (**not** `latest` / stable; no production guarantee)

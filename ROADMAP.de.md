@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Alle 7 priorisierten Roadmap-Etappen (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)**, der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sowie der **eigenständige `install.py --apply --yes`-Clean-Host-E2E** (`tests/installer_clean_host_e2e.sh` in `e2e-clean-host.yml`, nativ `amd64`/`arm64`) sind **umgesetzt** (ehrliche Einzelabgrenzungen unten). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Alle 7 priorisierten Roadmap-Etappen (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)**, der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24), der **eigenständige `install.py --apply --yes`-Clean-Host-E2E** (`tests/installer_clean_host_e2e.sh` in `e2e-clean-host.yml`, nativ `amd64`/`arm64`) sowie die **Härtungs-, Preset- und Paritätswelle nach `v0.4.0-beta.2`** (`oom_score_adj`-Experten-Defaults, `pending_alerts`-Integritäts-Retry, lockfreies Dry-run + Heartbeat-`fsync`, Backup-Geräteguards, opt-in Presets für Radarr/Sonarr/Prowlarr/SABnzbd/Bazarr/Jellyfin, Schema `1.1.0`, volle Web-Panel-Spiegelung aller 14 Bootstrap-Opt-ins und statischer Paritätstest `tests/test_wp4_parity.py`) sind **umgesetzt** (ehrliche Einzelabgrenzungen unten). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 

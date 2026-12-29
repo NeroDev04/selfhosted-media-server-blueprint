@@ -318,6 +318,13 @@ class WebPanelTests(unittest.TestCase):
         st_sec, _, _ = self._req("POST", "/api/plan", body=json.dumps({"config": bad_cfg}), headers=hdrs)
         self.assertEqual(st_sec, 400)
 
+        # Unhashable schema_version must return 400 (never TypeError -> 500)
+        for bad_ver in (["1.0.0"], {"v": "1.0.0"}):
+            st_bv, _, _ = self._req(
+                "POST", "/api/plan", body=json.dumps({"config": {**cfg, "schema_version": bad_ver}}), headers=hdrs
+            )
+            self.assertEqual(st_bv, 400, bad_ver)
+
         # Invalid combination caught by /api/validate and localized in /api/plan?lang=de (no mutation)
         bad_combo = ic.default_config(ic.load_schema())
         bad_combo["overlays"] = ["integrity-hooks"]
@@ -1093,23 +1100,87 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     self.assertFalse(pp_obj["preset_backup_saved"])
                     self.assertFalse((state_file.parent / "bootstrap-presets-backup.json").exists())
 
-                    # Block B/C extra preset validation (reject bool-as-int, out-of-range delay, non-bool flags -> 400)
+                    # Block B/C/WP-4 extra preset validation (reject bool-as-int, out-of-range delay/CF bypass, non-bool flags -> 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": True}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 10}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 1500}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 0, "delay_bypass_cf_score": 10000}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 180, "delay_bypass_cf_score": 100001}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 180, "delay_bypass_cf_score": True}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "enable_jellyfin_realtime_monitor": "true"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "arr_remove_completed": 1}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "arr_remove_failed": "yes"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "prowlarr_anime_categories": "true"}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_low_impact": "yes"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_safety": 1}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_allow_internal_host": 1}, sess_a)[0], 400)
                     self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "bazarr_link": "true"}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "bazarr_defaults": "true"}, sess_a)[0], 400)
 
-                    # Nonce issued for delay_minutes=0 MUST be rejected when apply flips delay_minutes=180 or bazarr_link/sab_allow_internal_host (409 drift)
-                    prev_no_delay = json.loads(
-                        self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none", "delay_minutes": 0}, sess_a)[2]
+                    # WP-4 preview defaults stay OFF / 0; explicit opt-ins echo cleanly with 0 secrets
+                    prev_wp4_off = json.loads(
+                        self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none"}, sess_a)[2]
                     )
+                    for k_bool in (
+                        "enable_jellyfin_realtime_monitor",
+                        "arr_remove_completed",
+                        "arr_remove_failed",
+                        "prowlarr_anime_categories",
+                        "sab_safety",
+                        "bazarr_defaults",
+                    ):
+                        self.assertIs(prev_wp4_off[k_bool], False, k_bool)
+                    self.assertEqual(prev_wp4_off["delay_bypass_cf_score"], 0)
+
+                    st_wp4_on, _, raw_wp4_on = self._req(
+                        p_port,
+                        "POST",
+                        "/api/bootstrap/preview",
+                        {
+                            "config": cfg_both,
+                            "preset_profile": "conservative",
+                            "preset_lang": "de",
+                            "enable_jellyfin_realtime_monitor": True,
+                            "delay_minutes": 180,
+                            "delay_bypass_cf_score": 10000,
+                            "arr_remove_completed": True,
+                            "arr_remove_failed": True,
+                            "prowlarr_anime_categories": True,
+                            "sab_safety": True,
+                            "bazarr_defaults": True,
+                            "lang": "de",
+                        },
+                        sess_a,
+                    )
+                    self.assertEqual(st_wp4_on, 200, raw_wp4_on)
+                    wp4_on = json.loads(raw_wp4_on)
+                    self.assertIs(wp4_on["enable_jellyfin_realtime_monitor"], True)
+                    self.assertEqual(wp4_on["delay_bypass_cf_score"], 10000)
+                    self.assertIs(wp4_on["arr_remove_completed"], True)
+                    self.assertIs(wp4_on["arr_remove_failed"], True)
+                    self.assertIs(wp4_on["prowlarr_anime_categories"], True)
+                    self.assertIs(wp4_on["sab_safety"], True)
+                    self.assertIs(wp4_on["bazarr_defaults"], True)
+                    self.assertFalse(wp4_on["preset_backup_saved"])
+                    for sec in all_secrets:
+                        self.assertNotIn(sec, raw_wp4_on.decode("utf-8"))
+
+                    # Nonce issued for defaults MUST be rejected when apply flips any Block B/C/WP-4 flag (409 drift)
                     for drifted in (
                         {"delay_minutes": 180},
+                        {"delay_minutes": 180, "delay_bypass_cf_score": 10000},
+                        {"enable_jellyfin_realtime_monitor": True},
+                        {"arr_remove_completed": True},
+                        {"arr_remove_failed": True},
+                        {"prowlarr_anime_categories": True},
+                        {"sab_safety": True},
                         {"sab_allow_internal_host": True},
                         {"bazarr_link": True},
+                        {"bazarr_defaults": True},
                     ):
+                        prev_no_delay = json.loads(
+                            self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none", "delay_minutes": 0}, sess_a)[2]
+                        )
                         st_ddrift, _, raw_ddrift = self._req(
                             p_port,
                             "POST",

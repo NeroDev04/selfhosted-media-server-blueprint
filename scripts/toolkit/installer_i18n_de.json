@@ -1,6 +1,6 @@
 {
   "lang": "de",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "risk_levels": {
     "low": "NIEDRIG",
     "medium": "MITTEL",
@@ -372,11 +372,59 @@
       "prerequisites": ["Profil `automation`, `notify_format=discord` und lokale Discord-NOTIFY_WEBHOOK_URL in .env."],
       "impact": "Sendet und bearbeitet Webhook-Nachrichten bei aktiven Downloads."
     },
+    "media_sync_lang": {
+      "title": "MediaSync-Benachrichtigungssprache",
+      "description": "Wählt Englisch (Standard) oder Deutsch für MediaSync-Logs, Ereigniskarten und Discord-Alerts.",
+      "prerequisites": [],
+      "impact": "Ändert nur lokalisierte Meldungstexte; technische IDs und Sicherheitsgates bleiben unverändert."
+    },
+    "notify_lang": {
+      "title": "Legacy-Sprach-Fallback (NOTIFY_LANG)",
+      "description": "Optionaler Fallback in Compose, der nur greift, wenn MEDIA_SYNC_LANG nicht gesetzt ist.",
+      "prerequisites": [],
+      "impact": "Leer lassen, um MEDIA_SYNC_LANG explizit zu nutzen."
+    },
+    "media_sync_install_banners": {
+      "title": "Optionale Kino-Banner-Abhängigkeiten installieren",
+      "description": "Build-Opt-in für gepinntes Pillow und Noto-Schriften aus requirements-banners.txt für moderne Discord-Banner-PNGs.",
+      "prerequisites": ["media-sync-Image nach Änderung neu bauen (`docker compose --profile automation build media-sync`)."],
+      "impact": "Vergrößert das media-sync-Image und installiert pillow==13.0.0 (ImageMath ungenutzt; GHSA-rr9w-vmjp-9cg9 beobachten, bis ein Upstream-Patch vorliegt)."
+    },
     "media_sync_live_cards_minimize_data": {
       "title": "Datenminimierung in Discord-Fortschrittskarten",
       "description": "Entfernt rohe Release-Dateinamen und Dateipfade aus Discord-Fortschrittskarten.",
       "prerequisites": [],
       "impact": "Aus Datenschutzgründen aktiviert lassen; Deaktivierung legt Release-Namen und Pfade gegenüber Webhook-Empfängern offen."
+    },
+    "media_sync_live_cards_mode": {
+      "title": "Live-Karten-Anzeigemodus",
+      "description": "Wählt einfache Queue-Embeds (Standard) oder Pipeline-gruppierte Karten für Anfrage-, Download- und Import-Stufen.",
+      "prerequisites": ["Profil `automation` und `media_sync_live_cards` aktiv."],
+      "impact": "Ändert nur die Gruppierung der Discord-Embeds; aktiviert keine zusätzlichen API-Mutationen."
+    },
+    "media_sync_live_cards_show_requester": {
+      "title": "Seerr-Anfragesteller in Live-Karten anzeigen",
+      "description": "Zeigt den Seerr-Anfragestellernamen optional auf Pipeline-Karten an.",
+      "prerequisites": ["Profil `requests` und `media_sync_live_cards` aktiv."],
+      "impact": "DATENSCHUTZ: teilt Anzeigenamen mit den Empfängern des Webhook-Kanals."
+    },
+    "media_sync_live_cards_show_storage": {
+      "title": "Freien Speicher in Live-Karten anzeigen",
+      "description": "Hängt optional freie Speicherplatz-Anteile an Pipeline-Karten an.",
+      "prerequisites": ["Profil `automation` und `media_sync_live_cards` aktiv."],
+      "impact": "Macht aggregierte Belegungszahlen für Webhook-Empfänger sichtbar."
+    },
+    "media_sync_live_cards_poster_hosts": {
+      "title": "Erlaubte Poster-/Backdrop-Hosts",
+      "description": "Kommagetrennte HTTPS-Hostnamen-Allowlist für optionale Kino-Banner-Grafiken (leer lassen zum Deaktivieren).",
+      "prerequisites": [],
+      "impact": "Beschränkt ausgehende SSRF-geschützte Abrufe strikt auf exakte Hostnamen (keine Wildcards, Schemas oder Pfade)."
+    },
+    "recyclarr_mem_limit": {
+      "title": "Recyclarr-Speicherlimit",
+      "description": "Container-Speicherobergrenze für den Recyclarr-v9-Server und parallele `exec recyclarr sync --preview`-Läufe.",
+      "prerequisites": ["Profil `quality-profiles` aktiv."],
+      "impact": "Werte unter 384m können bei `sync --preview` zu cgroup OOMKilled (Exit 137) führen."
     },
     "media_sync_live_cards_delete_on_complete": {
       "title": "Live-Cards nach Abschluss löschen",
@@ -744,6 +792,9 @@
     "No Jellyfin tvshows library found yet; enable Real-time monitoring when creating local libraries (NFS/SMB: use manual scan or 12h fallback).": "Noch keine Jellyfin-Serienbibliothek gefunden; beim Anlegen lokaler Bibliotheken Echtzeitüberwachung aktivieren (NFS/SMB: manueller Scan oder 12h-Fallback).",
     "Jellyfin first-import library scan exhausted retries on one or more empty libraries; inspect paths/permissions or run a manual scan.": "Jellyfin-Erstimport-Scan hat die Versuche für mindestens eine leere Bibliothek ausgeschöpft; Pfade/Rechte prüfen oder manuell scannen.",
     "Jellyfin first-import library scan is in retry backoff on one or more empty libraries.": "Jellyfin-Erstimport-Scan befindet sich für mindestens eine leere Bibliothek im Retry-Backoff.",
-    "one-shot completed cleanly": "One-Shot sauber abgeschlossen"
+    "one-shot completed cleanly": "One-Shot sauber abgeschlossen",
+    "options.media_sync_live_cards_poster_hosts must contain comma-separated exact hostnames only (no wildcards, schemes, or paths).": "options.media_sync_live_cards_poster_hosts darf nur kommagetrennte exakte Hostnamen enthalten (keine Wildcards, Schemas oder Pfade).",
+    "options.recyclarr_mem_limit must use a positive integer with k, m, or g suffix (e.g. 384m).": "options.recyclarr_mem_limit muss eine positive Ganzzahl mit Endung k, m oder g sein (z. B. 384m).",
+    "RECYCLARR_MEM_LIMIT below 384m may cause cgroup OOMKilled (exit 137) during `recyclarr sync --preview`.": "RECYCLARR_MEM_LIMIT unter 384m kann bei `recyclarr sync --preview` zu cgroup OOMKilled (Exit 137) führen."
   }
 }

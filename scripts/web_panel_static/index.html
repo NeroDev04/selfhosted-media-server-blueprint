@@ -41,7 +41,7 @@
         <span class="brand-mark" aria-hidden="true">◆</span>
         <div>
           <strong>Blueprint Panel</strong>
-          <div class="tiny muted">v1.0.0 schema</div>
+          <div class="tiny muted" id="schema-version-badge">v1.1.0 schema</div>
         </div>
       </div>
       <nav class="nav" aria-label="Primary">
@@ -207,7 +207,17 @@
                 <p class="tiny muted" id="bootstrap-delay-desc">E.g. 180 for DE-first waiting. Disables bypass-if-highest only on untouched default profile; preserves torrent setting verbatim.</p>
                 <p class="tiny alert-inline hidden" id="bootstrap-delay-error" role="alert"></p>
               </div>
+              <div>
+                <label for="bootstrap-delay-bypass-input" id="bootstrap-delay-bypass-lbl" class="stat-label">Delay bypass CF score (0 = off, 1–100000)</label>
+                <input type="number" id="bootstrap-delay-bypass-input" min="0" max="100000" step="1" value="0" aria-describedby="bootstrap-delay-bypass-desc bootstrap-delay-bypass-error">
+                <p class="tiny muted" id="bootstrap-delay-bypass-desc">Requires delay minutes &gt; 0. Sets bypassIfAboveCustomFormatScore (e.g. 10000); preserves torrent settings.</p>
+                <p class="tiny alert-inline hidden" id="bootstrap-delay-bypass-error" role="alert"></p>
+              </div>
             </div>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-jf-realtime-cb">
+              <span id="bootstrap-jf-realtime-lbl">Separate opt-in: enable Jellyfin EnableRealtimeMonitor on existing libraries (LOCAL drives only — not NFS/SMB)</span>
+            </label>
             <label class="option-toggle">
               <input type="checkbox" id="bootstrap-sab-host-cb">
               <span id="bootstrap-sab-host-lbl">Separate opt-in: add exact internal hostname (e.g. 'sabnzbd') to SABnzbd host_whitelist (never wildcard, host check stays ON)</span>
@@ -217,8 +227,20 @@
               <span id="bootstrap-sab-low-impact-lbl">SABnzbd 5.x low-impact/safety (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice -n 19, ionice -c3)</span>
             </label>
             <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-sab-safety-cb">
+              <span id="bootstrap-sab-safety-lbl">Separate opt-in: verify/enforce portable SABnzbd 5.x integrity defaults (safe_postproc, sfv_check, fail_hopeless_jobs, deobfuscate, enable_par_cleanup, flat_unpack=0, folder_rename, direct_unpack=0)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-prowlarr-anime-cb">
+              <span id="bootstrap-prowlarr-anime-lbl">Separate opt-in: set Sonarr animeSyncCategories=[5070] in Prowlarr (0 indexers created; keeps custom categories)</span>
+            </label>
+            <label class="option-toggle">
               <input type="checkbox" id="bootstrap-bazarr-link-cb">
               <span id="bootstrap-bazarr-link-lbl">Separate opt-in: link Bazarr 1.x to Radarr/Sonarr only (0 subtitle providers, 0 profiles, .env unchanged)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-bazarr-defaults-cb">
+              <span id="bootstrap-bazarr-defaults-lbl">Separate opt-in: safe provider-free Bazarr 1.x general defaults (auto_update=false, utf8_encode, embedded subs, subfolder=current; 0 providers, 0 auth changes)</span>
             </label>
             <label class="option-toggle">
               <input type="checkbox" id="bootstrap-arr-unmonitor-cb">
@@ -227,6 +249,14 @@
             <label class="option-toggle">
               <input type="checkbox" id="bootstrap-arr-empty-dirs-cb">
               <span id="bootstrap-arr-empty-dirs-lbl">Separate opt-in: deleteEmptyFolders (empty folders only during Arr scans; no immediate scan/delete)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-arr-remove-completed-cb">
+              <span id="bootstrap-arr-remove-completed-lbl">Separate opt-in: removeCompletedDownloads on Radarr/Sonarr SABnzbd client (default off to preserve history)</span>
+            </label>
+            <label class="option-toggle">
+              <input type="checkbox" id="bootstrap-arr-remove-failed-cb">
+              <span id="bootstrap-arr-remove-failed-lbl">Separate opt-in: removeFailedDownloads on Radarr/Sonarr SABnzbd client (default off to preserve diagnostics)</span>
             </label>
           </div>
           <div class="bootstrap-actions">

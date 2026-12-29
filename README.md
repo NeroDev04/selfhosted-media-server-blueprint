@@ -20,10 +20,10 @@ Start with a minimal Jellyfin core on `127.0.0.1:8096`, then enable only the pro
 ## Why This Blueprint?
 
 - **Minimal core, modular opt-in:** `docker compose up -d` starts only Jellyfin (read-only media). 13 optional profiles (20 services) and 5 overlays stay off until enabled.
-- **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json`, `installer_core.py`, and DE/EN catalogs.
+- **One shared configuration engine:** The CLI installer (`scripts/install.py`), the local Web Control Panel (`scripts/web_panel.py`), and JSON exports all use the same versioned `installer_schema.json` (`1.1.0`, backwards-compatible with `1.0.0`), `installer_core.py`, DE/EN catalogs, and static parity check (`tests/test_wp4_parity.py`).
 - **Fail-closed safety by default:** Loopback-only ports (`127.0.0.1`), empty `.env.example` secrets, mount canary guards, dry-run previews, and explicit confirmation gates before any destructive action.
 - **Zero third-party Python dependencies:** Every script, daemon, installer, and web panel runs on pure Python `3.10+` stdlib and POSIX/GNU shell tools.
-- **Honest verification:** Automated CI runs **404/404** isolated unit/integration tests on **native `linux/amd64` and `linux/arm64` runners (0 skips in CI)**, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
+- **Honest verification:** Automated CI runs **429/429** isolated unit/integration tests on **native `linux/amd64` and `linux/arm64` runners (0 skips in CI)**, Compose validation, ShellCheck, container builds, real isolated container update E2E, and live local API E2E checks. Full matrix & limits: [FEATURES.md](FEATURES.md).
 
 ## Quickstart
 

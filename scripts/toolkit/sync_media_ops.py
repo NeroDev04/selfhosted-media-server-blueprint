@@ -20,8 +20,11 @@ BLOCKED_MESSAGE_TERMS: tuple[str, ...] = (
 SAB_PROCESSING_TOKENS: tuple[str, ...] = ("extract", "unpack", "verify", "verif", "repair")
 
 FATAL_IMPORT_TERMS: tuple[str, ...] = (
-    "sample",
     "sample file",
+    "is a sample",
+    "appears to be a sample",
+    "sample detected",
+    "matched sample",
     "corrupt",
     "corrupted",
     "invalid video",
@@ -29,13 +32,21 @@ FATAL_IMPORT_TERMS: tuple[str, ...] = (
     "no video",
     "encrypted",
     "password protected",
-    "password",
+    "password required",
+    "needs password",
+    "wrong password",
     "repair failed",
     "not enough repair blocks",
     "unpack failed",
     "not a valid",
-    "ffmpeg",
-    "mediainfo",
+    "ffmpeg error",
+    "ffmpeg failed",
+    "ffmpeg exited",
+    "ffprobe error",
+    "ffprobe failed",
+    "mediainfo error",
+    "mediainfo failed",
+    "failed to read mediainfo",
 )
 
 
@@ -95,6 +106,8 @@ def status_messages_text(record: dict[str, Any]) -> str:
 
 def has_fatal_import_rejection(text: str) -> bool:
     low = (text or "").lower()
+    if any(seg.strip() == "sample" for seg in low.split("|")):
+        return True
     return any(term in low for term in FATAL_IMPORT_TERMS)
 
 
@@ -496,12 +509,25 @@ class MissingItemTracker:
         if present:
             self._state.pop(item_key, None)
             return "present"
-        entry = self._state.setdefault(item_key, {"first_seen": ts, "count": 0})
+        entry = self._state.setdefault(item_key, {"first_seen": ts, "count": 0, "last_seen": ts})
         entry["count"] = int(entry.get("count", 0)) + 1
+        entry["last_seen"] = ts
         elapsed = ts - float(entry["first_seen"])
         if entry["count"] >= self.min_cycles and elapsed >= self.min_sec:
             return "propose_remove"
         return "debouncing"
+
+    def prune(self, max_age_sec: float, *, now: float | None = None) -> int:
+        """Remove stale entries not observed within ``max_age_sec`` (backwards-compatible)."""
+        cutoff = (time.time() if now is None else now) - max(0.0, float(max_age_sec))
+        stale = [
+            k
+            for k, entry in self._state.items()
+            if float(entry.get("last_seen", entry.get("first_seen", 0.0)) or 0.0) < cutoff
+        ]
+        for k in stale:
+            self._state.pop(k, None)
+        return len(stale)
 
 
 SEERR_REQUEST_PENDING = 1

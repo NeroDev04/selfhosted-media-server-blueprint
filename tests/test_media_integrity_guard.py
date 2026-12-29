@@ -566,6 +566,58 @@ class TestMediaIntegrityGuard(unittest.TestCase):
         with mock.patch.object(mig.urllib.request, "build_opener", return_value=fake_opener):
             self.assertFalse(mig.send_webhook_alert("Test", ["line"], env_file=env_file))
 
+        # Overflow coalescing delivers at most 8 detailed alerts per POST and keeps items 9..10 queued
+        ov_state = self.dir / "overflow_state.json"
+        mig._save_json_state(
+            str(ov_state),
+            {
+                "log_offsets": {},
+                "jsonl_offsets": {},
+                "seen_oom_keys": [],
+                "pre_checked": {},
+                "pending_alerts": [
+                    {
+                        "key": f"pre_issue:ov{i:02d}",
+                        "kind": "pre_issue",
+                        "urgent": True,
+                        "line": f"- Pre-import `clip_{i:02d}.mkv` [truncated]: segment_past_eof",
+                        "first_seen": 2000.0 + i,
+                        "attempts": 0,
+                        "next_retry_at": 2000.0,
+                    }
+                    for i in range(10)
+                ],
+            },
+        )
+        ov_args = mig.build_parser().parse_args([
+            "watch", "--state", str(ov_state), "--journal-file", journal,
+            "--env-file", env_file, "--alert", "--json",
+        ])
+        sent_batches: list[list[str]] = []
+
+        def _capture_send(_title, lines, **_kw):
+            sent_batches.append(list(lines))
+            return True
+
+        with mock.patch.object(mig, "send_webhook_alert", side_effect=_capture_send):
+            buf_ov1 = io.StringIO()
+            with redirect_stdout(buf_ov1):
+                self.assertEqual(mig.run_watch(ov_args, now=2100.0), mig.EXIT_OK)
+            d_ov1 = json.loads(buf_ov1.getvalue())
+            self.assertEqual(d_ov1["pending_alerts_count"], 2)
+            self.assertTrue(any("clip_00.mkv" in l for l in sent_batches[0]))
+            self.assertTrue(any("clip_07.mkv" in l for l in sent_batches[0]))
+            self.assertTrue(any("+2 more pending" in l for l in sent_batches[0]))
+
+            # Remaining 2 deliver cleanly with full detail on next due cycle
+            buf_ov2 = io.StringIO()
+            with redirect_stdout(buf_ov2):
+                self.assertEqual(mig.run_watch(ov_args, now=2200.0), mig.EXIT_OK)
+            d_ov2 = json.loads(buf_ov2.getvalue())
+            self.assertEqual(d_ov2["pending_alerts_count"], 0)
+            self.assertTrue(any("clip_08.mkv" in l for l in sent_batches[1]))
+            self.assertTrue(any("clip_09.mkv" in l for l in sent_batches[1]))
+
 
 if __name__ == "__main__":
     unittest.main()

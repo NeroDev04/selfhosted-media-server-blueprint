@@ -720,10 +720,12 @@ class TestAutoRetentionTimeProgressionAndSafety(unittest.TestCase):
         self.assertTrue(fs_fail["blocked"])
         self.assertEqual(arr_safe.updated, [])
 
-        # Idle startup throttle reconcile clears leftover speedlimit
+        # Idle startup throttle reconcile clears leftover speedlimit on a healthy mount
         with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".mount_ok").write_text("ok\n", encoding="utf-8")
             s = SyncSettings(
-                data_dir=td, media_dir=td, state_file=str(Path(td) / "st.json"),
+                data_dir=td, media_dir=td, require_separate_device=False,
+                state_file=str(Path(td) / "st.json"),
                 sabnzbd_url="http://sab.invalid:8080", sabnzbd_key="k",
                 dry_run=False, sab_throttle_enabled=True,
             )

@@ -1410,13 +1410,24 @@ def run_watch(args: argparse.Namespace, *, now: Optional[float] = None) -> int:
                     _persist_watch_state(pending_alerts)
                     payload["pending_alerts_count"] = len(pending_alerts)
                 else:
-                    due_keys = {it["key"] for it in due_items}
-                    for it in due_items:
+                    ordered_due = sorted(
+                        due_items,
+                        key=lambda e: (not bool(e.get("urgent")), float(e.get("first_seen") or 0.0)),
+                    )
+                    # Send at most 8 detailed alerts per POST so overflow items stay queued without losing details.
+                    batch = ordered_due[:8]
+                    overflow = ordered_due[8:]
+                    batch_keys = {it["key"] for it in batch}
+                    for it in batch:
                         it["attempts"] = int(it.get("attempts") or 0) + 1
                         it["next_retry_at"] = curr_now + _pending_retry_backoff_sec(it["attempts"])
+                    for it in overflow:
+                        it["next_retry_at"] = max(float(it.get("next_retry_at") or 0.0), curr_now + PENDING_ALERT_BACKOFF_BASE_SEC)
                     # Persist reserved retry slots & updated cursors BEFORE HTTP POST (crash-safe anti-flood).
                     _persist_watch_state(pending_alerts)
-                    title, lines, urgent = _format_pending_alert_message(due_items)
+                    title, lines, urgent = _format_pending_alert_message(batch)
+                    if overflow:
+                        lines.append(f"- ... (+{len(overflow)} more pending alert(s) queued for next cycle)")
                     sent_ok = send_webhook_alert(
                         title,
                         lines,
@@ -1426,7 +1437,7 @@ def run_watch(args: argparse.Namespace, *, now: Optional[float] = None) -> int:
                     )
                     payload["alert_sent"] = sent_ok
                     if sent_ok:
-                        pending_alerts = [it for it in pending_alerts if it["key"] not in due_keys]
+                        pending_alerts = [it for it in pending_alerts if it["key"] not in batch_keys]
                         _persist_watch_state(pending_alerts)
                     else:
                         payload["alert_retry_queued"] = True

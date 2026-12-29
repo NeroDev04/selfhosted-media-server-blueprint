@@ -143,7 +143,6 @@ class SyncSettings:
     storage_stage3_target_pct: float = 92.0
     retention_min_days: int = 60
     inactive_watch_days: int = 60
-    ssd_emergency_free_gb: float = 30.0
 
     # Optional dynamic downloader throttling (disabled by default)
     sab_throttle_enabled: bool = False
@@ -297,7 +296,6 @@ class SyncSettings:
             storage_stage3_target_pct=env_float("STORAGE_STAGE3_TARGET_PCT", 92.0),
             retention_min_days=env_int("RETENTION_MIN_DAYS", 60, min_val=0, max_val=3650),
             inactive_watch_days=env_int("RETENTION_INACTIVE_WATCH_DAYS", 60, min_val=0, max_val=3650),
-            ssd_emergency_free_gb=env_float("SSD_EMERGENCY_FREE_GB", 30.0),
             sab_throttle_enabled=env_bool("SAB_THROTTLE_ENABLED", False),
             sab_throttle_moderate_limit=env_str("SAB_THROTTLE_MODERATE_LIMIT", "25M"),
             sab_throttle_heavy_limit=env_str("SAB_THROTTLE_HEAVY_LIMIT", "10M"),

@@ -72,6 +72,7 @@ from toolkit.sync_clients import (  # noqa: E402
     RequestClient,
 )
 from toolkit.sync_config import SyncSettings  # noqa: E402
+from toolkit.media_titles import series_aliases  # noqa: E402
 from toolkit.sync_media_ops import (  # noqa: E402
     ImportClaimTracker,
     MissingItemTracker,
@@ -79,6 +80,7 @@ from toolkit.sync_media_ops import (  # noqa: E402
     check_library_consistency,
     classify_queue_record,
     evaluate_failed_requests,
+    identity_keys,
     is_delayed_queue_record,
     parse_positive_id_str,
     queue_tracker_key,
@@ -689,7 +691,9 @@ class MediaSyncRuntime:
         cpu_pct, io_pct = compute_cpu_iowait(self._prev_cpu, curr_cpu)
         self._prev_cpu = curr_cpu
         if self.s.sab_throttle_enabled:
-            if not self.sab.configured or sab_queue is None or (self.jellyfin.configured and jf_sessions is None):
+            if storage_blocked:
+                summary["throttle"] = {"tier": self._throttle_tier, "limit": None, "reason": "storage_blocked"}
+            elif not self.sab.configured or sab_queue is None or (self.jellyfin.configured and jf_sessions is None):
                 summary["throttle"] = {"tier": self._throttle_tier, "limit": None, "reason": "fail_safe_unavailable"}
             else:
                 sab_active = bool(sab_queue.get("slots") or [])
@@ -1236,7 +1240,11 @@ class MediaSyncRuntime:
                                 ex_title = f"Stufe {st_n} · Keine löschbaren Medien verfügbar" if st_n < 3 else "Stufe 3 · Kritischer Speicherstand"
                                 ex_lines = [
                                     f"Speicher zu {used_p:.1f} % belegt · Stufe {st_n} ({trig_p:g} % -> {tgt_p:g} %)".replace(".", ","),
-                                    "Alle verbleibenden Medien sind durch Schutz-Tags, Favoriten, Fristen oder aktive Streams geschützt.",
+                                    (
+                                        "Löschversuch fehlgeschlagen oder nur teilweise abgeschlossen — bitte Protokoll prüfen."
+                                        if exh.get("delete_failed")
+                                        else "Alle verbleibenden Medien sind durch Schutz-Tags, Favoriten, Fristen oder aktive Streams geschützt."
+                                    ),
                                 ]
                                 if exh.get("sab_paused"):
                                     ex_lines.append("SABnzbd wurde automatisch pausiert.")
@@ -1245,7 +1253,11 @@ class MediaSyncRuntime:
                                 ex_title = f"Stage {st_n} · No eligible media for cleanup" if st_n < 3 else "Stage 3 · Critical storage level"
                                 ex_lines = [
                                     f"Storage {used_p:.1f}% used · Stage {st_n} ({trig_p:g}% -> {tgt_p:g}%)",
-                                    "All remaining items are protected by tags, favorites, grace periods, or active streams.",
+                                    (
+                                        "Deletion failed or completed only partially — check daemon logs."
+                                        if exh.get("delete_failed")
+                                        else "All remaining items are protected by tags, favorites, grace periods, or active streams."
+                                    ),
                                 ]
                                 if exh.get("sab_paused"):
                                     ex_lines.append("SABnzbd was paused automatically.")
@@ -1952,25 +1964,94 @@ class MediaSyncRuntime:
                     s_items = self.sonarr.library("/api/v3/series") if self.sonarr.configured else []
                     libs_ok = (r_items is not None) and (s_items is not None)
                     if libs_ok:
-                        live_lib_titles = {
-                            str(it.get("title"))
-                            for it in ([*(r_items or []), *(s_items or [])])
-                            if isinstance(it, dict) and it.get("title")
-                        }
+                        live_lib_titles = set()
+                        for it in ([*(r_items or []), *(s_items or [])]):
+                            if not isinstance(it, dict):
+                                continue
+                            if it.get("title"):
+                                live_lib_titles.add(str(it["title"]))
+                            for alias in series_aliases(it):
+                                if alias:
+                                    live_lib_titles.add(str(alias))
                 son_q_recs = arr_queues.get("sonarr")
-                ep_by_nzo = (
-                    {
-                        str(r["downloadId"]): int((r.get("episode") or {}).get("episodeNumber"))
-                        for r in son_q_recs
-                        if isinstance(r, dict)
-                        and r.get("downloadId")
-                        and isinstance((r.get("episode") or {}).get("episodeNumber"), int)
-                        and not isinstance((r.get("episode") or {}).get("episodeNumber"), bool)
-                        and (r.get("episode") or {}).get("episodeNumber") > 0
-                    }
-                    if isinstance(son_q_recs, list)
-                    else {}
-                )
+                ep_by_nzo: dict[str, int] = {}
+                season_by_nzo: dict[str, int] = {}
+                series_title_by_nzo: dict[str, str] = {}
+                conflicted_nzos: set[str] = set()
+                active_target_nzos: set[str] = set()
+                active_ep_sessions: list[tuple[str, int, int]] = []
+                for sess in (jf_sessions or []):
+                    if not isinstance(sess, dict):
+                        continue
+                    if bool((sess.get("PlayState") or {}).get("IsPaused")):
+                        continue
+                    npi = sess.get("NowPlayingItem")
+                    if not isinstance(npi, dict) or str(npi.get("Type") or "") != "Episode":
+                        continue
+                    parent_sid = str(npi.get("SeriesId") or "").strip()
+                    p_sn = npi.get("ParentIndexNumber")
+                    p_ep = npi.get("IndexNumber")
+                    if (
+                        not parent_sid
+                        or isinstance(p_sn, bool) or not isinstance(p_sn, int) or p_sn < 0
+                        or isinstance(p_ep, bool) or not isinstance(p_ep, int) or p_ep <= 0
+                    ):
+                        continue
+                    active_ep_sessions.append((parent_sid, p_sn, p_ep))
+                active_ep_targets: list[tuple[set[str], int, int]] = []
+                if active_ep_sessions and self.jellyfin.configured and hasattr(self.jellyfin, "items"):
+                    jf_series = self.jellyfin.items(item_types="Series")
+                    if isinstance(jf_series, list):
+                        ser_keys_by_id = {
+                            str(item["Id"]).strip(): identity_keys(item)
+                            for item in jf_series
+                            if isinstance(item, dict) and item.get("Id")
+                        }
+                        for parent_sid, p_sn, p_ep in active_ep_sessions:
+                            # Resolve parent Series strictly via SeriesId (never episode-level ProviderIds).
+                            s_keys = ser_keys_by_id.get(parent_sid) or set()
+                            if s_keys:
+                                active_ep_targets.append((s_keys, p_sn, p_ep))
+                if isinstance(son_q_recs, list):
+                    for r in son_q_recs:
+                        if not isinstance(r, dict) or not r.get("downloadId"):
+                            continue
+                        nzo_k = str(r["downloadId"])
+                        ep_obj = r.get("episode") if isinstance(r.get("episode"), dict) else {}
+                        ep_n = ep_obj.get("episodeNumber")
+                        sn_n = ep_obj.get("seasonNumber")
+                        ser_obj = r.get("series") if isinstance(r.get("series"), dict) else {}
+                        valid_ep = isinstance(ep_n, int) and not isinstance(ep_n, bool) and ep_n > 0
+                        valid_sn = isinstance(sn_n, int) and not isinstance(sn_n, bool) and sn_n >= 0
+                        ser_title = str(ser_obj["title"]).strip() if ser_obj.get("title") else ""
+                        if nzo_k in conflicted_nzos:
+                            continue
+                        # Never mix fields across duplicate downloadIds (e.g. season packs / multi-ep).
+                        if (
+                            (valid_ep and nzo_k in ep_by_nzo and ep_by_nzo[nzo_k] != ep_n)
+                            or (valid_sn and nzo_k in season_by_nzo and season_by_nzo[nzo_k] != sn_n)
+                            or (ser_title and nzo_k in series_title_by_nzo and series_title_by_nzo[nzo_k] != ser_title)
+                        ):
+                            conflicted_nzos.add(nzo_k)
+                            ep_by_nzo.pop(nzo_k, None)
+                            season_by_nzo.pop(nzo_k, None)
+                            series_title_by_nzo.pop(nzo_k, None)
+                            active_target_nzos.discard(nzo_k)
+                            continue
+                        if valid_ep and valid_sn:
+                            ep_by_nzo[nzo_k] = ep_n
+                            season_by_nzo[nzo_k] = sn_n
+                            if ser_title:
+                                series_title_by_nzo[nzo_k] = ser_title
+                            if active_ep_targets:
+                                ser_keys = identity_keys(ser_obj)
+                                if ser_keys:
+                                    for t_keys, t_sn, t_ep in active_ep_targets:
+                                        if (ser_keys & t_keys) and sn_n == t_sn and ep_n in (t_ep, t_ep + 1):
+                                            active_target_nzos.add(nzo_k)
+                        elif valid_ep:
+                            if nzo_k not in season_by_nzo:
+                                ep_by_nzo[nzo_k] = ep_n
                 summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
                     sab=self.sab,
                     sab_queue=sab_queue,
@@ -1982,6 +2063,9 @@ class MediaSyncRuntime:
                     reorder_mode="switch" if hasattr(self.sab, "switch_slot") else "priority",
                     resume_paused=(not self._paused_by_daemon and not self._guardian_state.get("sab_paused_by_guardian")),
                     episode_by_nzo=ep_by_nzo or None,
+                    season_by_nzo=season_by_nzo or None,
+                    series_title_by_nzo=series_title_by_nzo or None,
+                    active_target_nzos=active_target_nzos or None,
                 )
             except Exception as exc:
                 summary["errors"].append(f"sab_queue_control: {type(exc).__name__}")
@@ -2194,9 +2278,15 @@ def main(argv: list[str] | None = None) -> int:
     settings = SyncSettings.from_env()
     cfg_errors = settings.validate()
     if args.config_check:
+        warnings: list[str] = []
+        if os.getenv("SSD_EMERGENCY_FREE_GB", "").strip():
+            warnings.append(
+                "SSD_EMERGENCY_FREE_GB is deprecated and has no effect; blind emergency SSD wipes are intentionally excluded."
+            )
         out = {
             "ok": len(cfg_errors) == 0,
             "errors": cfg_errors,
+            "warnings": warnings,
             "configured_services": settings.configured_services(),
             "dry_run": settings.dry_run,
             "retention_delete_enabled": settings.retention_delete_enabled,

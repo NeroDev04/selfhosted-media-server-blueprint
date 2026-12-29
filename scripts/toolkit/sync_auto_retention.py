@@ -1076,6 +1076,8 @@ def run_auto_retention_task(
         if confirmed and getattr(sab, "configured", False) and sab.resume():
             guardian_state["sab_paused_by_guardian"] = False
             res["resumed_downloader"] = True
+            if persist_state_fn is not None:
+                persist_state_fn()
         elif not confirmed:
             res["pause_downloader"] = False
     if stage <= 0:
@@ -1115,7 +1117,9 @@ def run_auto_retention_task(
         for c in selected
     ]
 
-    if not cands:
+    latest_stats = stats
+
+    def _handle_exhausted_or_pause() -> None:
         if stage >= 3:
             res["pause_downloader"] = True
             if confirmed and getattr(sab, "configured", False) and not guardian_state.get("sab_paused_by_guardian"):
@@ -1143,13 +1147,17 @@ def run_auto_retention_task(
                 "trigger_pct": trig,
                 "target_pct": tgt,
                 "sab_paused": bool(guardian_state.get("sab_paused_by_guardian")),
-                "stats": stats,
+                "delete_failed": not bool(res.get("ok", True)),
+                "stats": latest_stats,
             }
             if confirmed:
                 guardian_state["last_exhausted_warn_ts"] = ts
                 guardian_state["last_exhausted_warn_stage"] = stage
                 if persist_state_fn is not None:
                     persist_state_fn()
+
+    if not cands:
+        _handle_exhausted_or_pause()
         return res
 
     if apply_actions and not confirmed:
@@ -1196,6 +1204,8 @@ def run_auto_retention_task(
         if re_cands is None:
             res.update({"ok": False, "blocked": True, "reason": f"jit_recheck_failed:{re_err}"})
             break
+        if isinstance(_re_stats, dict):
+            latest_stats = _re_stats
         live_match = next(
             (
                 x for x in re_cands
@@ -1304,4 +1314,6 @@ def run_auto_retention_task(
                 res["refresh_suppressed_mount_guard"] = True
         if persist_state_fn is not None:
             persist_state_fn()
+    if not res["deleted"] and not res.get("blocked"):
+        _handle_exhausted_or_pause()
     return res

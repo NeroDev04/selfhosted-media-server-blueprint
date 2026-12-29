@@ -596,7 +596,10 @@ def build_panorama_embed_payload(
     resolve_poster_dns: bool = True,
     poster_resolver_fn: Callable[[str], list[str]] = _default_resolver,
 ) -> dict[str, Any]:
-    """Render a compact multi-item Discord Panorama summary embed (read-only, data-minimal)."""
+    """Render a compact multi-item Discord Panorama summary embed (read-only, data-minimal).
+
+    Library/preview helper only — intentionally not emitted by the media_sync daemon loop.
+    """
     style = normalize_discord_card_style(card_style)
     use_banner = bool(has_banner) and style == "modern"
     palette = _STAGE_COLORS if style == "modern" else _CLASSIC_STAGE_COLORS

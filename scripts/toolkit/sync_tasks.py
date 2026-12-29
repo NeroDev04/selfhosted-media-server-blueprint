@@ -458,11 +458,15 @@ def run_queue_healing_task(
         )
         if cls not in ("fatal_reject", "stuck_deadman"):
             continue
-        key = f"heal:{app_name}:{qid}:{title}"
+        object_id = rec.get("episodeId") if app_name == "sonarr" else rec.get("movieId")
+        valid_object_id = isinstance(object_id, int) and not isinstance(object_id, bool) and object_id > 0
+        if valid_object_id:
+            key = f"heal:{app_name}:{object_id}"
+        else:
+            key = f"heal:{app_name}:title:{normalize_title(title) or qid}"
         allowed, _ = breaker.should_attempt(key, now=now)
         if not allowed:
             continue
-        object_id = rec.get("episodeId") if app_name == "sonarr" else rec.get("movieId")
         result["proposals"].append(
             {
                 "service": app_name,
@@ -473,16 +477,16 @@ def run_queue_healing_task(
             }
         )
         if apply_actions:
-            use_explicit_search = bool(object_id) and hasattr(client, "post_command")
+            use_explicit_search = valid_object_id and hasattr(client, "post_command")
             ok = client.remove_queue_item(qid, blocklist=True, skip_redownload=use_explicit_search)
             breaker.record_failure(key, now=now)
             if ok:
                 first_seen.pop(tkey, None)
                 if use_explicit_search:
                     search_cmd = (
-                        {"name": "EpisodeSearch", "episodeIds": [int(object_id)]}
+                        {"name": "EpisodeSearch", "episodeIds": [object_id]}
                         if app_name == "sonarr"
-                        else {"name": "MoviesSearch", "movieIds": [int(object_id)]}
+                        else {"name": "MoviesSearch", "movieIds": [object_id]}
                     )
                     if not client.post_command(search_cmd):
                         result["errors"].append(f"replacement_search_failed:{app_name}:{object_id}")
@@ -2928,6 +2932,8 @@ def run_sab_queue_control_task(
     reorder_mode: str = "priority",
     resume_paused: bool = False,
     episode_by_nzo: Optional[dict[str, int]] = None,
+    season_by_nzo: Optional[dict[str, int]] = None,
+    series_title_by_nzo: Optional[dict[str, str]] = None,
     active_target_nzos: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Optional sequential episode ordering and deleted-title slot purge for SABnzbd."""
@@ -2952,6 +2958,8 @@ def run_sab_queue_control_task(
 
     slots = [s for s in (sab_queue.get("slots") or []) if isinstance(s, dict) and s.get("nzo_id")]
     ep_map = episode_by_nzo or {}
+    season_map = season_by_nzo or {}
+    series_map = series_title_by_nzo or {}
     targets = active_target_nzos or set()
 
     # 0. Optional unpause of paused slots when sequential ordering runs (never overrides daemon pause)
@@ -2974,11 +2982,34 @@ def run_sab_queue_control_task(
         nzo_id = str(slot["nzo_id"])
         fname = str(slot.get("filename") or "")
         se = season_episode_from_text(fname)
-        ep_num = ep_map.get(nzo_id) or (se[1] if se is not None else None)
-        season_num = se[0] if se is not None else 0
-        if ep_num is None or se is None:
-            continue
-        norm_base = normalize_title(extract_canonical_title(fname))
+        mapped_ep = ep_map.get(nzo_id)
+        if isinstance(mapped_ep, bool) or not isinstance(mapped_ep, int) or mapped_ep <= 0:
+            mapped_ep = None
+        if se is not None:
+            mapped_season = season_map.get(nzo_id)
+            season_matches = (
+                mapped_season is None
+                or (isinstance(mapped_season, int) and not isinstance(mapped_season, bool) and mapped_season == se[0])
+            )
+            ep_num = mapped_ep if (mapped_ep is not None and season_matches) else se[1]
+            season_num = se[0]
+            series_src = fname
+        else:
+            mapped_season = season_map.get(nzo_id)
+            mapped_series = series_map.get(nzo_id)
+            if (
+                mapped_ep is None
+                or isinstance(mapped_season, bool)
+                or not isinstance(mapped_season, int)
+                or mapped_season < 0
+                or not isinstance(mapped_series, str)
+                or not mapped_series.strip()
+            ):
+                continue
+            ep_num = mapped_ep
+            season_num = mapped_season
+            series_src = mapped_series
+        norm_base = normalize_title(extract_canonical_title(series_src))
         if not norm_base:
             continue
         grouped.setdefault((norm_base, season_num), []).append((int(ep_num), idx, nzo_id, _safe_str(fname)))

@@ -193,7 +193,27 @@ jobs:
           curl -fsSkI --resolve localhost:8448:127.0.0.1 https://localhost:8448/health | grep -qi 'x-bp-reload: v1'
           test -d "$E2E_ROOT/config/caddy/data/caddy"
           test -f "$E2E_ROOT/config/caddy/config/caddy/autosave.json"
-          sed -i 's/X-BP-Reload "v1"/X-BP-Reload "v2"/' "$E2E_ROOT/config/caddy/Caddyfile"
+          # Overwrite Caddyfile in-place so the single-file Docker bind mount keeps the same inode (never `sed -i`)
+          cat > "$E2E_ROOT/config/caddy/Caddyfile" <<'EOF'
+          {
+            local_certs
+          }
+          :80 {
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              Referrer-Policy "strict-origin-when-cross-origin"
+            }
+          }
+          https://localhost:443 {
+            tls internal
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              X-BP-Reload "v2"
+            }
+          }
+          EOF
           docker exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
           RELOAD_OK=false
           for i in $(seq 1 10); do

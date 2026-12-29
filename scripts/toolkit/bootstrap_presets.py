@@ -34,6 +34,7 @@ PRESET_LANGS: tuple[str, ...] = ("en", "de")
 SUPPORTED_RADARR_MAJOR = 7
 SUPPORTED_SONARR_MAJOR = 4
 SUPPORTED_SABNZBD_MAJOR = 5
+SUPPORTED_BAZARR_MAJOR = 1
 
 # Verified upstream defaults on pinned images:
 #   - lscr.io/linuxserver/radarr:7.1.2.11103-ls332
@@ -163,13 +164,17 @@ def validate_preset_extras(
     arr_auto_unmonitor: Any = False,
     arr_delete_empty_folders: Any = False,
     sab_low_impact: Any = False,
+    sab_allow_internal_host: Any = False,
+    bazarr_link: Any = False,
 ) -> dict[str, Any]:
-    """Validate separate opt-in Block B preset options strictly (reject bool-as-int)."""
+    """Validate separate opt-in Block B/C preset options strictly (reject bool-as-int)."""
     for name, val in (
         ("jellyfin_id_naming", jellyfin_id_naming),
         ("arr_auto_unmonitor", arr_auto_unmonitor),
         ("arr_delete_empty_folders", arr_delete_empty_folders),
         ("sab_low_impact", sab_low_impact),
+        ("sab_allow_internal_host", sab_allow_internal_host),
+        ("bazarr_link", bazarr_link),
     ):
         if not isinstance(val, bool):
             raise ValueError(f"{name} must be a boolean.")
@@ -185,6 +190,8 @@ def validate_preset_extras(
         "arr_auto_unmonitor": arr_auto_unmonitor,
         "arr_delete_empty_folders": arr_delete_empty_folders,
         "sab_low_impact": sab_low_impact,
+        "sab_allow_internal_host": sab_allow_internal_host,
+        "bazarr_link": bazarr_link,
     }
 
 
@@ -572,11 +579,14 @@ def plan_and_apply_sabnzbd_presets(
     backup_file: Path | None,
     include_conservative: bool = True,
     sab_low_impact: bool = False,
+    sab_allow_internal_host: bool = False,
+    sab_internal_host: str = "sabnzbd",
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Inspect and optionally apply safe non-secret defaults for SABnzbd (5.x).
 
     Never touches Usenet servers, credentials, API keys, or auth settings.
-    Adds `'sabnzbd'` additively to `host_whitelist` while keeping host checking ON.
+    Adds exact internal hostname (default `'sabnzbd'`) additively to `host_whitelist`
+    while keeping host checking ON (never adds `'*'`).
     """
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -588,7 +598,14 @@ def plan_and_apply_sabnzbd_presets(
         entry["detail"] = sanitize_text(detail) if detail else ""
         actions.append(entry)
 
-    if not (include_conservative or sab_low_impact):
+    want_whitelist = include_conservative or sab_allow_internal_host
+    if not (include_conservative or sab_low_impact or want_whitelist):
+        return actions, errors, backup_sections
+
+    clean_wl_host = str(sab_internal_host or "").strip().lower()
+    if want_whitelist and (not clean_wl_host or "*" in clean_wl_host or not all(c.isalnum() or c == "-" for c in clean_wl_host)):
+        errors.append("sabnzbd: rejected invalid internal hostname for host_whitelist")
+        _rec("misc.host_whitelist", "error", "invalid internal hostname")
         return actions, errors, backup_sections
 
     def _sab_get(params: dict[str, Any]) -> tuple[int | None, Any, str | None]:
@@ -655,17 +672,17 @@ def plan_and_apply_sabnzbd_presets(
         elif cur_lang != "de":
             customized.append("language")
 
-    # Additive-only host_whitelist: append 'sabnzbd' without removing container ID or adding '*'
-    if include_conservative:
+    # Additive-only host_whitelist: append exact internal hostname without removing container ID or adding '*'
+    if want_whitelist:
         raw_wl = misc.get("host_whitelist")
         wl_list = [str(x).strip() for x in raw_wl if str(x).strip()] if isinstance(raw_wl, list) else [
             p.strip() for p in str(raw_wl or "").split(",") if p.strip()
         ]
-        if "sabnzbd" not in [x.lower() for x in wl_list]:
+        if clean_wl_host not in [x.lower() for x in wl_list]:
             if "*" in wl_list:
                 customized.append("host_whitelist")
             else:
-                new_wl = [*wl_list, "sabnzbd"]
+                new_wl = [*wl_list, clean_wl_host]
                 pending_misc["host_whitelist"] = (list(wl_list), ",".join(new_wl))
 
     # 3. Ensure movies/tv categories exist (conservative mode only; never modifies existing categories)
@@ -778,5 +795,239 @@ def plan_and_apply_sabnzbd_presets(
             _rec(f"category.{cat}", "error", msg)
         else:
             _rec(f"category.{cat}", "created")
+
+    return actions, errors, backup_sections
+
+
+def plan_and_apply_bazarr_links(
+    *,
+    base_url: str,
+    api_key: str,
+    targets: list[tuple[str, str, str]],
+    apply: bool,
+    client: HttpClient,
+    timeout: float,
+    backup_file: Path | None,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Inspect and optionally link Bazarr (1.x) to Radarr/Sonarr internal URLs only.
+
+    Verified live against lscr.io/linuxserver/bazarr:v1.6.3-ls378:
+      - GET /api/system/status (X-API-KEY) returns data.bazarr_version
+      - GET /api/system/settings returns general/radarr/sonarr dicts
+      - POST /api/system/settings (application/x-www-form-urlencoded) returns HTTP 204
+        and normalizes base_url '/' -> '' immediately without restart.
+
+    Strictly zero subtitle providers, language profiles, or auth settings touched.
+    Pre-write 0600 backup snapshot stores non-secret fields + apikey_was_set bool ONLY.
+    """
+    actions: list[dict[str, Any]] = []
+    errors: list[str] = []
+    backup_sections: dict[str, Any] = {}
+    base = base_url.rstrip("/")
+    headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+
+    def _rec(target: str, status: str, detail: str = "") -> None:
+        entry: dict[str, Any] = {"service": "bazarr", "kind": "integration", "target": target, "status": status}
+        entry["detail"] = sanitize_text(detail) if detail else ""
+        actions.append(entry)
+
+    st_v, status_obj, err_v = client.request(
+        "GET",
+        f"{base}/api/system/status",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    data_obj = status_obj.get("data") if isinstance(status_obj, dict) else None
+    if err_v is not None or st_v != 200 or not isinstance(data_obj, dict):
+        msg = sanitize_text(err_v or f"HTTP {st_v}")
+        errors.append(f"bazarr: failed reading system/status ({msg})")
+        _rec("version_check", "error", msg)
+        return actions, errors, backup_sections
+
+    raw_ver = str(data_obj.get("bazarr_version") or "").strip()
+    if _parse_major_version(raw_ver) != SUPPORTED_BAZARR_MAJOR:
+        _rec("version_check", "skipped_unsupported_version", f"expected major {SUPPORTED_BAZARR_MAJOR}.x, found {raw_ver or 'unknown'}")
+        return actions, errors, backup_sections
+
+    st_s, settings_obj, err_s = client.request(
+        "GET",
+        f"{base}/api/system/settings",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    if err_s is not None or st_s != 200 or not isinstance(settings_obj, dict):
+        msg = sanitize_text(err_s or f"HTTP {st_s}")
+        errors.append(f"bazarr: failed reading system/settings ({msg})")
+        _rec("settings", "error", msg)
+        return actions, errors, backup_sections
+
+    general = settings_obj.get("general")
+    if not isinstance(general, dict):
+        errors.append("bazarr: unexpected system/settings response")
+        _rec("settings", "error", "unexpected system/settings response")
+        return actions, errors, backup_sections
+
+    pending_form: dict[str, str] = {}
+    pending_checks: list[tuple[str, str, int, bool, str]] = []
+    for app, app_url, app_key in targets:
+        if app not in ("radarr", "sonarr"):
+            continue
+        display = "Radarr" if app == "radarr" else "Sonarr"
+        def_port = 7878 if app == "radarr" else 8989
+        if not app_key:
+            _rec(display, "skipped", f"{app.upper()}_API_KEY not set")
+            continue
+        sec = settings_obj.get(app)
+        if not isinstance(sec, dict):
+            _rec(display, "error", "unexpected settings section")
+            errors.append(f"bazarr: unexpected {app} settings section")
+            continue
+        parsed = urllib.parse.urlparse(app_url)
+        host = (parsed.hostname or app).strip()
+        use_ssl = parsed.scheme.lower() == "https"
+        port_val = int(parsed.port or (443 if use_ssl else def_port))
+        use_flag = general.get(f"use_{app}") is True
+        cur_ip = str(sec.get("ip") or "").strip()
+        try:
+            cur_port = int(sec.get("port")) if sec.get("port") is not None else -1
+        except (TypeError, ValueError):
+            cur_port = -1
+        cur_base = str(sec.get("base_url") or "").strip().rstrip("/")
+        cur_ssl = bool(sec.get("ssl") is True)
+        cur_has_key = bool(str(sec.get("apikey") or "").strip())
+
+        already_linked = (
+            use_flag
+            and cur_ip.lower() == host.lower()
+            and cur_port == port_val
+            and cur_base == ""
+            and cur_ssl == use_ssl
+            and cur_has_key
+        )
+        if already_linked:
+            _rec(display, "exists")
+            continue
+
+        is_fresh_default = (
+            (general.get(f"use_{app}") is False)
+            and cur_ip in ("127.0.0.1", "localhost", "")
+            and cur_port == def_port
+            and cur_base == ""
+            and cur_ssl is False
+            and not cur_has_key
+        )
+        if not is_fresh_default:
+            _rec(display, "skipped_customized", f"existing {display} settings preserved")
+            continue
+
+        backup_sections[app] = {
+            f"use_{app}": general.get(f"use_{app}"),
+            "ip": cur_ip,
+            "port": cur_port,
+            "base_url": str(sec.get("base_url") or ""),
+            "ssl": cur_ssl,
+            "apikey_was_set": cur_has_key,
+        }
+        pending_form[f"settings-general-use_{app}"] = "true"
+        pending_form[f"settings-{app}-ip"] = host
+        pending_form[f"settings-{app}-port"] = str(port_val)
+        pending_form[f"settings-{app}-base_url"] = "/"
+        pending_form[f"settings-{app}-ssl"] = "true" if use_ssl else "false"
+        pending_form[f"settings-{app}-apikey"] = app_key
+        pending_checks.append((app, host, port_val, use_ssl, app_key))
+
+    if not pending_checks:
+        return actions, errors, backup_sections
+
+    if not apply:
+        for app, host, port_val, _use_ssl, _key in pending_checks:
+            display = "Radarr" if app == "radarr" else "Sonarr"
+            _rec(display, "planned", f"{host}:{port_val} (0 subtitle providers)")
+        return actions, errors, backup_sections
+
+    if backup_file is not None:
+        try:
+            _save_backup_snapshot(
+                backup_file,
+                {
+                    "timestamp": int(time.time()),
+                    "service": "bazarr",
+                    "version": raw_ver,
+                    "previous": backup_sections,
+                },
+            )
+        except (OSError, ValueError) as exc:
+            msg = f"preset backup failed ({sanitize_text(type(exc).__name__)}); refusing mutations"
+            errors.append(f"bazarr: {msg}")
+            for app, _host, _port_val, _use_ssl, _key in pending_checks:
+                _rec("Radarr" if app == "radarr" else "Sonarr", "error", msg)
+            return actions, errors, {}
+
+    st_p, _body_p, err_p = client.request(
+        "POST",
+        f"{base}/api/system/settings",
+        headers=headers,
+        form_data=pending_form,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    if err_p is not None or st_p is None or not (200 <= st_p < 300):
+        msg = sanitize_text(err_p or f"HTTP {st_p}")
+        errors.append(f"bazarr: failed updating system/settings ({msg})")
+        for app, _host, _port_val, _use_ssl, _key in pending_checks:
+            _rec("Radarr" if app == "radarr" else "Sonarr", "error", msg)
+        return actions, errors, backup_sections
+
+    # Readback verification (Bazarr normalizes base_url '/' -> '')
+    st_rb, rb_obj, err_rb = client.request(
+        "GET",
+        f"{base}/api/system/settings",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    rb_gen = rb_obj.get("general") if (err_rb is None and st_rb == 200 and isinstance(rb_obj, dict)) else None
+    if not isinstance(rb_gen, dict) or not isinstance(rb_obj, dict):
+        msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+        errors.append(f"bazarr: {msg}")
+        for app, _host, _port_val, _use_ssl, _key in pending_checks:
+            _rec("Radarr" if app == "radarr" else "Sonarr", "error", msg)
+        return actions, errors, backup_sections
+
+    for app, host, port_val, use_ssl, app_key in pending_checks:
+        display = "Radarr" if app == "radarr" else "Sonarr"
+        sec = rb_obj.get(app) if isinstance(rb_obj.get(app), dict) else {}
+        try:
+            rb_port = int(sec.get("port")) if sec.get("port") is not None else -1
+        except (TypeError, ValueError):
+            rb_port = -1
+        matched = (
+            rb_gen.get(f"use_{app}") is True
+            and str(sec.get("ip") or "").strip().lower() == host.lower()
+            and rb_port == port_val
+            and str(sec.get("base_url") or "").strip().rstrip("/") == ""
+            and bool(sec.get("ssl") is True) == use_ssl
+            and str(sec.get("apikey") or "") == app_key
+        )
+        if matched:
+            _rec(display, "updated", f"{host}:{port_val} (0 subtitle providers)")
+        else:
+            msg = f"readback mismatch for {app}"
+            errors.append(f"bazarr: {msg}")
+            _rec(display, "error", msg)
 
     return actions, errors, backup_sections

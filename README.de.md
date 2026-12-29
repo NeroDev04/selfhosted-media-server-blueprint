@@ -199,6 +199,7 @@ Dieser Blueprint entstand aus einem über Monate gewachsenen persönlichen Medie
 | [ROADMAP.de.md](ROADMAP.de.md) | Priorisierte Entwicklungs-Roadmap, Abhängigkeiten, Nicht-Ziele & Acceptance-Tests ([EN](ROADMAP.md)) |
 | [QUICKSTART.md](QUICKSTART.md) | Installer, Wizard, manuelles Setup, Mount-Guard, Aktivierung optionaler Profile |
 | [FIRST_RUN.md](FIRST_RUN.md) | Dienstverdrahtung (`bootstrap_stack.py`), Single-/Two-Tier-Speicher, LAN/Caddy-Proxy, Upgrade/Rollback |
+| [SERVICE_SETUP.de.md](SERVICE_SETUP.de.md) | Geführte Checklisten für Bazarr, Seerr, Maintainerr, optionale Jellyfin-Plugins und hardwareabhängiges Tuning |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Repository-Layout, `media-sync`-Sicherheitsfluss, Paritätsmatrix |
 | [SECURITY.md](SECURITY.md) | Bedrohungsmodell, Loopback-/Web-Panel-Garantien, Opt-in-Risiken (`docker.sock`, APIs) |
 | [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | Konsistentes SQLite-Backup/Restore, Tar-Slip-/Symlink-Guards, optionales verschlüsseltes `rclone` |

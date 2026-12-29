@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Optional, Union
 
@@ -312,6 +313,7 @@ class HttpClient:
         headers: Optional[dict[str, str]] = None,
         data: JsonBody = None,
         *,
+        form_data: Optional[dict[str, str]] = None,
         timeout: float = 6.0,
         service: Optional[str] = None,
         max_retries: int = 2,
@@ -328,8 +330,12 @@ class HttpClient:
 
         body: Optional[bytes] = None
         if method_u in ("POST", "PUT", "PATCH"):
-            req_headers.setdefault("Content-Type", "application/json")
-            body = json.dumps(data if data is not None else {}).encode("utf-8")
+            if form_data is not None:
+                req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+                body = urllib.parse.urlencode(form_data).encode("utf-8")
+            else:
+                req_headers.setdefault("Content-Type", "application/json")
+                body = json.dumps(data if data is not None else {}).encode("utf-8")
 
         idempotent = method_u in ("GET", "HEAD")
 

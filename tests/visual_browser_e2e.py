@@ -271,7 +271,9 @@ def _run_readonly_suite(
                 page.wait_for_timeout(150)
                 text_vals = page.locator("#wizard-body input[type='text']").evaluate_all("els => els.map(e => e.value)")
                 assert "384m" in text_vals, f"Expected recyclarr_mem_limit text input with '384m', got {text_vals}"
-                assert any("image.tmdb.org" in v for v in text_vals), f"Expected poster hosts text input, got {text_vals}"
+                assert "image.tmdb.org,images.tmdb.org,artworks.thetvdb.com" in text_vals, (
+                    f"Expected poster hosts text input, got {text_vals}"
+                )
 
                 # Plan preview (read-only)
                 page.click("#nav-plan")

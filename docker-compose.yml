@@ -19,7 +19,7 @@
 #   usenet             sabnzbd + prowlarr (empty configs, authorized sources only)
 #   requests           seerr (unpatched upstream image, loopback only)
 #   retention          maintainerr (read-only media mount, loopback only)
-#   quality-profiles   recyclarr (one-shot, empty config dir; no bundled YAMLs)
+#   quality-profiles   recyclarr (server/one-shot; image defines /livez check)
 #   automation         media-sync daemon (dry-run & proposal-only by default!)
 #   monitoring         socket-proxy + beszel + beszel-agent + dozzle
 #   updates            socket-proxy + diun (notification-only, no auto-updates)
@@ -689,6 +689,7 @@ services:
     image: ${DOZZLE_IMAGE:-amir20/dozzle:v11.6.6}
     container_name: dozzle
     profiles: ["monitoring"]
+    user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     environment:
       - TZ=${TIMEZONE:-UTC}
@@ -793,6 +794,13 @@ services:
       - AUTOHEAL_INTERVAL=${AUTOHEAL_INTERVAL:-30}
       - AUTOHEAL_START_PERIOD=${AUTOHEAL_START_PERIOD:-120}
       - AUTOHEAL_DEFAULT_STOP_TIMEOUT=${AUTOHEAL_DEFAULT_STOP_TIMEOUT:-15}
+    healthcheck:
+      # Override upstream `pgrep -f autoheal` (matches its own shell wrapper and false-positives).
+      test: ["CMD-SHELL", "SOCK=\"$${DOCKER_SOCK:-/var/run/docker.sock}\"; grep -qa '/docker-entrypoint' /proc/1/cmdline && grep -qa 'autoheal' /proc/1/cmdline && test -S \"$$SOCK\" && test -r \"$$SOCK\" && test -w \"$$SOCK\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -881,6 +889,10 @@ services:
     image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
     container_name: caddy
     profiles: ["proxy"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
     environment:
       - PROXY_DOMAIN=${PROXY_DOMAIN:-media.example.invalid}
     volumes:
@@ -890,8 +902,17 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PROXY_HTTP_PORT:-8088}:80"
       - "${BIND_ADDRESS:-127.0.0.1}:${PROXY_HTTPS_PORT:-8448}:443"
+    healthcheck:
+      # Checks Caddy's loopback-only admin API (127.0.0.1:2019); override if setting `admin off`.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     deploy:
       resources:
         limits:

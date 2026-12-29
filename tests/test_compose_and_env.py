@@ -235,6 +235,7 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertFalse(any("docker.sock" in str(v.get("source", "")) for v in bz_agent.get("volumes", [])))
 
         # autoheal runs non-root 65534:${DOCKER_GID:-65534} (fails closed without DOCKER_GID)
+        # and overrides the upstream `pgrep -f autoheal` false-positive healthcheck
         cp_ah_unset = subprocess.run(
             ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "autoheal", "config", "--format", "json"],
             env={k: v for k, v in os.environ.items() if k != "DOCKER_GID"},
@@ -243,8 +244,49 @@ class ComposeAndEnvTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(cp_ah_unset.returncode, 0, cp_ah_unset.stderr + cp_ah_unset.stdout)
-        self.assertEqual(json.loads(cp_ah_unset.stdout)["services"]["autoheal"]["user"], "65534:65534")
+        ah_svc = json.loads(cp_ah_unset.stdout)["services"]["autoheal"]
+        self.assertEqual(ah_svc["user"], "65534:65534")
         self.assertEqual(full["services"]["autoheal"]["user"], "65534:999")
+        ah_hc = " ".join(ah_svc.get("healthcheck", {}).get("test", []))
+        self.assertIn("/proc/1/cmdline", ah_hc)
+        self.assertIn("test -w", ah_hc)
+        self.assertNotIn("pgrep", ah_hc)
+
+        # dozzle runs configurable non-root ${PUID}:${PGID} with read_only + cap_drop: [ALL]
+        doz_svc = mon_cfg["services"]["dozzle"]
+        self.assertEqual(doz_svc["user"], "1000:1000")
+        self.assertTrue(doz_svc.get("read_only"))
+        self.assertEqual(doz_svc.get("cap_drop"), ["ALL"])
+
+        # Custom PUID/PGID propagates to both dozzle and caddy
+        cp_uid = subprocess.run(
+            ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "monitoring", "--profile", "proxy", "config", "--format", "json"],
+            env={**os.environ, "PUID": "1234", "PGID": "5678", "DOCKER_GID": "999"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_uid.returncode, 0, cp_uid.stderr + cp_uid.stdout)
+        uid_cfg = json.loads(cp_uid.stdout)["services"]
+        self.assertEqual(uid_cfg["dozzle"]["user"], "1234:5678")
+        self.assertEqual(uid_cfg["caddy"]["user"], "1234:5678")
+
+        # caddy runs non-root, read_only, cap_drop: [ALL], loopback admin healthcheck, no host cap_add
+        cad_svc = full["services"]["caddy"]
+        self.assertEqual(cad_svc["user"], "1000:1000")
+        self.assertTrue(cad_svc.get("read_only"))
+        self.assertEqual(cad_svc.get("cap_drop"), ["ALL"])
+        self.assertFalse(cad_svc.get("cap_add"))
+        self.assertIn("127.0.0.1:2019/config/", " ".join(cad_svc.get("healthcheck", {}).get("test", [])))
+        self.assertTrue(any(str(t).startswith("/tmp") for t in (cad_svc.get("tmpfs") or [])))
+        cad_vols = {v.get("target"): v for v in cad_svc.get("volumes", [])}
+        self.assertTrue(cad_vols["/etc/caddy/Caddyfile"].get("read_only"))
+        self.assertFalse(cad_vols["/data"].get("read_only", False))
+        self.assertFalse(cad_vols["/config"].get("read_only", False))
+
+        # No unportable default oom_score_adj injected into docker-compose.yml
+        for svc_name, svc in full["services"].items():
+            self.assertNotIn("oom_score_adj", svc, f"{svc_name} should not force oom_score_adj in default Compose")
 
         # recyclarr exposes empty RECYCLARR_API_KEY / _FILE placeholders and publishes NO host port
         cp_rec = subprocess.run(

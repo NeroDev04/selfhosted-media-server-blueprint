@@ -93,8 +93,11 @@ jobs:
 
       - name: Start Bazarr, Seerr, Maintainerr, and Caddy (with Jellyfin prerequisite)
         run: |
-          # Replace Caddyfile with a loopback-only HTTP test block (no external ACME/Let's Encrypt calls)
+          # Replace Caddyfile with loopback-only HTTP + internal-TLS HTTPS blocks (zero external ACME calls)
           cat > "$E2E_ROOT/config/caddy/Caddyfile" <<'EOF'
+          {
+            local_certs
+          }
           :80 {
             reverse_proxy jellyfin:8096
             header {
@@ -102,12 +105,20 @@ jobs:
               Referrer-Policy "strict-origin-when-cross-origin"
             }
           }
+          https://localhost:443 {
+            tls internal
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              X-BP-Reload "v1"
+            }
+          }
           EOF
 
           COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml --env-file "$E2E_ROOT/.env" --profile media-management --profile requests --profile retention --profile proxy)
           "${COMPOSE[@]}" up -d jellyfin bazarr seerr maintainerr caddy
 
-          SERVICES="jellyfin bazarr seerr maintainerr"
+          SERVICES="jellyfin bazarr seerr maintainerr caddy"
           for attempt in $(seq 1 24); do
             OUT="$("${COMPOSE[@]}" ps --format json)"
             RES="$(python3 -c '
@@ -169,9 +180,56 @@ jobs:
             test "$READY" = "true" || { echo "FAIL ${url} did not return HTTP 200"; exit 1; }
           done
 
-          # Confirm Caddy sets security header on proxied response
+          # Confirm Caddy sets security header on proxied HTTP response
           curl -fsSI http://127.0.0.1:8088/health | grep -qi 'x-content-type-options: nosniff'
-          echo "CADDY_PROXY_OK"
+
+          # Confirm Caddy runs non-root, read_only, cap_drop ALL, serves internal TLS HTTPS, persists data/config, and reloads cleanly
+          CADDY_USER="$(docker inspect -f '{{.Config.User}}' caddy)"
+          test -n "$CADDY_USER" && test "$CADDY_USER" != "0" && test "$CADDY_USER" != "0:0"
+          if docker exec caddy sh -c 'touch /etc/should_fail 2>/dev/null'; then
+            echo "ERROR: caddy root filesystem is writable!" >&2
+            exit 1
+          fi
+          curl -fsSkI --resolve localhost:8448:127.0.0.1 https://localhost:8448/health | grep -qi 'x-bp-reload: v1'
+          test -d "$E2E_ROOT/config/caddy/data/caddy"
+          test -f "$E2E_ROOT/config/caddy/config/caddy/autosave.json"
+          # Overwrite Caddyfile in-place so the single-file Docker bind mount keeps the same inode (never `sed -i`)
+          cat > "$E2E_ROOT/config/caddy/Caddyfile" <<'EOF'
+          {
+            local_certs
+          }
+          :80 {
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              Referrer-Policy "strict-origin-when-cross-origin"
+            }
+          }
+          https://localhost:443 {
+            tls internal
+            reverse_proxy jellyfin:8096
+            header {
+              X-Content-Type-Options "nosniff"
+              X-BP-Reload "v2"
+            }
+          }
+          EOF
+          docker exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+          RELOAD_OK=false
+          for i in $(seq 1 10); do
+            if curl -fsSkI --resolve localhost:8448:127.0.0.1 https://localhost:8448/health | grep -qi 'x-bp-reload: v2'; then
+              RELOAD_OK=true
+              break
+            fi
+            sleep 1
+          done
+          test "$RELOAD_OK" = "true" || { echo "ERROR: caddy reload did not apply v2 header!"; exit 1; }
+          # Negative check: confirm caddy healthcheck fails when admin endpoint is unreachable
+          if docker exec caddy wget -q --spider http://127.0.0.1:2099/config/ 2>/dev/null; then
+            echo "ERROR: caddy healthcheck probe unexpectedly succeeded on closed port!" >&2
+            exit 1
+          fi
+          echo "CADDY_HARDENED_HTTP_HTTPS_RELOAD_OK (user=${CADDY_USER})"
 
           # Confirm Maintainerr mounts /data/media read-only
           if docker exec maintainerr sh -c 'touch /data/media/.should_fail 2>/dev/null'; then
@@ -446,6 +504,64 @@ jobs:
             curl -fsS --max-time 5 "$url" >/dev/null
             echo "OK ${url}"
           done
+
+          # Confirm Dozzle runs non-root matching PUID:PGID and streams real container logs via socket-proxy
+          EXPECTED_PUID="$(grep '^PUID=' "$E2E_ROOT/.env" | cut -d= -f2)"
+          EXPECTED_PGID="$(grep '^PGID=' "$E2E_ROOT/.env" | cut -d= -f2)"
+          DOZZLE_USER="$(docker inspect -f '{{.Config.User}}' dozzle)"
+          test "$DOZZLE_USER" = "${EXPECTED_PUID}:${EXPECTED_PGID}"
+          test "$EXPECTED_PUID" != "0"
+          python3 - <<'PY'
+          import datetime, json, urllib.request
+          # Discover real host_id via Dozzle SSE events (backed by internal socket-proxy)
+          r = urllib.request.urlopen("http://127.0.0.1:8888/api/events/stream", timeout=10)
+          host_id = None
+          cid = None
+          try:
+              for _ in range(30):
+                  ln = r.readline().decode("utf-8", "replace").strip()
+                  if ln.startswith("data: "):
+                      obj = json.loads(ln[6:])
+                      if isinstance(obj, list) and obj:
+                          for c in obj:
+                              if c.get("name") == "autoheal" or c.get("name") == "beszel":
+                                  host_id = c.get("host")
+                                  cid = c.get("id")
+                                  break
+                          if host_id:
+                              break
+          finally:
+              r.close()
+          assert host_id and cid, f"Dozzle did not report containers via socket-proxy (host={host_id}, cid={cid})"
+          # Stream real log output through Dozzle v11.6.6 /api/hosts/<host>/logs/stream
+          # (explicit `levels` params are required by Dozzle v11 or all lines are filtered out)
+          now = datetime.datetime.now(datetime.timezone.utc)
+          frm = (now - datetime.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+          to = (now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+          levels = "levels=unknown&levels=info&levels=error&levels=warn&levels=debug"
+          rs = urllib.request.urlopen(
+              f"http://127.0.0.1:8888/api/hosts/{host_id}/logs/stream?stdout=1&stderr=1&{levels}&from={frm}&to={to}",
+              timeout=10,
+          )
+          saw_log = False
+          try:
+              for _ in range(80):
+                  ln = rs.readline().decode("utf-8", "replace").strip()
+                  if ln.startswith("data: ") and ("\"m\":" in ln and "\"c\":" in ln):
+                      saw_log = True
+                      break
+          finally:
+              rs.close()
+          assert saw_log, f"Dozzle non-root stream returned no log entries for host={host_id}"
+          print(f"DOZZLE_NONROOT_SOCKET_PROXY_LOGS_OK (host={host_id}, sample_cid={cid})")
+          PY
+
+          # Negative check: confirm autoheal exact healthcheck fails when socket is absent
+          if docker exec -e DOCKER_SOCK=/nonexistent autoheal sh -c 'SOCK="$DOCKER_SOCK"; grep -qa "/docker-entrypoint" /proc/1/cmdline && grep -qa "autoheal" /proc/1/cmdline && test -S "$SOCK" && test -r "$SOCK" && test -w "$SOCK"'; then
+            echo "ERROR: autoheal healthcheck succeeded with missing socket!" >&2
+            exit 1
+          fi
+          echo "AUTOHEAL_EXACT_HC_NEGATIVE_OK"
           ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --containers socket-proxy beszel beszel-agent dozzle diun autoheal code-server
 
       - name: Verify dual-arch manifests for token-gated remote profiles (cloudflared, tailscale)

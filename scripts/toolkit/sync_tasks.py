@@ -459,7 +459,8 @@ def run_queue_healing_task(
         if cls not in ("fatal_reject", "stuck_deadman"):
             continue
         object_id = rec.get("episodeId") if app_name == "sonarr" else rec.get("movieId")
-        if isinstance(object_id, int) and not isinstance(object_id, bool) and object_id > 0:
+        valid_object_id = isinstance(object_id, int) and not isinstance(object_id, bool) and object_id > 0
+        if valid_object_id:
             key = f"heal:{app_name}:{object_id}"
         else:
             key = f"heal:{app_name}:title:{normalize_title(title) or qid}"
@@ -476,16 +477,16 @@ def run_queue_healing_task(
             }
         )
         if apply_actions:
-            use_explicit_search = bool(object_id) and hasattr(client, "post_command")
+            use_explicit_search = valid_object_id and hasattr(client, "post_command")
             ok = client.remove_queue_item(qid, blocklist=True, skip_redownload=use_explicit_search)
             breaker.record_failure(key, now=now)
             if ok:
                 first_seen.pop(tkey, None)
                 if use_explicit_search:
                     search_cmd = (
-                        {"name": "EpisodeSearch", "episodeIds": [int(object_id)]}
+                        {"name": "EpisodeSearch", "episodeIds": [object_id]}
                         if app_name == "sonarr"
-                        else {"name": "MoviesSearch", "movieIds": [int(object_id)]}
+                        else {"name": "MoviesSearch", "movieIds": [object_id]}
                     )
                     if not client.post_command(search_cmd):
                         result["errors"].append(f"replacement_search_failed:{app_name}:{object_id}")
@@ -2985,7 +2986,12 @@ def run_sab_queue_control_task(
         if isinstance(mapped_ep, bool) or not isinstance(mapped_ep, int) or mapped_ep <= 0:
             mapped_ep = None
         if se is not None:
-            ep_num = mapped_ep if mapped_ep is not None else se[1]
+            mapped_season = season_map.get(nzo_id)
+            season_matches = (
+                mapped_season is None
+                or (isinstance(mapped_season, int) and not isinstance(mapped_season, bool) and mapped_season == se[0])
+            )
+            ep_num = mapped_ep if (mapped_ep is not None and season_matches) else se[1]
             season_num = se[0]
             series_src = fname
         else:

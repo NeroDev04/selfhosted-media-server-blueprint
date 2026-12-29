@@ -1117,6 +1117,8 @@ def run_auto_retention_task(
         for c in selected
     ]
 
+    latest_stats = stats
+
     def _handle_exhausted_or_pause() -> None:
         if stage >= 3:
             res["pause_downloader"] = True
@@ -1145,7 +1147,8 @@ def run_auto_retention_task(
                 "trigger_pct": trig,
                 "target_pct": tgt,
                 "sab_paused": bool(guardian_state.get("sab_paused_by_guardian")),
-                "stats": stats,
+                "delete_failed": not bool(res.get("ok", True)),
+                "stats": latest_stats,
             }
             if confirmed:
                 guardian_state["last_exhausted_warn_ts"] = ts
@@ -1201,6 +1204,8 @@ def run_auto_retention_task(
         if re_cands is None:
             res.update({"ok": False, "blocked": True, "reason": f"jit_recheck_failed:{re_err}"})
             break
+        if isinstance(_re_stats, dict):
+            latest_stats = _re_stats
         live_match = next(
             (
                 x for x in re_cands

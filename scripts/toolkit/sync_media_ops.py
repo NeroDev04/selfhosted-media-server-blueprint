@@ -32,9 +32,15 @@ FATAL_IMPORT_TERMS: tuple[str, ...] = (
     "no video",
     "encrypted",
     "password protected",
+    "password-protected",
     "password required",
+    "password is required",
+    "requires a password",
+    "requires password",
     "needs password",
     "wrong password",
+    "incorrect password",
+    "bad password",
     "repair failed",
     "not enough repair blocks",
     "unpack failed",
@@ -44,6 +50,10 @@ FATAL_IMPORT_TERMS: tuple[str, ...] = (
     "ffmpeg exited",
     "ffprobe error",
     "ffprobe failed",
+    "ffprobe exited",
+    "unable to parse media info",
+    "unable to parse mediainfo",
+    "could not read mediainfo",
     "mediainfo error",
     "mediainfo failed",
     "failed to read mediainfo",
@@ -106,7 +116,7 @@ def status_messages_text(record: dict[str, Any]) -> str:
 
 def has_fatal_import_rejection(text: str) -> bool:
     low = (text or "").lower()
-    if any(seg.strip() == "sample" for seg in low.split("|")):
+    if any(seg.strip().rstrip(".!:") == "sample" for seg in low.split("|")):
         return True
     return any(term in low for term in FATAL_IMPORT_TERMS)
 
@@ -523,7 +533,11 @@ class MissingItemTracker:
         stale = [
             k
             for k, entry in self._state.items()
-            if float(entry.get("last_seen", entry.get("first_seen", 0.0)) or 0.0) < cutoff
+            if float(
+                (entry.get("last_seen") if entry.get("last_seen") is not None else entry.get("first_seen", 0.0))
+                or 0.0
+            )
+            < cutoff
         ]
         for k in stale:
             self._state.pop(k, None)

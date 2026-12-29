@@ -1240,7 +1240,11 @@ class MediaSyncRuntime:
                                 ex_title = f"Stufe {st_n} · Keine löschbaren Medien verfügbar" if st_n < 3 else "Stufe 3 · Kritischer Speicherstand"
                                 ex_lines = [
                                     f"Speicher zu {used_p:.1f} % belegt · Stufe {st_n} ({trig_p:g} % -> {tgt_p:g} %)".replace(".", ","),
-                                    "Alle verbleibenden Medien sind durch Schutz-Tags, Favoriten, Fristen oder aktive Streams geschützt.",
+                                    (
+                                        "Löschversuch fehlgeschlagen oder nur teilweise abgeschlossen — bitte Protokoll prüfen."
+                                        if exh.get("delete_failed")
+                                        else "Alle verbleibenden Medien sind durch Schutz-Tags, Favoriten, Fristen oder aktive Streams geschützt."
+                                    ),
                                 ]
                                 if exh.get("sab_paused"):
                                     ex_lines.append("SABnzbd wurde automatisch pausiert.")
@@ -1249,7 +1253,11 @@ class MediaSyncRuntime:
                                 ex_title = f"Stage {st_n} · No eligible media for cleanup" if st_n < 3 else "Stage 3 · Critical storage level"
                                 ex_lines = [
                                     f"Storage {used_p:.1f}% used · Stage {st_n} ({trig_p:g}% -> {tgt_p:g}%)",
-                                    "All remaining items are protected by tags, favorites, grace periods, or active streams.",
+                                    (
+                                        "Deletion failed or completed only partially — check daemon logs."
+                                        if exh.get("delete_failed")
+                                        else "All remaining items are protected by tags, favorites, grace periods, or active streams."
+                                    ),
                                 ]
                                 if exh.get("sab_paused"):
                                     ex_lines.append("SABnzbd was paused automatically.")
@@ -1969,24 +1977,41 @@ class MediaSyncRuntime:
                 ep_by_nzo: dict[str, int] = {}
                 season_by_nzo: dict[str, int] = {}
                 series_title_by_nzo: dict[str, str] = {}
+                conflicted_nzos: set[str] = set()
                 active_target_nzos: set[str] = set()
-                active_ep_targets: list[tuple[set[str], int, int]] = []
+                active_ep_sessions: list[tuple[str, int, int]] = []
                 for sess in (jf_sessions or []):
                     if not isinstance(sess, dict):
+                        continue
+                    if bool((sess.get("PlayState") or {}).get("IsPaused")):
                         continue
                     npi = sess.get("NowPlayingItem")
                     if not isinstance(npi, dict) or str(npi.get("Type") or "") != "Episode":
                         continue
+                    parent_sid = str(npi.get("SeriesId") or "").strip()
                     p_sn = npi.get("ParentIndexNumber")
                     p_ep = npi.get("IndexNumber")
                     if (
-                        isinstance(p_sn, bool) or not isinstance(p_sn, int) or p_sn < 0
+                        not parent_sid
+                        or isinstance(p_sn, bool) or not isinstance(p_sn, int) or p_sn < 0
                         or isinstance(p_ep, bool) or not isinstance(p_ep, int) or p_ep <= 0
                     ):
                         continue
-                    s_keys = identity_keys(npi)
-                    if s_keys:
-                        active_ep_targets.append((s_keys, p_sn, p_ep))
+                    active_ep_sessions.append((parent_sid, p_sn, p_ep))
+                active_ep_targets: list[tuple[set[str], int, int]] = []
+                if active_ep_sessions and self.jellyfin.configured and hasattr(self.jellyfin, "items"):
+                    jf_series = self.jellyfin.items(item_types="Series")
+                    if isinstance(jf_series, list):
+                        ser_keys_by_id = {
+                            str(item["Id"]).strip(): identity_keys(item)
+                            for item in jf_series
+                            if isinstance(item, dict) and item.get("Id")
+                        }
+                        for parent_sid, p_sn, p_ep in active_ep_sessions:
+                            # Resolve parent Series strictly via SeriesId (never episode-level ProviderIds).
+                            s_keys = ser_keys_by_id.get(parent_sid) or set()
+                            if s_keys:
+                                active_ep_targets.append((s_keys, p_sn, p_ep))
                 if isinstance(son_q_recs, list):
                     for r in son_q_recs:
                         if not isinstance(r, dict) or not r.get("downloadId"):
@@ -1996,18 +2021,37 @@ class MediaSyncRuntime:
                         ep_n = ep_obj.get("episodeNumber")
                         sn_n = ep_obj.get("seasonNumber")
                         ser_obj = r.get("series") if isinstance(r.get("series"), dict) else {}
-                        if isinstance(ep_n, int) and not isinstance(ep_n, bool) and ep_n > 0:
+                        valid_ep = isinstance(ep_n, int) and not isinstance(ep_n, bool) and ep_n > 0
+                        valid_sn = isinstance(sn_n, int) and not isinstance(sn_n, bool) and sn_n >= 0
+                        ser_title = str(ser_obj["title"]).strip() if ser_obj.get("title") else ""
+                        if nzo_k in conflicted_nzos:
+                            continue
+                        # Never mix fields across duplicate downloadIds (e.g. season packs / multi-ep).
+                        if (
+                            (valid_ep and nzo_k in ep_by_nzo and ep_by_nzo[nzo_k] != ep_n)
+                            or (valid_sn and nzo_k in season_by_nzo and season_by_nzo[nzo_k] != sn_n)
+                            or (ser_title and nzo_k in series_title_by_nzo and series_title_by_nzo[nzo_k] != ser_title)
+                        ):
+                            conflicted_nzos.add(nzo_k)
+                            ep_by_nzo.pop(nzo_k, None)
+                            season_by_nzo.pop(nzo_k, None)
+                            series_title_by_nzo.pop(nzo_k, None)
+                            active_target_nzos.discard(nzo_k)
+                            continue
+                        if valid_ep and valid_sn:
                             ep_by_nzo[nzo_k] = ep_n
-                        if isinstance(sn_n, int) and not isinstance(sn_n, bool) and sn_n >= 0:
                             season_by_nzo[nzo_k] = sn_n
-                        if ser_obj.get("title"):
-                            series_title_by_nzo[nzo_k] = str(ser_obj["title"])
-                        if active_ep_targets and nzo_k in ep_by_nzo and nzo_k in season_by_nzo:
-                            ser_keys = identity_keys(ser_obj)
-                            if ser_keys:
-                                for t_keys, t_sn, t_ep in active_ep_targets:
-                                    if (ser_keys & t_keys) and season_by_nzo[nzo_k] == t_sn and ep_by_nzo[nzo_k] in (t_ep, t_ep + 1):
-                                        active_target_nzos.add(nzo_k)
+                            if ser_title:
+                                series_title_by_nzo[nzo_k] = ser_title
+                            if active_ep_targets:
+                                ser_keys = identity_keys(ser_obj)
+                                if ser_keys:
+                                    for t_keys, t_sn, t_ep in active_ep_targets:
+                                        if (ser_keys & t_keys) and sn_n == t_sn and ep_n in (t_ep, t_ep + 1):
+                                            active_target_nzos.add(nzo_k)
+                        elif valid_ep:
+                            if nzo_k not in season_by_nzo:
+                                ep_by_nzo[nzo_k] = ep_n
                 summary["tasks"]["sab_queue_control"] = run_sab_queue_control_task(
                     sab=self.sab,
                     sab_queue=sab_queue,

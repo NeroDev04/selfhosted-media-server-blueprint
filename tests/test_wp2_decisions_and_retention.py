@@ -81,7 +81,7 @@ class _FakeSabSwitch:
         self.switched.append((nzo_id, pos))
         return True
 
-    def delete_slot(self, nzo_id: str, del_files: bool = False) -> bool:
+    def delete_queue_item(self, nzo_id: str, del_files: bool = False) -> bool:
         self.deleted.append((nzo_id, del_files))
         return True
 
@@ -121,14 +121,20 @@ class TestWP2DecisionsAndRetention(unittest.TestCase):
         # Legitimate fatal error phrases still match
         for msg in (
             "Sample",
+            "Sample.",
             "Sample | Other note",
             "Sample file detected",
             "Video appears to be a sample",
             "Video stream appears corrupt",
             "Archive is password protected",
+            "Archive is password-protected",
+            "Requires a password",
+            "Incorrect password",
             "Wrong password for archive",
             "Not enough repair blocks",
             "ffmpeg failed with exit code 1",
+            "ffprobe exited with error",
+            "Unable to parse MediaInfo",
             "mediainfo failed to read header",
             "Unpack failed",
         ):
@@ -234,31 +240,56 @@ class TestWP2DecisionsAndRetention(unittest.TestCase):
                 dry_run=False, enable_sab_queue_control=True, sab_purge_deleted=True,
             )
             rt = media_sync.MediaSyncRuntime(s, apply=True, write_heartbeat=False)
-            rt._recovery_log = [{"title": "Original Alias Film (2024)"}]
+            rt._recovery_log = [{"title": "Original Alias Film (2024)"}, {"title": "Truly Removed Movie (2022)"}]
             rt.jellyfin.sessions = mock.Mock(return_value=[{
-                "NowPlayingItem": {"Type": "Episode", "ParentIndexNumber": 1, "IndexNumber": 1, "ProviderIds": {"Tvdb": "777"}}
+                "NowPlayingItem": {
+                    "Type": "Episode",
+                    "SeriesId": "jf-ser-777",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                    # Colliding episode-level Tvdb must NOT be used directly!
+                    "ProviderIds": {"Tvdb": "99999"},
+                }
             }])
+            rt.jellyfin.items = mock.Mock(return_value=[
+                {"Id": "jf-ser-777", "Type": "Series", "ProviderIds": {"Tvdb": "777"}}
+            ])
             rt.radarr.library = mock.Mock(return_value=[{"id": 1, "title": "Localized Title", "originalTitle": "Original Alias Film"}])
             rt.radarr.queue = mock.Mock(return_value=[])
             rt.sonarr.library = mock.Mock(return_value=[])
-            rt.sonarr.queue = mock.Mock(return_value=[{
-                "downloadId": "n-next",
-                "series": {"title": "Show", "tvdbId": 777},
-                "episode": {"seasonNumber": 1, "episodeNumber": 2},
-            }])
+            rt.sonarr.queue = mock.Mock(return_value=[
+                {
+                    "downloadId": "n-next",
+                    "series": {"title": "Show", "tvdbId": 777},
+                    "episode": {"seasonNumber": 1, "episodeNumber": 2},
+                },
+                {
+                    "downloadId": "n-collision",
+                    "series": {"title": "Other", "tvdbId": 99999},
+                    "episode": {"seasonNumber": 1, "episodeNumber": 2},
+                },
+                # Duplicate downloadId with conflicting episodeNumber must be dropped safely
+                {"downloadId": "n-dup", "series": {"title": "Pack", "tvdbId": 555}, "episode": {"seasonNumber": 1, "episodeNumber": 1}},
+                {"downloadId": "n-dup", "series": {"title": "Pack", "tvdbId": 555}, "episode": {"seasonNumber": 1, "episodeNumber": 2}},
+            ])
             rt.sab.queue = mock.Mock(return_value={"slots": [
                 {"nzo_id": "n-other", "filename": "Other.Show.S01E01.1080p", "status": "Queued"},
                 {"nzo_id": "n-next", "filename": "ObfuscatedNextEp", "status": "Queued"},
+                {"nzo_id": "n-collision", "filename": "ObfuscatedCollision", "status": "Queued"},
                 {"nzo_id": "n-alias", "filename": "Original.Alias.Film.2024.1080p", "status": "Queued"},
+                {"nzo_id": "n-gone", "filename": "Truly.Removed.Movie.2022.1080p", "status": "Queued"},
             ]})
             rt.sab.get_misc_config = mock.Mock(return_value={})
-            rt.sab.delete_slot = mock.Mock(return_value=True)
+            rt.sab.delete_queue_item = mock.Mock(return_value=True)
             rt.sab.switch_slot = mock.Mock(return_value=True)
             rt.sab.resume_slot = mock.Mock(return_value=True)
             rt.sab.set_speedlimit = mock.Mock(return_value=True)
             rt.run_cycle(force_all=True, now_epoch=2000.0)
-            rt.sab.delete_slot.assert_not_called()
+            # Alias-protected movie MUST NOT be deleted; truly removed movie MUST be deleted via delete_queue_item
+            rt.sab.delete_queue_item.assert_called_once_with("n-gone", del_files=False)
+            # Parent SeriesId resolution prioritizes n-next, never colliding episode-level Tvdb 99999
             rt.sab.switch_slot.assert_any_call("n-next", 0)
+            self.assertFalse(any(c.args[0] == "n-collision" for c in rt.sab.switch_slot.call_args_list))
 
     def test_pr_ret_01_exhausted_alert_fallthrough_and_stage1_resume_persist(self) -> None:
         now_dt = datetime.datetime(2026, 4, 1, tzinfo=UTC)
@@ -538,12 +569,13 @@ class TestWP2DecisionsAndRetention(unittest.TestCase):
 
         # MissingItemTracker last_seen TTL prune (backwards compatible with legacy {first_seen, count})
         tr = MissingItemTracker(min_cycles=2, min_sec=60.0)
-        tr.load({"legacy": {"first_seen": 100.0, "count": 1}})
+        tr.load({"legacy": {"first_seen": 100.0, "count": 1}, "null_last": {"first_seen": 950.0, "last_seen": None, "count": 1}})
         tr.observe("active", present=False, now=950.0)
         pruned = tr.prune(max_age_sec=300.0, now=1000.0)
         self.assertEqual(pruned, 1)
         exported = tr.export()
         self.assertNotIn("legacy", exported)
+        self.assertIn("null_last", exported)
         self.assertIn("active", exported)
         self.assertEqual(exported["active"]["last_seen"], 950.0)
 

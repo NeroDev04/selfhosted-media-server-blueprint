@@ -5,7 +5,7 @@
 Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverlässigen, sicheren **Plug-and-play-Setup für eigene oder rechtmäßig erworbene/autorisierte Medien (`lawfully obtained/authorized media`)** — wobei persönliche Provider, Indexer und Benutzerkonten bewusst individuell und lokal gepflegt bleiben.
 
 > [!NOTE]
-> **Status:** **Alle 7 priorisierten Roadmap-Etappen (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)** sowie der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sind **umgesetzt** (ehrliche Einzelabgrenzungen unten; der eigenständige `install.py --apply --yes`-Clean-Host-E2E bleibt **Geplant**). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
+> **Status:** **Alle 7 priorisierten Roadmap-Etappen (`#1`, `#7`, `#2`, `#3`, `#4`, `#5`, `#6`, `#8`)**, der **Jellyfin-12-`BoxSet`-Timing-Fix** (PR #24) sowie der **eigenständige `install.py --apply --yes`-Clean-Host-E2E** (`tests/installer_clean_host_e2e.sh` in `e2e-clean-host.yml`, nativ `amd64`/`arm64`) sind **umgesetzt** (ehrliche Einzelabgrenzungen unten). Bestehende Defaults und Sicherheitsgrenzen auf `main` bleiben unverändert.
 
 ## Unverhandelbare Prinzipien & Sicherheitsgrenzen
 
@@ -31,7 +31,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 
 ### #1 — Read-only-`doctor`-Diagnosemodus *(Etappe 1, gemeinsam mit #7)*
 - **Status:** **Umgesetzt** (`scripts/toolkit/installer_doctor.py`, `python3 scripts/install.py --doctor [--lang en|de] [--json]`; Exitcodes: `0` healthy, `1` unhealthy/inconsistent, `2` incomplete, `3` unknown/not_installed)
-- **Ehrliche Grenze:** Per synthetischer Fixtures, Fake-Compose-Runner, lokalem Loopback-HTTP-Testserver sowie Live-ARM64-Rootful-Prüfung (BP87r/BP88) verifiziert; ein eigenständiger `install.py --apply --yes`-Clean-Host-E2E steht weiterhin unter Qualitätsaufgaben.
+- **Ehrliche Grenze:** Per synthetischer Fixtures, Fake-Compose-Runner, lokalem Loopback-HTTP-Testserver, Live-ARM64-Rootful-Prüfung (BP87r/BP88) sowie dem nativen `amd64`/`arm64`-Clean-Host-CI-Job `e2e-installer` (`tests/installer_clean_host_e2e.sh`) verifiziert.
 - **Nutzen:** Gibt Einsteigern einen einzigen Read-only-Befehl für Host-Voraussetzungen, unvollständige Installationszustände, Container-Health (`docker compose ps --format json`), HTTP-Erreichbarkeit und Mount-Canaries — samt konkreten Copy-Paste-Fix-Befehlen ohne Fehlalarme durch eigene laufende Ports.
 - **Aufwand:** Klein
 - **Abhängigkeiten:** Keine (gemeinsam mit #7, damit abgebrochene Zustände sofort erkannt werden).
@@ -131,7 +131,7 @@ Diese Roadmap priorisiert die nächsten Entwicklungsschritte hin zu einem zuverl
 | Aufgabe | Status | Umfang | Akzeptanzkriterien |
 | :--- | :--- | :--- | :--- |
 | **Bekannter Jellyfin-12-`BoxSet`-Timing-Test** | **Umgesetzt** | Wartet in `tests/live_e2e_harness.py` (PR #24) via `GET /ScheduledTasks` auf Idle von `Scan Media Library` / `Collection*` vor `BoxSet`-Create/Delete, inkl. nicht-sensitiver Fehlerdiagnose | Ursache dokumentiert und sauber behoben, ohne Lösch-/Erhalt-Assertions abzuschwächen |
-| **Echter Installer-E2E-Workflow** | Geplant | Isolierten Clean-Host-CI-Job für `install.py --apply --yes` → Bereitschaftsprüfungen → optionales `--start-stack` → `doctor`-Prüfung ergänzen | Läuft in sauberem temporärem Verzeichnis/Host nur mit synthetischen Medien; bestätigt `0600`-`.env`/State, exakt gewählte Profile/Overlays, Erhalt lokaler Secrets beim Wiederholen und sauberes Aufräumen |
+| **Echter Installer-E2E-Workflow** | **Umgesetzt** | `e2e-installer`-Job in `.github/workflows/e2e-clean-host.yml` mit `tests/installer_clean_host_e2e.sh` nativ auf `ubuntu-24.04` (`amd64`) & `ubuntu-24.04-arm` (`arm64`) | Prüft `--plan` (0 Writes), Schutzgates (`--apply` ohne `--yes`, `--start-stack` ohne `--apply`, Standard-`--separate-device`), plain `--apply --yes` (`0600`-`.env`/State/Recovery, kein Auto-Start), explizites Jellyfin-only-`--start-stack` + Health/HTTP/`--doctor`, idempotentes Re-Run mit Erhalt synthetischer Secrets, Abbruch/`--resume`, modulares `media-management,usenet,automation` + `integrity-hooks` mit synthetischen Keys & sauberem Teardown |
 
 ## Bewusste Nicht-Ziele (außerhalb des Scopes)
 

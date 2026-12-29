@@ -23,6 +23,7 @@ for bash_file in \
     scripts/docker_maintenance.sh \
     scripts/setup_host.sh \
     scripts/run_tests.sh \
+    tests/installer_clean_host_e2e.sh \
     tests/update_stack_e2e.sh \
     templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example; do
     bash -n "$bash_file"

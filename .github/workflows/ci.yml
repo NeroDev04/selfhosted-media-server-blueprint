@@ -73,6 +73,7 @@ jobs:
             scripts/setup_host.sh \
             scripts/run_tests.sh \
             scripts/verify_ci_arch.sh \
+            tests/installer_clean_host_e2e.sh \
             tests/update_stack_e2e.sh \
             templates/jellyfin/custom-cont-init.d/20-ffprobe-wrapper.sh.example
 

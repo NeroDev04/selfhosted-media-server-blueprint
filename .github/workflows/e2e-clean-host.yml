@@ -14,8 +14,15 @@ on:
       - scripts/setup_wizard.py
       - scripts/setup_host.sh
       - scripts/bootstrap_stack.py
+      - scripts/install.py
+      - scripts/toolkit/installer_core.py
+      - scripts/toolkit/installer_doctor.py
+      - scripts/toolkit/installer_i18n.py
+      - scripts/toolkit/installer_i18n_de.json
+      - scripts/toolkit/installer_schema.json
       - scripts/healthcheck.py
       - scripts/verify_ci_arch.sh
+      - tests/installer_clean_host_e2e.sh
       - .github/workflows/e2e-clean-host.yml
   pull_request:
     paths:
@@ -28,8 +35,15 @@ on:
       - scripts/setup_wizard.py
       - scripts/setup_host.sh
       - scripts/bootstrap_stack.py
+      - scripts/install.py
+      - scripts/toolkit/installer_core.py
+      - scripts/toolkit/installer_doctor.py
+      - scripts/toolkit/installer_i18n.py
+      - scripts/toolkit/installer_i18n_de.json
+      - scripts/toolkit/installer_schema.json
       - scripts/healthcheck.py
       - scripts/verify_ci_arch.sh
+      - tests/installer_clean_host_e2e.sh
       - .github/workflows/e2e-clean-host.yml
 
 permissions:
@@ -355,3 +369,29 @@ jobs:
           fi
           sudo umount "$TWO_TIER_ROOT/media" 2>/dev/null || true
           rm -rf "$TWO_TIER_ROOT" "$LOOP_IMG"
+
+  e2e-installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify native runner architecture (${{ matrix.arch }})
+        run: ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run official CLI installer clean-host E2E (default, doctor, recovery, modular)
+        run: ./tests/installer_clean_host_e2e.sh --expected-arch "${{ matrix.arch }}"

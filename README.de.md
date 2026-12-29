@@ -184,7 +184,7 @@ python3 tests/visual_browser_e2e.py --out-dir ./visual-e2e-artifacts --arch loca
 2. **Plug-and-play-Verdrahtung, autorisiertes Panel, Updates & Scan-Guard (`#2`, `#3`, `#4`, `#5`, `#6` — Umgesetzt):** Optionales idempotentes `scripts/bootstrap_stack.py` v2 (0 Indexer; optionales `--bazarr-link` mit 0 Providern; Seerr/Maintainerr manuell geführt), opt-in `--enable-apply` im Web-Panel, Browser-Bootstrap-Vorschau/Apply, CLI-only `scripts/update_stack.py` (unveränderliche `@sha256`, Pflicht-Backup, `--no-deps`, DE/EN-Rollback) sowie der opt-in Storage-Ausfall-Scan-Guard (`scan_guard.py`, Identitätsbindung, Hysterese, reversible Jellyfin-`RefreshLibrary`-Trigger-Pause) sind umgesetzt.
 3. **Visuelle QS & Multi-Arch (#8 — Umgesetzt):** Native `ubuntu-24.04`- (`amd64`) & `ubuntu-24.04-arm`- (`arm64`) CI-/E2E-Matrizen mit `scripts/verify_ci_arch.sh` sowie Playwright-Browser-E2E & synthetische Screenshot-Artefakte (`tests/visual_browser_e2e.py`). *(Jellyfin-12-`BoxSet`-Timing-Test in PR #24 behoben.)*
 
-Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Der eigenständige `install.py --apply --yes`-Clean-Host-E2E bleibt geplant.)*
+Vollständige Prioritäten, Abhängigkeiten, wiederverwendbare Bausteine, Nicht-Ziele und Acceptance-Tests: **[ROADMAP.de.md](ROADMAP.de.md)** ([English](ROADMAP.md)). *(Der eigenständige `install.py --apply --yes`-Clean-Host-E2E läuft nativ auf `amd64`/`arm64` in `e2e-clean-host.yml`.)*
 
 ## Über dieses Projekt
 

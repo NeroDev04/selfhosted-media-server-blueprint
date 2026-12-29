@@ -31,12 +31,15 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fcntl
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Optional
 import urllib.error
@@ -106,6 +109,12 @@ EXIT_OK = 0
 EXIT_EVENTS = 1
 EXIT_TRUNCATED = 2
 WEBHOOK_SOURCE = "media-integrity-guard"
+
+MAX_PENDING_ALERTS = 50
+MAX_PENDING_ALERT_ATTEMPTS = 10
+PENDING_ALERT_BACKOFF_BASE_SEC = 60.0
+PENDING_ALERT_BACKOFF_MAX_SEC = 3600.0
+PENDING_ALERT_MAX_AGE_SEC = 7 * 86400.0
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -664,12 +673,178 @@ def _save_json_state(path: Optional[str], state: dict[str, Any]) -> None:
     if not path:
         return
     abs_path = os.path.abspath(path)
-    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    tmp = f"{abs_path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, abs_path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(abs_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(state, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, abs_path)
+        tmp_path = ""
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _pending_retry_backoff_sec(attempts: int) -> float:
+    return min(
+        PENDING_ALERT_BACKOFF_MAX_SEC,
+        PENDING_ALERT_BACKOFF_BASE_SEC * (2 ** max(0, int(attempts) - 1)),
+    )
+
+
+def _alert_digest_key(kind: str, identifier: str) -> str:
+    digest = hashlib.sha256(f"{kind}:{identifier}".encode("utf-8", errors="replace")).hexdigest()[:24]
+    return f"{kind}:{digest}"
+
+
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _cap_pending_alerts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(items) <= MAX_PENDING_ALERTS:
+        return items
+    # Preserve urgent alerts over notices, then newest first_seen.
+    ranked = sorted(items, key=lambda e: (bool(e.get("urgent")), float(e.get("first_seen") or 0.0)), reverse=True)
+    kept_keys = {e["key"] for e in ranked[:MAX_PENDING_ALERTS]}
+    return [e for e in items if e["key"] in kept_keys]
+
+
+def _normalize_pending_alerts(raw: Any, now: float) -> tuple[list[dict[str, Any]], int]:
+    """Validate, deduplicate, expire, and bound persisted pending alerts."""
+    if not isinstance(raw, list):
+        return [], 0
+    seen: set[str] = set()
+    cleaned: list[dict[str, Any]] = []
+    dropped = 0
+    for entry in raw:
+        if not isinstance(entry, dict):
+            dropped += 1
+            continue
+        key = _sanitize_text(str(entry.get("key") or "")).strip()[:128]
+        kind = _sanitize_text(str(entry.get("kind") or "")).strip()[:32]
+        line = _sanitize_text(str(entry.get("line") or "")).strip()[:260]
+        if not key or not kind or not line or key in seen:
+            if key not in seen:
+                dropped += 1
+            continue
+        raw_attempts = entry.get("attempts")
+        if isinstance(raw_attempts, bool):
+            attempts = 0
+        else:
+            try:
+                attempts = max(0, int(raw_attempts or 0))
+            except (TypeError, ValueError):
+                attempts = 0
+        first_seen = float(entry["first_seen"]) if _is_finite_number(entry.get("first_seen")) else float(now)
+        next_retry_at = float(entry["next_retry_at"]) if _is_finite_number(entry.get("next_retry_at")) else float(now)
+        if attempts >= MAX_PENDING_ALERT_ATTEMPTS:
+            dropped += 1
+            continue
+        if (float(now) - first_seen) > PENDING_ALERT_MAX_AGE_SEC:
+            dropped += 1
+            continue
+        seen.add(key)
+        cleaned.append(
+            {
+                "key": key,
+                "kind": kind,
+                "urgent": bool(entry.get("urgent")),
+                "line": line,
+                "first_seen": first_seen,
+                "attempts": attempts,
+                "next_retry_at": next_retry_at,
+            }
+        )
+    capped = _cap_pending_alerts(cleaned)
+    dropped += max(0, len(cleaned) - len(capped))
+    return capped, dropped
+
+
+def _build_pending_alert_items(
+    *,
+    pre_issues: list[FileFinding],
+    post_issues: list[FileFinding],
+    hook_events: list[dict[str, Any]],
+    import_conflicts: list[dict[str, Any]],
+    oom_kills: list[dict[str, Any]],
+    now: float,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for f in pre_issues:
+        reasons = ", ".join(f.reasons)
+        line = _sanitize_text(f"- Pre-import `{os.path.basename(f.path)}` [{f.status}]: {reasons}")[:260]
+        key = _alert_digest_key("pre_issue", f"{f.path}|{f.status}|{reasons}")
+        items.append({"key": key, "kind": "pre_issue", "urgent": f.status == "truncated", "line": line, "first_seen": now, "attempts": 0, "next_retry_at": now})
+    for f in post_issues:
+        reasons = ", ".join(f.reasons)
+        line = _sanitize_text(f"- Post-import `{os.path.basename(f.path)}` [{f.status}]: {reasons}")[:260]
+        key = _alert_digest_key("post_issue", f"{f.path}|{f.status}|{reasons}")
+        items.append({"key": key, "kind": "post_issue", "urgent": f.status == "truncated", "line": line, "first_seen": now, "attempts": 0, "next_retry_at": now})
+    for ev in hook_events:
+        lbl = str(ev.get("stage") or ev.get("app") or "hook")
+        name = os.path.basename(str(ev.get("path") or ev.get("target") or ev.get("job") or ""))
+        rs = _sanitize_text(str(ev.get("reasons") or ev.get("reason") or ""))[:140]
+        status = str(ev.get("status") or "")
+        line = _sanitize_text(f"- Hook `{lbl}` `{name}` [{status}]: {rs}")[:260]
+        key = _alert_digest_key("hook_event", f"{lbl}|{name}|{status}|{rs}")
+        items.append({"key": key, "kind": "hook_event", "urgent": status == "truncated", "line": line, "first_seen": now, "attempts": 0, "next_retry_at": now})
+    for c in import_conflicts:
+        src = str(c.get("source") or "")
+        cline = str(c.get("line") or "")
+        line = _sanitize_text(f"- Import conflict ({src}): `{cline[:140]}`")[:260]
+        key = _alert_digest_key("import_conflict", f"{src}|{cline}")
+        items.append({"key": key, "kind": "import_conflict", "urgent": True, "line": line, "first_seen": now, "attempts": 0, "next_retry_at": now})
+    for o in oom_kills:
+        raw_task = str(o.get("raw_task") or o.get("task") or "").lower()
+        pid = int(o.get("pid") or 0)
+        line = _sanitize_text(f"- OOM kill `{o.get('task')}` (PID {pid}, {o.get('timestamp')})")[:260]
+        key = f"oom_kill:{raw_task}:{pid}"[:128]
+        items.append({"key": key, "kind": "oom_kill", "urgent": True, "line": line, "first_seen": now, "attempts": 0, "next_retry_at": now})
+    return items
+
+
+def _merge_pending_alerts(existing: list[dict[str, Any]], new_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_key = {e["key"]: e for e in existing}
+    merged = list(existing)
+    for item in new_items:
+        # Keep existing entry (preserves first_seen/attempts/backoff) so re-detection never resets retry budget.
+        if item["key"] in by_key:
+            continue
+        by_key[item["key"]] = item
+        merged.append(item)
+    return _cap_pending_alerts(merged)
+
+
+def _format_pending_alert_message(due_items: list[dict[str, Any]]) -> tuple[str, list[str], bool]:
+    ordered = sorted(due_items, key=lambda e: (not bool(e.get("urgent")), float(e.get("first_seen") or 0.0)))
+    urgent = any(bool(e.get("urgent")) for e in ordered)
+    lines = [str(e["line"]) for e in ordered[:8]]
+    extra = len(ordered) - len(lines)
+    if extra > 0:
+        lines.append(f"- ... (+{extra} more pending integrity alert(s))")
+    title = "Media integrity / OOM alert" if urgent else "Notice: unclear MKV header"
+    return title, lines, urgent
 
 
 def _extract_conflicts_from_lines(source_name: str, lines: list[str]) -> list[dict[str, Any]]:
@@ -792,19 +967,21 @@ def parse_oom_lines(lines: list[str], *, resolve_container: bool = True) -> list
     return events
 
 
-def collect_events(
+def _collect_events_with_state(
     *,
     radarr_log: Optional[str] = None,
     sonarr_log: Optional[str] = None,
     journal_file: Optional[str] = None,
     since_minutes: int = 15,
+    state: Optional[dict[str, Any]] = None,
     state_path: Optional[str] = None,
     dry_run: bool = False,
     seed_existing_logs: bool = False,
-) -> dict[str, Any]:
-    state = _load_json_state(state_path)
-    offsets = state.get("log_offsets", {}) if isinstance(state.get("log_offsets"), dict) else {}
-    seen_oom_keys = set(state.get("seen_oom_keys", [])) if isinstance(state.get("seen_oom_keys"), list) else set()
+    persist: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    base_state = state if state is not None else _load_json_state(state_path)
+    offsets = base_state.get("log_offsets", {}) if isinstance(base_state.get("log_offsets"), dict) else {}
+    seen_oom_keys = set(base_state.get("seen_oom_keys", [])) if isinstance(base_state.get("seen_oom_keys"), list) else set()
 
     conflicts: list[dict[str, Any]] = []
     new_offsets = dict(offsets)
@@ -850,18 +1027,47 @@ def collect_events(
             ooms.append(ev)
             seen_oom_keys.add(dedup)
 
-    if state_path and not dry_run:
-        updated = dict(state)
+    new_seen_oom = sorted(seen_oom_keys)[-500:]
+    if persist and state_path and not dry_run:
+        updated = dict(base_state)
         updated["log_offsets"] = new_offsets
-        updated["seen_oom_keys"] = sorted(seen_oom_keys)[-500:]
+        updated["seen_oom_keys"] = new_seen_oom
         updated["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         _save_json_state(state_path, updated)
 
-    return {
-        "import_conflicts": conflicts,
-        "oom_kills": ooms,
-        "journal_error": journal_error,
-    }
+    return (
+        {
+            "import_conflicts": conflicts,
+            "oom_kills": ooms,
+            "journal_error": journal_error,
+        },
+        new_offsets,
+        new_seen_oom,
+    )
+
+
+def collect_events(
+    *,
+    radarr_log: Optional[str] = None,
+    sonarr_log: Optional[str] = None,
+    journal_file: Optional[str] = None,
+    since_minutes: int = 15,
+    state_path: Optional[str] = None,
+    dry_run: bool = False,
+    seed_existing_logs: bool = False,
+    persist: bool = True,
+) -> dict[str, Any]:
+    res, _offsets, _seen = _collect_events_with_state(
+        radarr_log=radarr_log,
+        sonarr_log=sonarr_log,
+        journal_file=journal_file,
+        since_minutes=since_minutes,
+        state_path=state_path,
+        dry_run=dry_run,
+        seed_existing_logs=seed_existing_logs,
+        persist=persist,
+    )
+    return res
 
 
 def _arr_api_get(base_url: str, cfg_xml: str, path: str, timeout: float = 10.0) -> Any:
@@ -1017,7 +1223,8 @@ def _scan_hook_jsonl(
     return events, new_offset
 
 
-def run_watch(args: argparse.Namespace) -> int:
+def run_watch(args: argparse.Namespace, *, now: Optional[float] = None) -> int:
+    curr_now = time.time() if now is None else float(now)
     state_path = os.path.abspath(args.state)
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
     lock_path = os.path.join(os.path.dirname(state_path), "guard.lock")
@@ -1030,6 +1237,7 @@ def run_watch(args: argparse.Namespace) -> int:
 
         state = _load_json_state(state_path)
         is_first_run = not bool(state)
+        pending_alerts, dropped_pending = _normalize_pending_alerts(state.get("pending_alerts"), curr_now)
         pre_checked: dict[str, str] = (
             dict(state.get("pre_checked", {})) if isinstance(state.get("pre_checked"), dict) else {}
         )
@@ -1120,27 +1328,19 @@ def run_watch(args: argparse.Namespace) -> int:
         arr_errors["sonarr"] = son_err
         post_findings.extend(hook_post_checked)
 
-        # 3) Events: import conflicts and container OOM kills (seed existing logs on first run)
-        events = collect_events(
+        # 3) Events: import conflicts and container OOM kills (seed existing logs on first run;
+        # persist atomically together with cursors and bounded pending_alerts below).
+        events, new_log_offsets, new_seen_oom = _collect_events_with_state(
             radarr_log=args.radarr_log,
             sonarr_log=args.sonarr_log,
             journal_file=args.journal_file,
             since_minutes=args.since_minutes,
+            state=state,
             state_path=state_path,
             dry_run=args.dry_run,
             seed_existing_logs=is_first_run,
+            persist=False,
         )
-
-        if not args.dry_run:
-            merged = _load_json_state(state_path)
-            merged["pre_checked"] = pre_checked
-            merged["jsonl_offsets"] = new_jsonl_offsets
-            if rad_new is not None:
-                merged["last_radarr_history_id"] = rad_new
-            if son_new is not None:
-                merged["last_sonarr_history_id"] = son_new
-            merged["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            _save_json_state(state_path, merged)
 
         pre_issues = [f for f in pre_findings if f.status != "ok"]
         post_issues = [f for f in post_findings if f.status != "ok"]
@@ -1149,6 +1349,20 @@ def run_watch(args: argparse.Namespace) -> int:
             or any(ev.get("status") == "truncated" for ev in hook_events)
         )
         has_alert = bool(pre_issues or post_issues or hook_events or events["import_conflicts"] or events["oom_kills"])
+
+        def _persist_watch_state(pending_list: list[dict[str, Any]]) -> None:
+            merged = dict(state)
+            merged["pre_checked"] = pre_checked
+            merged["jsonl_offsets"] = new_jsonl_offsets
+            merged["log_offsets"] = new_log_offsets
+            merged["seen_oom_keys"] = new_seen_oom
+            if rad_new is not None:
+                merged["last_radarr_history_id"] = rad_new
+            if son_new is not None:
+                merged["last_sonarr_history_id"] = son_new
+            merged["pending_alerts"] = pending_list
+            merged["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(curr_now))
+            _save_json_state(state_path, merged)
 
         payload: dict[str, Any] = {
             "stage": "watch",
@@ -1163,29 +1377,59 @@ def run_watch(args: argparse.Namespace) -> int:
             "journal_error": events["journal_error"],
             "arr_errors": {k: v for k, v in arr_errors.items() if v},
         }
-        if args.alert and has_alert:
-            lines: list[str] = []
-            for f in pre_issues[:4]:
-                lines.append(f"- Pre-import `{os.path.basename(f.path)}` [{f.status}]: {', '.join(f.reasons)}")
-            for f in post_issues[:4]:
-                lines.append(f"- Post-import `{os.path.basename(f.path)}` [{f.status}]: {', '.join(f.reasons)}")
-            for ev in hook_events[:4]:
-                lbl = ev.get("stage") or ev.get("app") or "hook"
-                name = os.path.basename(str(ev.get("path") or ev.get("target") or ev.get("job") or ""))
-                rs = ev.get("reasons") or ev.get("reason") or ""
-                lines.append(f"- Hook `{lbl}` `{name}` [{ev.get('status')}]: {_sanitize_text(str(rs))[:140]}")
-            for c in events["import_conflicts"][:4]:
-                lines.append(f"- Import conflict ({c['source']}): `{c['line'][:140]}`")
-            for o in events["oom_kills"][:4]:
-                lines.append(f"- OOM kill `{o['task']}` (PID {o['pid']}, {o['timestamp']})")
-            urgent = bool(has_truncated or events["oom_kills"] or events["import_conflicts"])
-            payload["alert_sent"] = send_webhook_alert(
-                "Media integrity / OOM alert" if urgent else "Notice: unclear MKV header",
-                lines,
-                severity="error" if urgent else "warn",
-                dry_run=args.dry_run,
-                env_file=args.env_file,
-            )
+        if dropped_pending > 0:
+            payload["dropped_expired_alerts"] = dropped_pending
+
+        if args.dry_run:
+            payload["pending_alerts_count"] = len(pending_alerts)
+        elif not args.alert:
+            _persist_watch_state(pending_alerts)
+            payload["pending_alerts_count"] = len(pending_alerts)
+        else:
+            webhook_url, _notify_fmt = _load_notify_config_from_env_file(args.env_file)
+            if not webhook_url or not _validate_http_url(webhook_url):
+                _persist_watch_state(pending_alerts)
+                if has_alert or pending_alerts:
+                    payload["alert_sent"] = False
+                    payload["alert_skipped"] = "webhook_not_configured"
+                payload["pending_alerts_count"] = len(pending_alerts)
+            else:
+                if has_alert:
+                    new_alert_items = _build_pending_alert_items(
+                        pre_issues=pre_issues,
+                        post_issues=post_issues,
+                        hook_events=hook_events,
+                        import_conflicts=events["import_conflicts"],
+                        oom_kills=events["oom_kills"],
+                        now=curr_now,
+                    )
+                    pending_alerts = _merge_pending_alerts(pending_alerts, new_alert_items)
+                due_items = [it for it in pending_alerts if float(it.get("next_retry_at") or 0.0) <= curr_now]
+                if not due_items:
+                    _persist_watch_state(pending_alerts)
+                    payload["pending_alerts_count"] = len(pending_alerts)
+                else:
+                    due_keys = {it["key"] for it in due_items}
+                    for it in due_items:
+                        it["attempts"] = int(it.get("attempts") or 0) + 1
+                        it["next_retry_at"] = curr_now + _pending_retry_backoff_sec(it["attempts"])
+                    # Persist reserved retry slots & updated cursors BEFORE HTTP POST (crash-safe anti-flood).
+                    _persist_watch_state(pending_alerts)
+                    title, lines, urgent = _format_pending_alert_message(due_items)
+                    sent_ok = send_webhook_alert(
+                        title,
+                        lines,
+                        severity="error" if urgent else "warn",
+                        dry_run=False,
+                        env_file=args.env_file,
+                    )
+                    payload["alert_sent"] = sent_ok
+                    if sent_ok:
+                        pending_alerts = [it for it in pending_alerts if it["key"] not in due_keys]
+                        _persist_watch_state(pending_alerts)
+                    else:
+                        payload["alert_retry_queued"] = True
+                    payload["pending_alerts_count"] = len(pending_alerts)
 
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         if has_truncated:

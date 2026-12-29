@@ -205,6 +205,8 @@ if [ "$DRY_RUN" = true ]; then
         DB_COUNT="$(python3 - "$CONFIG_DIR" << 'PYEOF'
 import os, sys
 root_dir = sys.argv[1]
+# Intentionally do NOT exclude subtitles*, plugins/*_*, or maintainerr/ui*:
+# user subtitles and installed plugin binaries are not guaranteed regenerable caches.
 SKIP_DIRS = {"metadata", "trickplay", "MediaCover", "introskipper", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
 SKIP_FILES = {"logs.db"}
 count = 0
@@ -241,6 +243,9 @@ PYEOF
         DB_COUNT="0"
     fi
     log "[DRY-RUN] Found ${DB_COUNT} SQLite database(s) under ${CONFIG_DIR} (MIN_SQLITE_DBS=${MIN_SQLITE_DBS})."
+    if [ "$MIN_SQLITE_DBS" -eq 0 ] && [ "$DB_COUNT" -gt 0 ]; then
+        log "[DRY-RUN] WARN: MIN_SQLITE_DBS=0 (recommended for production/migration backups: set MIN_SQLITE_DBS=${DB_COUNT} or higher so silent empty backups fail closed)."
+    fi
     if [ "$DB_COUNT" -lt "$MIN_SQLITE_DBS" ]; then
         log "[DRY-RUN] ERROR: Fewer SQLite databases than MIN_SQLITE_DBS=${MIN_SQLITE_DBS}." >&2
         exit 1
@@ -267,6 +272,8 @@ config_root = sys.argv[1]
 stage_dir = sys.argv[2]
 min_dbs = int(sys.argv[3])
 
+# Intentionally do NOT exclude subtitles*, plugins/*_*, or maintainerr/ui*:
+# user subtitles and installed plugin binaries are not guaranteed regenerable caches.
 SKIP_DIRS = {"metadata", "trickplay", "MediaCover", "introskipper", "cache", "Cache", "logs", "log", "tailscale", "backups", "Backups"}
 SKIP_FILES = {"logs.db"}
 
@@ -338,6 +345,8 @@ if count < min_dbs:
     print(f"[ERROR] Expected at least {min_dbs} SQLite database(s), snapshotted {count}.", file=sys.stderr)
     sys.exit(1)
 
+if min_dbs == 0 and count > 0:
+    print(f"[WARN] MIN_SQLITE_DBS=0 (recommended for production/migration backups: set MIN_SQLITE_DBS={count} or higher so silent empty backups fail closed).")
 print(f"Snapshotted {count} SQLite database(s) cleanly.")
 PYEOF
 
@@ -418,6 +427,8 @@ import tarfile
 
 tmp_tar, config_root = sys.argv[1], sys.argv[2]
 
+# Intentionally do NOT exclude subtitles*, plugins/*_*, or maintainerr/ui*:
+# user subtitles and installed plugin binaries are not guaranteed regenerable caches.
 SKIP_DIRS = {
     "metadata", "trickplay", "MediaCover", "introskipper",
     "cache", "Cache", "logs", "log", "tailscale",
@@ -576,6 +587,27 @@ if [ -n "$MIRROR_DIR" ]; then
         if [ "$ROOT_DEV" = "$MIRROR_DEV" ]; then
             log "ERROR: Mirror target (${MIRROR_CHECK_PATH}) shares device ID with /. Refusing mirror write." >&2
             exit 1
+        fi
+        if [ -d "$BACKUP_DIR" ]; then
+            BACKUP_DEV="$(stat -c '%d' "$BACKUP_DIR")"
+            if [ "$BACKUP_DEV" = "$MIRROR_DEV" ]; then
+                log "ERROR: Mirror target (${MIRROR_CHECK_PATH}) shares device ID with BACKUP_DIR (${BACKUP_DIR}). Refusing mirror write." >&2
+                exit 1
+            fi
+        fi
+        if [ -d "$CONFIG_DIR" ]; then
+            CONFIG_DEV="$(stat -c '%d' "$CONFIG_DIR")"
+            if [ "$CONFIG_DEV" = "$MIRROR_DEV" ]; then
+                log "ERROR: Mirror target (${MIRROR_CHECK_PATH}) shares device ID with CONFIG_DIR (${CONFIG_DIR}). Refusing mirror write." >&2
+                exit 1
+            fi
+        fi
+        if [ -z "$MEDIA_DIR" ] && [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
+            DATA_DEV="$(stat -c '%d' "$DATA_DIR")"
+            if [ "$DATA_DEV" = "$MIRROR_DEV" ]; then
+                log "ERROR: Mirror target (${MIRROR_CHECK_PATH}) shares device ID with DATA_DIR (${DATA_DIR}). Refusing mirror write." >&2
+                exit 1
+            fi
         fi
     fi
     mkdir -p "$MIRROR_DIR"

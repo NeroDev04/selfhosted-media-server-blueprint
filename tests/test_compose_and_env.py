@@ -286,9 +286,43 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertFalse(cad_vols["/data"].get("read_only", False))
         self.assertFalse(cad_vols["/config"].get("read_only", False))
 
-        # No unportable default oom_score_adj injected into docker-compose.yml
-        for svc_name, svc in full["services"].items():
-            self.assertNotIn("oom_score_adj", svc, f"{svc_name} should not force oom_score_adj in default Compose")
+        # Portable neutral oom_score_adj=0 defaults: Compose omits 0 (works on rootless/unprivileged hosts
+        # with zero extra capabilities), while explicit <SVC>_OOM_SCORE_ADJ env overrides propagate as integers.
+        env_ex = _parse_env_example(REPO_ROOT / ".env.example")
+        dc_raw = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        th_raw = (REPO_ROOT / "compose" / "thermal-linux-example.yml").read_text(encoding="utf-8")
+        for svc_name in full["services"]:
+            env_key = f"{svc_name.upper().replace('-', '_')}_OOM_SCORE_ADJ"
+            self.assertEqual(env_ex.get(env_key), "0", f"{env_key} must default to neutral 0 in .env.example")
+            self.assertIn(f"oom_score_adj: ${{{env_key}:-0}}", dc_raw, f"{svc_name} missing neutral oom_score_adj template")
+            self.assertIn(full["services"][svc_name].get("oom_score_adj"), (None, 0), f"{svc_name} must default to neutral oom_score_adj")
+        self.assertEqual(env_ex.get("THERMAL_OOM_SCORE_ADJ"), "0")
+        self.assertIn("oom_score_adj: ${THERMAL_OOM_SCORE_ADJ:-0}", th_raw)
+
+        cp_oom = subprocess.run(
+            [
+                "docker", "compose",
+                "-f", str(REPO_ROOT / "docker-compose.yml"),
+                "-f", str(REPO_ROOT / "compose" / "thermal-linux-example.yml"),
+                "--profile", "monitoring",
+                "config", "--format", "json",
+            ],
+            env={
+                **os.environ,
+                "DOCKER_GID": "999",
+                "JELLYFIN_OOM_SCORE_ADJ": "-300",
+                "DOZZLE_OOM_SCORE_ADJ": "800",
+                "THERMAL_OOM_SCORE_ADJ": "500",
+            },
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(cp_oom.returncode, 0, cp_oom.stderr + cp_oom.stdout)
+        oom_svcs = json.loads(cp_oom.stdout)["services"]
+        self.assertEqual(oom_svcs["jellyfin"]["oom_score_adj"], -300)
+        self.assertEqual(oom_svcs["dozzle"]["oom_score_adj"], 800)
+        self.assertEqual(oom_svcs["cpu-temperature"]["oom_score_adj"], 500)
 
         # recyclarr exposes empty RECYCLARR_API_KEY / _FILE placeholders, publishes NO host port,
         # defaults to 384m memory limit, and preserves explicit overrides verbatim.

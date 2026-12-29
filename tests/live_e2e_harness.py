@@ -630,8 +630,13 @@ def main() -> int:
         assert ms_json["mount_ok"] is True and ms_json["dry_run"] is True, ms_json
         assert ms_json["errors"] == [], f"Unexpected live read errors: {ms_json['errors']}"
         assert set(ms_json["configured_services"]) == {"jellyfin", "radarr", "sonarr", "sabnzbd"}
-        assert Path(base_ms_env["MEDIA_SYNC_HEARTBEAT_FILE"]).stat().st_size > 0
-        print("MEDIA_SYNC_LIVE_READ_OK (4 live APIs, 0 errors, heartbeat written)")
+        assert not Path(base_ms_env["MEDIA_SYNC_HEARTBEAT_FILE"]).exists(), (
+            "--once --dry-run must be strictly read-only and not write heartbeat"
+        )
+        assert not Path(lock_file).exists(), (
+            "--once --dry-run must not create or acquire the daemon lock file"
+        )
+        print("MEDIA_SYNC_LIVE_READ_OK (4 live APIs, 0 errors, strictly read-only)")
 
         # 2. Negative case: wrong Radarr API key -> isolated error, zero crash, zero secret echo
         bad_key = "wrong-disposable-radarr-key-xyz"

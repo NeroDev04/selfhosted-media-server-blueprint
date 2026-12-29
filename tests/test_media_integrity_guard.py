@@ -399,6 +399,153 @@ class TestMediaIntegrityGuard(unittest.TestCase):
         self.assertTrue(os.path.exists(fresh_pre))
         self.assertTrue(os.path.exists(fake_dst))
 
+    def test_watch_persists_pending_alerts_with_backoff_restart_dedup_and_first_run(self) -> None:
+        pre_dir = self.dir / "complete"
+        pre_dir.mkdir()
+        rad_log = self._write("radarr.txt", b"old DestinationAlreadyExistsException ignored on init\n")
+        journal = self._write("journal.txt", b"")
+        state_path = self.dir / "watch_retry_state.json"
+        env_file = self._write(
+            "guard.env",
+            b"NOTIFY_WEBHOOK_URL=https://example.invalid/webhook\nNOTIFY_FORMAT=generic\n",
+        )
+        bad_pre = self._write("complete/first_bad.mkv", _build_mkv(truncate_by=20))
+        old_ts = 1_700_000_000
+        os.utime(bad_pre, (old_ts, old_ts))
+
+        def _make_args(*, alert: bool = True, dry_run: bool = False):
+            argv = [
+                "watch", "--state", str(state_path), "--pre-dirs", str(pre_dir),
+                "--radarr-log", rad_log, "--journal-file", journal,
+                "--env-file", env_file, "--min-age-sec", "0", "--json",
+            ]
+            if alert:
+                argv.append("--alert")
+            if dry_run:
+                argv.append("--dry-run")
+            return mig.build_parser().parse_args(argv)
+
+        # Dry-run writes 0 state files and performs 0 webhook calls
+        with mock.patch.object(mig, "send_webhook_alert") as m_dry:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_dry = mig.run_watch(_make_args(alert=True, dry_run=True), now=1000.0)
+        self.assertEqual(rc_dry, mig.EXIT_TRUNCATED)
+        self.assertFalse(state_path.exists())
+        m_dry.assert_not_called()
+
+        # Run 1 (first run): old radarr.log conflict seeded silently; truncated MKV alert fails -> queued atomically (0600)
+        with mock.patch.object(mig, "send_webhook_alert", return_value=False) as m_fail:
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = mig.run_watch(_make_args(), now=1000.0)
+        d1 = json.loads(buf1.getvalue())
+        self.assertEqual(rc1, mig.EXIT_TRUNCATED)
+        self.assertTrue(d1["initialized"])
+        self.assertEqual(d1["import_conflicts"], [])
+        self.assertFalse(d1["alert_sent"])
+        self.assertTrue(d1.get("alert_retry_queued"))
+        self.assertEqual(d1["pending_alerts_count"], 1)
+        m_fail.assert_called_once()
+        self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
+        saved1 = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved1["log_offsets"]["radarr"], os.path.getsize(rad_log))
+        self.assertEqual(len(saved1["pending_alerts"]), 1)
+        self.assertEqual(saved1["pending_alerts"][0]["attempts"], 1)
+        self.assertEqual(saved1["pending_alerts"][0]["next_retry_at"], 1060.0)
+        self.assertNotIn("https://example.invalid/webhook", state_path.read_text(encoding="utf-8"))
+
+        # Run 2 (backoff not yet elapsed, simulated restart): 0 webhook calls, old conflict not re-alerted
+        os.remove(bad_pre)  # File removed before retry: alert must still survive via pending_alerts!
+        with mock.patch.object(mig, "send_webhook_alert") as m_skip:
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = mig.run_watch(_make_args(), now=1030.0)
+        d2 = json.loads(buf2.getvalue())
+        self.assertEqual(rc2, mig.EXIT_OK)
+        self.assertFalse(d2["initialized"])
+        self.assertEqual(d2["pending_alerts_count"], 1)
+        m_skip.assert_not_called()
+
+        # Run 3 (after backoff elapsed): webhook recovers -> delivered exactly once, queue cleared
+        with mock.patch.object(mig, "send_webhook_alert", return_value=True) as m_ok:
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = mig.run_watch(_make_args(), now=1065.0)
+        d3 = json.loads(buf3.getvalue())
+        self.assertEqual(rc3, mig.EXIT_OK)
+        self.assertTrue(d3["alert_sent"])
+        self.assertEqual(d3["pending_alerts_count"], 0)
+        m_ok.assert_called_once()
+        self.assertIn("first_bad.mkv", "\n".join(m_ok.call_args.args[1]))
+
+        # Run 4: no duplicate delivery after queue cleared
+        with mock.patch.object(mig, "send_webhook_alert") as m_none:
+            buf4 = io.StringIO()
+            with redirect_stdout(buf4):
+                rc4 = mig.run_watch(_make_args(), now=1200.0)
+        self.assertEqual(rc4, mig.EXIT_OK)
+        m_none.assert_not_called()
+
+        # No webhook configured: do NOT queue endlessly
+        empty_env = self._write("empty.env", b"")
+        bad2 = self._write("complete/no_wh.mkv", _build_mkv(truncate_by=20))
+        os.utime(bad2, (old_ts, old_ts))
+        args_no_wh = mig.build_parser().parse_args([
+            "watch", "--state", str(state_path), "--pre-dirs", str(pre_dir),
+            "--radarr-log", rad_log, "--journal-file", journal,
+            "--env-file", empty_env, "--min-age-sec", "0", "--alert", "--json",
+        ])
+        with mock.patch.dict(os.environ, {"NOTIFY_WEBHOOK_URL": ""}, clear=False):
+            buf_nw = io.StringIO()
+            with redirect_stdout(buf_nw):
+                rc_nw = mig.run_watch(args_no_wh, now=1300.0)
+        d_nw = json.loads(buf_nw.getvalue())
+        self.assertEqual(rc_nw, mig.EXIT_TRUNCATED)
+        self.assertEqual(d_nw.get("alert_skipped"), "webhook_not_configured")
+        self.assertEqual(d_nw["pending_alerts_count"], 0)
+
+        # Exhausted attempts, TTL expiry, and bounded cap preserving urgent entries
+        raw_many = [
+            {
+                "key": f"notice:{i}", "kind": "pre_issue", "urgent": False,
+                "line": f"- notice {i} api_key=SECRET{i}", "first_seen": 1000.0 + i,
+                "attempts": 0, "next_retry_at": 1000.0,
+            }
+            for i in range(60)
+        ] + [
+            {
+                "key": "urgent:keep", "kind": "oom_kill", "urgent": True,
+                "line": "- OOM kill radarr", "first_seen": 900.0,
+                "attempts": 0, "next_retry_at": 900.0,
+            },
+            {
+                "key": "exhausted:drop", "kind": "oom_kill", "urgent": True,
+                "line": "- exhausted", "first_seen": 1000.0,
+                "attempts": mig.MAX_PENDING_ALERT_ATTEMPTS, "next_retry_at": 1000.0,
+            },
+            {
+                "key": "expired:drop", "kind": "oom_kill", "urgent": True,
+                "line": "- expired", "first_seen": 1000.0,
+                "attempts": 1, "next_retry_at": 1000.0,
+            },
+        ]
+        norm, dropped = mig._normalize_pending_alerts(raw_many, now=1000.0 + mig.PENDING_ALERT_MAX_AGE_SEC + 100.0)
+        self.assertEqual(norm, [])
+        self.assertEqual(dropped, len(raw_many))
+
+        norm2, dropped2 = mig._normalize_pending_alerts(raw_many, now=1500.0)
+        self.assertEqual(len(norm2), mig.MAX_PENDING_ALERTS)
+        self.assertTrue(any(e["key"] == "urgent:keep" for e in norm2))
+        self.assertFalse(any(e["key"] == "exhausted:drop" for e in norm2))
+        self.assertFalse(any("SECRET" in e["line"] for e in norm2))
+        self.assertGreaterEqual(dropped2, 11)
+
+        # Save state calls fsync for crash safety
+        with mock.patch("os.fsync") as m_fsync:
+            mig._save_json_state(str(self.dir / "fsync_state.json"), {"ok": True})
+        m_fsync.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

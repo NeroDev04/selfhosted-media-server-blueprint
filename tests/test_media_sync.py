@@ -387,6 +387,76 @@ class MediaSyncSubsystemTests(unittest.TestCase):
         self.assertEqual(cp_demo.returncode, 0, cp_demo.stderr)
         self.assertEqual(json.loads(cp_demo.stdout)["mode"], "mock-demo")
 
+    def test_cli_once_dry_run_read_only_while_locked_and_heartbeat_fsync(self) -> None:
+        import fcntl
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            data = d / "data"
+            media = data / "media"
+            media.mkdir(parents=True)
+            (data / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            (media / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            lock_f = d / "daemon.lock"
+            hb_f = d / "heartbeat"
+            state_f = d / "state.json"
+
+            env = {
+                **os.environ,
+                "DATA_ROOT": str(data),
+                "MEDIA_DIR": str(media),
+                "MOUNT_GUARD_REQUIRE_SEPARATE_DEVICE": "false",
+                "MEDIA_SYNC_STATE_FILE": str(state_f),
+                "MEDIA_SYNC_HEARTBEAT_FILE": str(hb_f),
+                "MEDIA_SYNC_DRY_RUN": "true",
+            }
+            # Hold exclusive daemon lock: --once --dry-run must succeed and write 0 files
+            with open(lock_f, "w", encoding="utf-8") as lfh:
+                fcntl.flock(lfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                cp_ro = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "media_sync.py"), "--once", "--dry-run", "--lock-file", str(lock_f)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(cp_ro.returncode, 0, cp_ro.stderr + cp_ro.stdout)
+                self.assertTrue(json.loads(cp_ro.stdout)["dry_run"])
+                self.assertFalse(hb_f.exists(), "--once --dry-run must not write heartbeat")
+                self.assertFalse(state_f.exists(), "--once --dry-run must not write state")
+
+                # Mutating path (--once --apply with DRY_RUN=false) MUST stay lock-protected (exit 2)
+                cp_mut = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "media_sync.py"), "--once", "--apply", "--lock-file", str(lock_f)],
+                    env={**env, "MEDIA_SYNC_DRY_RUN": "false"},
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(cp_mut.returncode, 2, cp_mut.stderr + cp_mut.stdout)
+
+            # Daemon/runtime heartbeat uses flush + fsync + atomic replace (0600)
+            s = SyncSettings(
+                data_dir=str(data),
+                media_dir=str(media),
+                require_separate_device=False,
+                state_file=str(state_f),
+                heartbeat_file=str(hb_f),
+            )
+            rt = media_sync.MediaSyncRuntime(s, apply=False, write_heartbeat=True)
+            with mock.patch("os.fsync") as m_fsync:
+                rt._write_heartbeat()
+            m_fsync.assert_called_once()
+            self.assertTrue(hb_f.is_file())
+            self.assertEqual(os.stat(hb_f).st_mode & 0o777, 0o600)
+            self.assertEqual(list(d.glob("*.tmp")), [])
+
+            # Error isolation: OSError during heartbeat leaves no crash and no stale tmp file
+            with mock.patch("os.replace", side_effect=OSError("disk full")):
+                rt._write_heartbeat()
+            self.assertEqual(list(d.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    oom_score_adj: ${THERMAL_OOM_SCORE_ADJ:-0}
     deploy:
       resources:
         limits:

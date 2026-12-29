@@ -43,6 +43,7 @@ services:
   jellyfin:
     image: ${JELLYFIN_IMAGE:-lscr.io/linuxserver/jellyfin:12.4ubu2604-ls65}
     container_name: jellyfin
+    oom_score_adj: ${JELLYFIN_OOM_SCORE_ADJ:-0}
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
     environment:
       - PUID=${PUID:-1000}
@@ -87,6 +88,7 @@ services:
   sabnzbd:
     image: ${SABNZBD_IMAGE:-lscr.io/linuxserver/sabnzbd:5.2.0-ls288}
     container_name: sabnzbd
+    oom_score_adj: ${SABNZBD_OOM_SCORE_ADJ:-0}
     profiles: ["usenet"]
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
     environment:
@@ -128,6 +130,7 @@ services:
   prowlarr:
     image: ${PROWLARR_IMAGE:-lscr.io/linuxserver/prowlarr:3.2.1.5871-ls174}
     container_name: prowlarr
+    oom_score_adj: ${PROWLARR_OOM_SCORE_ADJ:-0}
     profiles: ["usenet"]
     environment:
       - PUID=${PUID:-1000}
@@ -163,6 +166,7 @@ services:
   radarr:
     image: ${RADARR_IMAGE:-lscr.io/linuxserver/radarr:7.1.2.11103-ls332}
     container_name: radarr
+    oom_score_adj: ${RADARR_OOM_SCORE_ADJ:-0}
     profiles: ["media-management"]
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
     environment:
@@ -204,6 +208,7 @@ services:
   sonarr:
     image: ${SONARR_IMAGE:-lscr.io/linuxserver/sonarr:4.0.20.3014-ls10}
     container_name: sonarr
+    oom_score_adj: ${SONARR_OOM_SCORE_ADJ:-0}
     profiles: ["media-management"]
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
     environment:
@@ -245,6 +250,7 @@ services:
   bazarr:
     image: ${BAZARR_IMAGE:-lscr.io/linuxserver/bazarr:v1.6.3-ls378}
     container_name: bazarr
+    oom_score_adj: ${BAZARR_OOM_SCORE_ADJ:-0}
     profiles: ["media-management"]
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/init"]
     environment:
@@ -289,6 +295,7 @@ services:
   seerr:
     image: ${SEERR_IMAGE:-ghcr.io/seerr-team/seerr:v3.5.2}
     container_name: seerr
+    oom_score_adj: ${SEERR_OOM_SCORE_ADJ:-0}
     profiles: ["requests"]
     user: "${PUID:-1000}:${PGID:-1000}"
     init: true
@@ -332,6 +339,7 @@ services:
   maintainerr:
     image: ${MAINTAINERR_IMAGE:-ghcr.io/maintainerr/maintainerr:3.34.0}
     container_name: maintainerr
+    oom_score_adj: ${MAINTAINERR_OOM_SCORE_ADJ:-0}
     profiles: ["retention"]
     user: "${PUID:-1000}:${PGID:-1000}"
     entrypoint: ["/usr/local/bin/require_mount_entrypoint.sh", "/opt/app/start.sh"]
@@ -381,6 +389,7 @@ services:
   recyclarr:
     image: ${RECYCLARR_IMAGE:-ghcr.io/recyclarr/recyclarr:9.1.0}
     container_name: recyclarr
+    oom_score_adj: ${RECYCLARR_OOM_SCORE_ADJ:-0}
     profiles: ["quality-profiles"]
     user: "${PUID:-1000}:${PGID:-1000}"
     restart: "no"
@@ -417,6 +426,7 @@ services:
         INSTALL_BANNERS: ${MEDIA_SYNC_INSTALL_BANNERS:-false}
     image: ${MEDIA_SYNC_IMAGE:-local/media-sync-blueprint:1.0.0}
     container_name: media-sync
+    oom_score_adj: ${MEDIA_SYNC_OOM_SCORE_ADJ:-0}
     profiles: ["automation"]
     labels:
       - "diun.enable=false"
@@ -567,6 +577,7 @@ services:
   socket-proxy:
     image: ${SOCKET_PROXY_IMAGE:-wollomatic/socket-proxy:1.14.0}
     container_name: socket-proxy
+    oom_score_adj: ${SOCKET_PROXY_OOM_SCORE_ADJ:-0}
     profiles: ["monitoring", "updates"]
     user: "65534:${DOCKER_GID:-65534}"
     restart: unless-stopped
@@ -611,6 +622,7 @@ services:
   beszel:
     image: ${BESZEL_IMAGE:-henrygd/beszel:0.21.2}
     container_name: beszel
+    oom_score_adj: ${BESZEL_OOM_SCORE_ADJ:-0}
     profiles: ["monitoring"]
     user: "${PUID:-1000}:${PGID:-1000}"
     restart: unless-stopped
@@ -644,6 +656,7 @@ services:
   beszel-agent:
     image: ${BESZEL_AGENT_IMAGE:-henrygd/beszel-agent:0.21.2}
     container_name: beszel-agent
+    oom_score_adj: ${BESZEL_AGENT_OOM_SCORE_ADJ:-0}
     profiles: ["monitoring"]
     restart: unless-stopped
     read_only: true
@@ -688,6 +701,7 @@ services:
   dozzle:
     image: ${DOZZLE_IMAGE:-amir20/dozzle:v11.6.6}
     container_name: dozzle
+    oom_score_adj: ${DOZZLE_OOM_SCORE_ADJ:-0}
     profiles: ["monitoring"]
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
@@ -730,6 +744,7 @@ services:
   diun:
     image: ${DIUN_IMAGE:-crazymax/diun:4.34.0}
     container_name: diun
+    oom_score_adj: ${DIUN_OOM_SCORE_ADJ:-0}
     profiles: ["updates"]
     user: "${PUID:-1000}:${PGID:-1000}"
     restart: unless-stopped
@@ -780,6 +795,7 @@ services:
   autoheal:
     image: ${AUTOHEAL_IMAGE:-willfarrell/autoheal@sha256:a68a939c31a2dc8ed043cfe20c91efd6d06ad685726fc66fcedeaf38cb21c6e2}
     container_name: autoheal
+    oom_score_adj: ${AUTOHEAL_OOM_SCORE_ADJ:-0}
     profiles: ["autoheal"]
     user: "65534:${DOCKER_GID:-65534}"
     restart: unless-stopped
@@ -820,6 +836,7 @@ services:
   cloudflared:
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.2}
     container_name: cloudflared
+    oom_score_adj: ${CLOUDFLARED_OOM_SCORE_ADJ:-0}
     profiles: ["remote-cloudflare"]
     restart: unless-stopped
     read_only: true
@@ -853,6 +870,7 @@ services:
   tailscale:
     image: ${TAILSCALE_IMAGE:-tailscale/tailscale:v1.106.6}
     container_name: tailscale
+    oom_score_adj: ${TAILSCALE_OOM_SCORE_ADJ:-0}
     profiles: ["remote-tailscale"]
     hostname: ${TAILSCALE_HOSTNAME:-mediaserver-node}
     environment:
@@ -888,6 +906,7 @@ services:
   caddy:
     image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
     container_name: caddy
+    oom_score_adj: ${CADDY_OOM_SCORE_ADJ:-0}
     profiles: ["proxy"]
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
@@ -930,6 +949,7 @@ services:
   code-server:
     image: ${CODE_SERVER_IMAGE:-lscr.io/linuxserver/code-server:4.151.0-ls386}
     container_name: code-server
+    oom_score_adj: ${CODE_SERVER_OOM_SCORE_ADJ:-0}
     profiles: ["tools"]
     # Fail closed if CODE_SERVER_PASSWORD is empty (never launch an unauthenticated IDE).
     entrypoint: ["/bin/sh", "-c", "test -n \"$${PASSWORD:-}\" || { echo 'ERROR: Set CODE_SERVER_PASSWORD in .env before starting code-server.' >&2; exit 1; }; exec /init"]

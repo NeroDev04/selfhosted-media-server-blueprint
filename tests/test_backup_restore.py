@@ -446,6 +446,149 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertNotEqual(cp_ret.returncode, 0)
             self.assertIn("BACKUP_RETENTION_DAYS", cp_ret.stderr + cp_ret.stdout)
 
+    def test_backup_mirror_rejects_same_device_as_backup_config_or_data_and_keeps_subs_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src = t / "src"
+            cfg = src / "config"
+            _make_wal_sqlite(cfg / "jellyfin" / "data" / "jellyfin.db", "jf-ok")
+            (cfg / "jellyfin" / "data" / "subtitles" / "en.srt").parent.mkdir(parents=True)
+            (cfg / "jellyfin" / "data" / "subtitles" / "en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+            (cfg / "jellyfin" / "plugins" / "DemoPlugin_1.0.0").mkdir(parents=True)
+            (cfg / "jellyfin" / "plugins" / "DemoPlugin_1.0.0" / "Demo.dll").write_bytes(b"dll")
+            (cfg / "jellyfin" / "plugins" / "configurations").mkdir(parents=True)
+            (cfg / "jellyfin" / "plugins" / "configurations" / "Demo.xml").write_text("<Cfg/>\n", encoding="utf-8")
+            (src / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+            data_d = t / "data"
+            data_d.mkdir()
+            (data_d / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            media_d = data_d / "media"
+            media_d.mkdir()
+            (media_d / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            bak_d = t / "bak"
+            bak_d.mkdir()
+            mir_same_data = data_d / "mirror"
+            mir_same_data.mkdir()
+
+            real_stat = "/usr/bin/stat" if Path("/usr/bin/stat").exists() else "stat"
+
+            def _make_fake_stat(name: str, mapping: dict[Path, int]) -> Path:
+                fbin = t / name
+                fbin.mkdir(exist_ok=True)
+                fstat = fbin / "stat"
+                lines = [
+                    "#!/bin/sh",
+                    'if [ "$1" = "-c" ] && [ "$2" = "%d" ]; then',
+                ]
+                for pth, dev in mapping.items():
+                    lines.append(f'  if [ "$3" = "{pth}" ]; then echo {dev}; exit 0; fi')
+                lines += ["fi", f'exec {real_stat} "$@"']
+                fstat.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                fstat.chmod(0o755)
+                return fbin
+
+            # 1) MEDIA_DIR empty + DATA_DEV == MIRROR_DEV (8888) != ROOT_DEV (4242) -> rejected
+            fbin1 = _make_fake_stat(
+                "bin1",
+                {Path("/"): 4242, bak_d: 4242, cfg: 4242, data_d: 8888, mir_same_data: 8888},
+            )
+            cp1 = subprocess.run(
+                [str(BACKUP_SH)],
+                env={
+                    **self._base_env(t),
+                    "PATH": f"{fbin1}:{os.environ.get('PATH', '')}",
+                    "BACKUP_DIR": str(bak_d),
+                    "DATA_DIR": str(data_d),
+                    "MEDIA_DIR": "",
+                    "MIRROR_DIR": str(mir_same_data),
+                    "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp1.returncode, 0)
+            self.assertIn("DATA_DIR", cp1.stderr + cp1.stdout)
+            self.assertEqual(list(mir_same_data.glob("*.tar.gz")), [])
+
+            # 2) BACKUP_DIR on separate device 7777 == MIRROR_DIR 7777 -> rejected even with MEDIA_DIR=9999
+            fbin2 = _make_fake_stat(
+                "bin2",
+                {Path("/"): 4242, bak_d: 7777, cfg: 4242, media_d: 9999, mir_same_data: 7777},
+            )
+            cp2 = subprocess.run(
+                [str(BACKUP_SH)],
+                env={
+                    **self._base_env(t),
+                    "PATH": f"{fbin2}:{os.environ.get('PATH', '')}",
+                    "BACKUP_DIR": str(bak_d),
+                    "DATA_DIR": str(data_d),
+                    "MEDIA_DIR": str(media_d),
+                    "MIRROR_DIR": str(mir_same_data),
+                    "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp2.returncode, 0)
+            self.assertIn("BACKUP_DIR", cp2.stderr + cp2.stdout)
+
+            # 3) CONFIG_DIR on separate device 6666 == MIRROR_DIR 6666 -> rejected
+            fbin3 = _make_fake_stat(
+                "bin3",
+                {Path("/"): 4242, bak_d: 4242, cfg: 6666, media_d: 9999, mir_same_data: 6666},
+            )
+            cp3 = subprocess.run(
+                [str(BACKUP_SH)],
+                env={
+                    **self._base_env(t),
+                    "PATH": f"{fbin3}:{os.environ.get('PATH', '')}",
+                    "BACKUP_DIR": str(bak_d),
+                    "DATA_DIR": str(data_d),
+                    "MEDIA_DIR": str(media_d),
+                    "MIRROR_DIR": str(mir_same_data),
+                    "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(cp3.returncode, 0)
+            self.assertIn("CONFIG_DIR", cp3.stderr + cp3.stdout)
+
+            # 4) Legitimate single-HDD layout (ROOT/BACKUP/CONFIG=4242, DATA/MEDIA/MIRROR=9999) succeeds,
+            # warns about MIN_SQLITE_DBS=0, and preserves subtitles, plugin binaries, and plugin configs.
+            fbin4 = _make_fake_stat(
+                "bin4",
+                {Path("/"): 4242, bak_d: 4242, cfg: 4242, data_d: 9999, media_d: 9999, mir_same_data: 9999},
+            )
+            cp4 = subprocess.run(
+                [str(BACKUP_SH)],
+                env={
+                    **self._base_env(t),
+                    "PATH": f"{fbin4}:{os.environ.get('PATH', '')}",
+                    "BACKUP_DIR": str(bak_d),
+                    "DATA_DIR": str(data_d),
+                    "MEDIA_DIR": str(media_d),
+                    "MIRROR_DIR": str(mir_same_data),
+                    "REQUIRE_SEPARATE_MIRROR_MOUNT": "true",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp4.returncode, 0, cp4.stderr + cp4.stdout)
+            self.assertIn("MIN_SQLITE_DBS=0", cp4.stdout)
+            mir_archives = list(mir_same_data.glob("*.tar.gz"))
+            self.assertEqual(len(mir_archives), 1)
+            with tarfile.open(mir_archives[0], "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("config/jellyfin/data/subtitles/en.srt", names)
+            self.assertIn("config/jellyfin/plugins/DemoPlugin_1.0.0/Demo.dll", names)
+            self.assertIn("config/jellyfin/plugins/configurations/Demo.xml", names)
+
     def test_backup_rclone_validation_and_verify_before_prune(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)

@@ -300,6 +300,8 @@ def _format_bootstrap_response(
         "arr_auto_unmonitor": bool(report.get("arr_auto_unmonitor")),
         "arr_delete_empty_folders": bool(report.get("arr_delete_empty_folders")),
         "sab_low_impact": bool(report.get("sab_low_impact")),
+        "sab_allow_internal_host": bool(report.get("sab_allow_internal_host")),
+        "bazarr_link": bool(report.get("bazarr_link")),
         "preset_backup_saved": bool(report.get("preset_backup_saved")),
         "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
         "summary": bootstrap_stack.summarize_bootstrap_actions(report),
@@ -1321,6 +1323,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                                 "hint": bootstrap_stack.get_hint_text("path_blocked", lang),
                             },
                         )
+                    state_cfg: dict[str, Any] | None = None
                     if state.state_output_path.is_file():
                         try:
                             state_cfg = ic.load_config_file(state.state_output_path, state.schema)
@@ -1374,7 +1377,16 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         if v and (ic._is_secret_key(k, state.schema) or k in bootstrap_stack.KEY_FILE_SPECS or k == "JELLYFIN_API_KEY")
                     ]
                     if discover_keys:
-                        raw_cd = env_map.get("CONFIG_DIR", "").strip() or str(state.repo_root / "runtime" / "config")
+                        env_cd = env_map.get("CONFIG_DIR", "").strip()
+                        state_cd = (
+                            str((state_cfg.get("base") or {}).get("config_dir") or "").strip()
+                            if isinstance(state_cfg, dict)
+                            else ""
+                        )
+                        cfg_cd = str((clean_cfg.get("base") or {}).get("config_dir") or "").strip()
+                        # Explicit .env CONFIG_DIR always wins (and fails closed if outside authorized root);
+                        # otherwise prefer applied state, then validated request config, then <authorized_root>/config.
+                        raw_cd = env_cd or state_cd or cfg_cd or str(state.authorized_data_root / "config")
                         cd_errs = _validate_single_path_within_root(
                             raw_cd,
                             field="config_dir",
@@ -1435,6 +1447,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                                 "env_sha256": ic._sha256_file(state.env_status_path),
                                 "state_sha256": ic._sha256_file(state.state_output_path),
                                 "config_sha256": _config_sha256(clean_cfg),
+                                "config_dir": str(cfg_dir) if cfg_dir is not None else "",
                                 "profiles": sorted(profiles),
                                 "discover_keys": bool(discover_keys),
                                 "preset_profile": preset_profile,

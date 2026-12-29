@@ -46,7 +46,24 @@ class _FakeHttpClient:
             "downloadPropersAndRepacks": "preferAndUpgrade",
             "minimumFreeSpaceWhenImporting": 100,
             "importExtraFiles": False,
+            "autoUnmonitorPreviouslyDownloadedMovies": False,
+            "deleteEmptyFolders": False,
         }
+        self.radarr_delay: list[dict[str, object]] = [
+            {
+                "id": 1,
+                "enableUsenet": True,
+                "enableTorrent": False,
+                "preferredProtocol": "usenet",
+                "usenetDelay": 0,
+                "torrentDelay": 0,
+                "bypassIfHighestQuality": True,
+                "bypassIfAboveCustomFormatScore": False,
+                "minimumCustomFormatScore": 0,
+                "order": 2147483647,
+                "tags": [],
+            }
+        ]
         self.radarr_ui: dict[str, object] = {
             "id": 1,
             "firstDayOfWeek": 0,
@@ -68,7 +85,24 @@ class _FakeHttpClient:
             "downloadPropersAndRepacks": "preferAndUpgrade",
             "minimumFreeSpaceWhenImporting": 100,
             "importExtraFiles": False,
+            "autoUnmonitorPreviouslyDownloadedEpisodes": False,
+            "deleteEmptyFolders": False,
         }
+        self.sonarr_delay: list[dict[str, object]] = [
+            {
+                "id": 1,
+                "enableUsenet": True,
+                "enableTorrent": False,
+                "preferredProtocol": "usenet",
+                "usenetDelay": 0,
+                "torrentDelay": 0,
+                "bypassIfHighestQuality": True,
+                "bypassIfAboveCustomFormatScore": False,
+                "minimumCustomFormatScore": 0,
+                "order": 2147483647,
+                "tags": [],
+            }
+        ]
         self.sonarr_ui: dict[str, object] = {
             "id": 1,
             "firstDayOfWeek": 0,
@@ -82,7 +116,16 @@ class _FakeHttpClient:
             "check_new_rel": 1,
             "language": "en",
             "host_whitelist": ["abc123def456"],
+            "ignore_samples": 0,
+            "no_dupes": 0,
+            "no_smart_dupes": 0,
+            "no_series_dupes": 0,
+            "pause_on_post_processing": 0,
+            "nice": "",
+            "ionice": "",
         }
+        self.corrupt_arr_readback_field: str | None = None
+        self.corrupt_sab_readback_key: str | None = None
         self.sab_cats: list[dict[str, object]] = [
             {"name": "*", "dir": ""},
             {"name": "movies", "dir": "movies"},
@@ -142,9 +185,23 @@ class _FakeHttpClient:
                 if path == "/api/v3/config/naming":
                     return 200, dict(self.radarr_naming if app == "radarr" else self.sonarr_naming), None
                 if path == "/api/v3/config/mediamanagement":
-                    return 200, dict(self.radarr_mm if app == "radarr" else self.sonarr_mm), None
+                    mm_out = dict(self.radarr_mm if app == "radarr" else self.sonarr_mm)
+                    if self.corrupt_arr_readback_field and self.corrupt_arr_readback_field in mm_out:
+                        mm_out[self.corrupt_arr_readback_field] = False
+                    return 200, mm_out, None
                 if path == "/api/v3/config/ui":
                     return 200, dict(self.radarr_ui if app == "radarr" else self.sonarr_ui), None
+                if path == "/api/v3/delayprofile":
+                    return 200, [dict(d) for d in (self.radarr_delay if app == "radarr" else self.sonarr_delay)], None
+                if path.startswith("/api/v3/delayprofile/"):
+                    dp_id = int(path.rsplit("/", 1)[-1])
+                    for d in (self.radarr_delay if app == "radarr" else self.sonarr_delay):
+                        if d.get("id") == dp_id:
+                            out_d = dict(d)
+                            if self.corrupt_arr_readback_field == "usenetDelay":
+                                out_d["usenetDelay"] = 0
+                            return 200, out_d, None
+                    return 404, None, "HTTP 404"
             if method == "POST":
                 assert isinstance(data, dict)
                 if path == "/api/v3/tag":
@@ -178,6 +235,14 @@ class _FakeHttpClient:
                     else:
                         self.sonarr_ui = dict(data)
                     return 202, data, None
+                if path.startswith("/api/v3/delayprofile"):
+                    dp_id = data.get("id")
+                    store = self.radarr_delay if app == "radarr" else self.sonarr_delay
+                    for idx, item in enumerate(store):
+                        if item.get("id") == dp_id:
+                            store[idx] = dict(data)
+                            return 202, data, None
+                    return 404, None, "HTTP 404"
 
         if port == 8080 and path == "/api":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -187,7 +252,10 @@ class _FakeHttpClient:
             if mode == "get_config":
                 sec = qs.get("section", [""])[0]
                 if sec == "misc":
-                    return 200, {"config": {"misc": dict(self.sab_misc)}}, None
+                    m_out = dict(self.sab_misc)
+                    if self.corrupt_sab_readback_key and self.corrupt_sab_readback_key in m_out:
+                        m_out[self.corrupt_sab_readback_key] = 0
+                    return 200, {"config": {"misc": m_out}}, None
                 if sec == "categories":
                     return 200, {"config": {"categories": list(self.sab_cats)}}, None
             if mode == "set_config":
@@ -199,8 +267,11 @@ class _FakeHttpClient:
                         return 500, None, "HTTP 500 simulated SABnzbd preset failure"
                     if kw == "host_whitelist":
                         self.sab_misc["host_whitelist"] = [p.strip() for p in val.split(",") if p.strip()]
-                    elif kw in ("auto_browser", "check_new_rel"):
+                    elif kw in ("auto_browser", "check_new_rel", "no_dupes", "no_smart_dupes"):
                         self.sab_misc[kw] = int(val)
+                    elif kw in ("ignore_samples", "pause_on_post_processing"):
+                        # Match real SABnzbd 5.2.0 returning JSON bool True/False on readback
+                        self.sab_misc[kw] = (val == "1")
                     else:
                         self.sab_misc[kw] = val
                     return 200, {"config": {"misc": {kw: self.sab_misc[kw]}}}, None
@@ -569,6 +640,194 @@ class BootstrapPresetTests(unittest.TestCase):
             self.assertEqual(len(dc_acts), 2)
             self.assertTrue(all(a["status"] == "skipped" and "blocked by failed SABnzbd preset prerequisite" in a["detail"] for a in dc_acts), dc_acts)
             self.assertIn("blockiert wegen fehlgeschlagener SABnzbd-Preset-Voraussetzung", bootstrap_stack._localize_note(dc_acts[0]["detail"], "de"))
+
+    def test_block_b_validate_extras_rejects_bad_types_and_bounds(self) -> None:
+        self.assertEqual(
+            bp.validate_preset_extras(delay_minutes=180, jellyfin_id_naming=True, sab_low_impact=True),
+            {
+                "jellyfin_id_naming": True,
+                "delay_minutes": 180,
+                "arr_auto_unmonitor": False,
+                "arr_delete_empty_folders": False,
+                "sab_low_impact": True,
+            },
+        )
+        for bad_delay in (True, False, -1, 14, 1441, "180"):
+            with self.assertRaises(ValueError):
+                bp.validate_preset_extras(delay_minutes=bad_delay)
+        for field in ("jellyfin_id_naming", "arr_auto_unmonitor", "arr_delete_empty_folders", "sab_low_impact"):
+            with self.assertRaises(ValueError):
+                bp.validate_preset_extras(**{field: 1})
+
+    def test_block_b_defaults_never_enabled_by_conservative_alone(self) -> None:
+        fake = _FakeHttpClient()
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            rep = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="conservative",
+                preset_lang="de",
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep["ok"], rep)
+            self.assertNotIn("[imdbid-", str(fake.radarr_naming["movieFolderFormat"]))
+            self.assertNotIn("[tvdbid-", str(fake.sonarr_naming["seriesFolderFormat"]))
+            self.assertEqual(fake.radarr_delay[0]["usenetDelay"], 0)
+            self.assertFalse(fake.radarr_mm["autoUnmonitorPreviouslyDownloadedMovies"])
+            self.assertFalse(fake.radarr_mm["deleteEmptyFolders"])
+            self.assertFalse(fake.sonarr_mm["autoUnmonitorPreviouslyDownloadedEpisodes"])
+            self.assertFalse(fake.sonarr_mm["deleteEmptyFolders"])
+            self.assertEqual(fake.sab_misc["ignore_samples"], 0)
+            self.assertEqual(fake.sab_misc["no_dupes"], 0)
+            self.assertEqual(fake.sab_misc["no_smart_dupes"], 0)
+            self.assertEqual(fake.sab_misc["pause_on_post_processing"], 0)
+            self.assertEqual(fake.sab_misc["nice"], "")
+            self.assertEqual(fake.sab_misc["ionice"], "")
+
+    def test_block_b_separate_opt_ins_readback_idempotency_and_torrent_preserved(self) -> None:
+        fake = _FakeHttpClient()
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            rep_dry = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=False,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                jellyfin_id_naming=True,
+                delay_minutes=180,
+                arr_auto_unmonitor=True,
+                arr_delete_empty_folders=True,
+                sab_low_impact=True,
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep_dry["ok"], rep_dry)
+            self.assertEqual(fake.mutations(), [])
+            self.assertFalse(bk.exists())
+
+            sha_plain = bootstrap_stack.compute_bootstrap_plan_sha256(rep_dry, preset_profile="none")
+            sha_b = bootstrap_stack.compute_bootstrap_plan_sha256(
+                rep_dry,
+                preset_profile="none",
+                jellyfin_id_naming=True,
+                delay_minutes=180,
+                arr_auto_unmonitor=True,
+                arr_delete_empty_folders=True,
+                sab_low_impact=True,
+            )
+            self.assertNotEqual(sha_plain, sha_b)
+
+            rep1 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                jellyfin_id_naming=True,
+                delay_minutes=180,
+                arr_auto_unmonitor=True,
+                arr_delete_empty_folders=True,
+                sab_low_impact=True,
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep1["ok"], rep1)
+            self.assertEqual(stat.S_IMODE(os.stat(bk).st_mode), 0o600)
+            self.assertIn("[imdbid-{ImdbId}]", str(fake.radarr_naming["movieFolderFormat"]))
+            self.assertIn("[tvdbid-{TvdbId}]", str(fake.sonarr_naming["seriesFolderFormat"]))
+            self.assertEqual(fake.radarr_delay[0]["usenetDelay"], 180)
+            self.assertFalse(fake.radarr_delay[0]["bypassIfHighestQuality"])
+            self.assertFalse(fake.radarr_delay[0]["enableTorrent"])
+            self.assertEqual(fake.sonarr_delay[0]["usenetDelay"], 180)
+            self.assertFalse(fake.sonarr_delay[0]["enableTorrent"])
+            self.assertTrue(fake.radarr_mm["autoUnmonitorPreviouslyDownloadedMovies"])
+            self.assertTrue(fake.radarr_mm["deleteEmptyFolders"])
+            self.assertTrue(fake.sonarr_mm["autoUnmonitorPreviouslyDownloadedEpisodes"])
+            self.assertTrue(fake.sonarr_mm["deleteEmptyFolders"])
+            # SAB low-impact/safety verified fields applied (bool readback True normalized!)
+            self.assertTrue(fake.sab_misc["ignore_samples"])
+            self.assertEqual(fake.sab_misc["no_dupes"], 2)
+            self.assertEqual(fake.sab_misc["no_smart_dupes"], 2)
+            self.assertEqual(fake.sab_misc["no_series_dupes"], 0)
+            self.assertTrue(fake.sab_misc["pause_on_post_processing"])
+            self.assertEqual(fake.sab_misc["nice"], "-n 19")
+            self.assertEqual(fake.sab_misc["ionice"], "-c3")
+            # Standalone sab_low_impact must NOT alter host_whitelist or categories
+            self.assertEqual(fake.sab_misc["host_whitelist"], ["abc123def456"])
+            self.assertNotIn("tv", [c["name"] for c in fake.sab_cats])
+
+            # Second apply MUST be idempotent (0 extra mutations)
+            mut_before = len(fake.mutations())
+            rep2 = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                jellyfin_id_naming=True,
+                delay_minutes=180,
+                arr_auto_unmonitor=True,
+                arr_delete_empty_folders=True,
+                sab_low_impact=True,
+                preset_backup_file=bk,
+            )
+            self.assertTrue(rep2["ok"], rep2)
+            self.assertEqual(len(fake.mutations()), mut_before)
+
+    def test_block_b_skips_custom_and_fails_on_readback_mismatch(self) -> None:
+        fake = _FakeHttpClient()
+        fake.radarr_delay[0]["usenetDelay"] = 60
+        fake.sonarr_delay.append({"id": 2, "tags": [], "usenetDelay": 0, "enableUsenet": True, "bypassIfHighestQuality": True})
+        fake.corrupt_sab_readback_key = "no_dupes"
+        with tempfile.TemporaryDirectory() as td:
+            bk = Path(td) / "bk.json"
+            rep = bootstrap_stack.run_bootstrap(
+                self.env,
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake,
+                profiles={"media-management", "usenet"},
+                preset_profile="none",
+                delay_minutes=180,
+                sab_low_impact=True,
+                preset_backup_file=bk,
+            )
+            self.assertFalse(rep["ok"])
+            self.assertEqual(fake.radarr_delay[0]["usenetDelay"], 60)
+            self.assertEqual(fake.sonarr_delay[0]["usenetDelay"], 0)
+            statuses = {(a["service"], a["target"]): a["status"] for a in rep["actions"] if a["kind"] == "preset"}
+            self.assertEqual(statuses[("radarr", "delay_profile")], "skipped_customized")
+            self.assertEqual(statuses[("sonarr", "delay_profile")], "skipped_customized")
+            self.assertEqual(statuses[("sabnzbd", "misc.no_dupes")], "error")
+            self.assertTrue(any("readback mismatch" in e for e in rep["errors"]), rep["errors"])
+
+        fake2 = _FakeHttpClient()
+        fake2.corrupt_arr_readback_field = "usenetDelay"
+        with tempfile.TemporaryDirectory() as td:
+            rep_rb = bootstrap_stack.run_bootstrap(
+                {"RADARR_API_KEY": self.rad_key},
+                apply=True,
+                use_loopback=True,
+                use_os_env=False,
+                http_client=fake2,
+                profiles={"media-management"},
+                preset_profile="none",
+                delay_minutes=180,
+                preset_backup_file=Path(td) / "bk2.json",
+            )
+            self.assertFalse(rep_rb["ok"])
+            self.assertTrue(any("readback mismatch on usenetDelay" in e for e in rep_rb["errors"]), rep_rb["errors"])
 
 
 if __name__ == "__main__":

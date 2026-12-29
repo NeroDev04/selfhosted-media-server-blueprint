@@ -295,6 +295,11 @@ def _format_bootstrap_response(
         "discover_keys": bool(discover_keys),
         "preset_profile": str(report.get("preset_profile") or "none"),
         "preset_lang": str(report.get("preset_lang") or "en"),
+        "jellyfin_id_naming": bool(report.get("jellyfin_id_naming")),
+        "delay_minutes": int(report.get("delay_minutes") or 0),
+        "arr_auto_unmonitor": bool(report.get("arr_auto_unmonitor")),
+        "arr_delete_empty_folders": bool(report.get("arr_delete_empty_folders")),
+        "sab_low_impact": bool(report.get("sab_low_impact")),
         "preset_backup_saved": bool(report.get("preset_backup_saved")),
         "service_ports": {s: p for s, p in sorted(ports.items()) if s in selected_svcs},
         "summary": bootstrap_stack.summarize_bootstrap_actions(report),
@@ -1239,9 +1244,24 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                     return
                 try:
                     preset_profile, preset_lang = bp.validate_preset_options(raw_preset, raw_preset_lang)
+                    preset_extras = bp.validate_preset_extras(
+                        jellyfin_id_naming=body.get("jellyfin_id_naming", False),
+                        delay_minutes=body.get("delay_minutes", 0),
+                        arr_auto_unmonitor=body.get("arr_auto_unmonitor", False),
+                        arr_delete_empty_folders=body.get("arr_delete_empty_folders", False),
+                        sab_low_impact=body.get("sab_low_impact", False),
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"error": "invalid_preset_option", "detail": str(exc)})
                     return
+                any_preset_enabled = (
+                    preset_profile != "none"
+                    or preset_extras["jellyfin_id_naming"]
+                    or preset_extras["delay_minutes"] > 0
+                    or preset_extras["arr_auto_unmonitor"]
+                    or preset_extras["arr_delete_empty_folders"]
+                    or preset_extras["sab_low_impact"]
+                )
                 req_lang = str(body.get("lang") or "en").strip().lower()
                 lang = req_lang if req_lang in i18n.SUPPORTED_LANGS else i18n.DEFAULT_LANG
                 if is_apply and body.get("confirm_bootstrap") is not True:
@@ -1395,6 +1415,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         preset_profile=preset_profile,
                         preset_lang=preset_lang,
                         preset_backup_file=None,
+                        **preset_extras,
                     )
                     plan_sha = bootstrap_stack.compute_bootstrap_plan_sha256(
                         preview,
@@ -1402,6 +1423,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                         discover_keys=discover_keys,
                         preset_profile=preset_profile,
                         preset_lang=preset_lang,
+                        **preset_extras,
                     )
                     ctx_sha = hashlib.sha256(
                         json.dumps(
@@ -1413,6 +1435,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                                 "discover_keys": bool(discover_keys),
                                 "preset_profile": preset_profile,
                                 "preset_lang": preset_lang,
+                                **preset_extras,
                                 "ports": ports,
                                 "plan_sha256": plan_sha,
                             },
@@ -1505,7 +1528,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                             return
                         backup_path = (
                             state.state_output_path.parent / "bootstrap-presets-backup.json"
-                            if preset_profile != "none"
+                            if any_preset_enabled
                             else None
                         )
                         applied_report = bootstrap_stack.run_bootstrap(
@@ -1526,6 +1549,7 @@ def _make_handler(state: PanelState, allowed_port: int) -> type[BaseHTTPRequestH
                             preset_profile=preset_profile,
                             preset_lang=preset_lang,
                             preset_backup_file=backup_path,
+                            **preset_extras,
                         )
                         payload = _format_bootstrap_response(
                             applied_report,

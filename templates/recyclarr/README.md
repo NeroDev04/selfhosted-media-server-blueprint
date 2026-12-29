@@ -27,8 +27,9 @@ python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de 
 #                                    # hq: add [Audio] Audio Formats where optional (Sonarr EN Alt)
 #    --codec-pref allow-x265         # skip [Optional] Golden Rule HD/UHD x265 penalty group
 #    --exclude-dv-no-hdr             # 4K only: add [HDR Formats] DV (w/o HDR fallback)
+#    --naming jellyfin-id            # verified v9 naming: Radarr jellyfin-imdb / Sonarr jellyfin-tvdb
 python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de --resolution 4k \
-  --profile-variant alternative --audio-tier compatible --codec-pref allow-x265 --exclude-dv-no-hdr --lang de --human
+  --profile-variant alternative --audio-tier compatible --codec-pref allow-x265 --exclude-dv-no-hdr --naming jellyfin-id --lang de --human
 ```
 
 ### Optional Tuning Matrix & Honest Limits (Verified on `recyclarr:9.1.0`)
@@ -40,11 +41,12 @@ python3 scripts/recyclarr_presets.py --services radarr,sonarr --profile-lang de 
 | `--audio-tier hq` | `custom_format_groups.add` on `[Audio] Audio Formats` | Sonarr EN `WEB-1080p/2160p (Alternative)` (optional group) | Already default on Radarr UHD/DE UHD; not published for Radarr 1080p / Sonarr DE → warning |
 | `--codec-pref allow-x265` | `custom_format_groups.skip` on `[Optional] Golden Rule HD/UHD` | All Radarr/Sonarr 1080p & 4K profiles | Leaves codec selection unpenalized; does not force x265 |
 | `--exclude-dv-no-hdr` | `custom_format_groups.add` on `[HDR Formats] DV (w/o HDR fallback)` | All Radarr/Sonarr 4K profiles | 1080p profiles skip with warning |
+| `--naming jellyfin-id` | Emits `media_naming` (`folder`/`standard: jellyfin-imdb` for Radarr; `series: jellyfin-tvdb`, `season`/episodes `default` for Sonarr) | Verified live via `recyclarr:9.1.0 list naming` | Default `none` omits `media_naming` (byte-identical); does not rename existing files during generation |
 
 All safety defaults stay unchanged unless explicitly opted in: `upgrade.allowed: false`, `delete_old_custom_formats: false`, `reset_unmatched_scores.enabled: false`, zero indexers/providers, zero embedded keys.
 
 > [!NOTE]
-> **Recyclarr v9.x Server/Sync & Required Local Key:** Starting in v9, Recyclarr runs an internal HTTP server (`recyclarr serve`, **no host port published**). Configure **either** `RECYCLARR_API_KEY` (minimum 32 characters; generate locally with `openssl rand -hex 32`) **or** `RECYCLARR_API_KEY_FILE` (container path to a `0600` key file) in your local `0600` `.env` before starting the `quality-profiles` profile. No default key is supplied, and startup fails closed when missing or shorter than 32 characters.
+> **Recyclarr v9.x Server/Sync, Required Local Key & Writable `/config`:** Starting in v9, Recyclarr runs an internal HTTP server (`recyclarr serve`, **no host port published**). Pre-create `${CONFIG_DIR}/recyclarr` owned by `PUID:PGID` (`./scripts/setup_host.sh --apply --profiles quality-profiles`) — if `/config` is not writable by `PUID:PGID`, startup crashes with an `Autofac.Core.DependencyResolutionException` / `UnauthorizedAccessException: Access to the path '/config/state' is denied`. Configure **either** `RECYCLARR_API_KEY` (minimum 32 characters; generate locally with `openssl rand -hex 32`) **or** `RECYCLARR_API_KEY_FILE` (container path to a `0600` key file) in your local `0600` `.env` before starting the `quality-profiles` profile. No default key is supplied, startup fails closed when missing or shorter than 32 characters, and initial startup requires outbound access to clone/update the official TRaSH-Guides repository (when no cache exists in `/config/resources`).
 >
 > ```bash
 > # 1. Start Recyclarr v9 server internally (no host port published)

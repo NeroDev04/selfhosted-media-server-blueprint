@@ -1091,6 +1091,32 @@ class WebPanelBootstrapIntegrationTests(unittest.TestCase):
                     self.assertEqual(pp_obj["preset_lang"], "de")
                     self.assertFalse(pp_obj["preset_backup_saved"])
                     self.assertFalse((state_file.parent / "bootstrap-presets-backup.json").exists())
+
+                    # Block B extra preset validation (reject bool-as-int, out-of-range delay, non-bool flags -> 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": True}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 10}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "delay_minutes": 1500}, sess_a)[0], 400)
+                    self.assertEqual(self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "sab_low_impact": "yes"}, sess_a)[0], 400)
+
+                    # Nonce issued for delay_minutes=0 MUST be rejected when apply flips delay_minutes=180 (409 drift)
+                    prev_no_delay = json.loads(
+                        self._req(p_port, "POST", "/api/bootstrap/preview", {"config": cfg_both, "preset_profile": "none", "delay_minutes": 0}, sess_a)[2]
+                    )
+                    st_ddrift, _, raw_ddrift = self._req(
+                        p_port,
+                        "POST",
+                        "/api/bootstrap/apply",
+                        {
+                            "config": cfg_both,
+                            "preset_profile": "none",
+                            "delay_minutes": 180,
+                            "nonce": prev_no_delay["nonce"],
+                            "plan_sha256": prev_no_delay["plan_sha256"],
+                            "confirm_bootstrap": True,
+                        },
+                        sess_a,
+                    )
+                    self.assertEqual(st_ddrift, 409, raw_ddrift)
                 finally:
                     p_srv.shutdown()
                     p_srv.server_close()

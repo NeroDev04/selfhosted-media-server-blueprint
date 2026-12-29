@@ -399,7 +399,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: ${RECYCLARR_MEM_LIMIT:-128m}
+          memory: ${RECYCLARR_MEM_LIMIT:-384m}
           cpus: "${RECYCLARR_CPUS:-0.5}"
         reservations:
           memory: ${RECYCLARR_MEM_RESERVATION:-32m}

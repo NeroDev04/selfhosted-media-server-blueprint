@@ -661,6 +661,10 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"^Rootless Docker detected(.*) with PUID=(\d+): container UIDs map into subuids on the host \(key discovery stays fail-closed on subuid-owned files, and host-owned /data/media dirs appear as 0:0 inside containers\)\. See FIRST_RUN\.md \(Rootless Docker Notes\) — enter API keys manually in 0600 \.env and never use chmod 777\.$"),
         r"Rootless Docker erkannt\1 mit PUID=\2: Container-UIDs werden auf dem Host in Subuids gemappt (Key-Discovery bleibt bei Subuid-Dateien fail-closed, und Host-eigene /data/media-Ordner erscheinen im Container als 0:0). Siehe FIRST_RUN.md (Rootless Docker Notes) — API-Keys manuell in 0600-.env eintragen und niemals chmod 777 nutzen.",
     ),
+    (
+        re.compile(r"^RECYCLARR_MEM_LIMIT is set to ([0-9]+(?:\.[0-9]+)?(?:[bBkKmMgGtT](?:i?[bB])?)?) \(recommended: >=384m\)\. Legacy 128m limits can trigger cgroup OOMKilled \(Exit 137\) when running 'docker exec recyclarr recyclarr sync --preview' alongside the Recyclarr v9 server; update \.env manually \(never auto-changed\)\.$"),
+        r"RECYCLARR_MEM_LIMIT ist auf \1 gesetzt (Empfehlung: >=384m). Alte 128m-Limits können beim parallelen 'docker exec recyclarr recyclarr sync --preview' neben dem Recyclarr-v9-Server cgroup OOMKilled (Exit 137) auslösen; .env bitte manuell anpassen (keine automatische Migration).",
+    ),
 )
 
 _DE_CACHE: dict[str, Any] | None = None

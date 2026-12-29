@@ -474,6 +474,90 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("Installationszustand:", buf_de_txt.getvalue())
         self.assertIn("Sichere manuelle nächste Schritte:", buf_de_txt.getvalue())
 
+    def test_parse_mem_limit_mib_and_recyclarr_legacy_warning(self) -> None:
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("128m"), 128.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("128M"), 128.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("128MiB"), 128.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("134217728"), 128.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("131072k"), 128.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("0.25g"), 256.0)
+        self.assertAlmostEqual(doctor._parse_mem_limit_mib("384m"), 384.0)
+        self.assertEqual(doctor._parse_mem_limit_mib("0"), 0.0)
+        for bad in ("", "invalid", "-128m", "NaNm", "inf", "128x"):
+            self.assertIsNone(doctor._parse_mem_limit_mib(bad))
+
+        self._install_clean(profiles=["quality-profiles"])
+        dummy_rec_key = "r" * 64
+        base_env = self.env_out.read_text(encoding="utf-8") + f"\nRECYCLARR_API_KEY={dummy_rec_key}\n"
+
+        def fake_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, "", "Error response from daemon: network not found")
+            if "ps" in argv:
+                return _fake_cp(0, "\n".join([
+                    json.dumps({"Service": "jellyfin", "State": "running", "Health": "healthy"}),
+                    json.dumps({"Service": "recyclarr", "State": "running", "Health": "healthy"}),
+                ]))
+            return _fake_cp(0, "27.0.0")
+
+        _LocalHealthHandler.status_map = {"/health": 200}
+
+        # Legacy 128m and tight 256m emit advisory DE/EN warning without mutating .env or failing health
+        for val in ("128m", "256m"):
+            env_text = base_env + f"RECYCLARR_MEM_LIMIT={val}\n"
+            self.env_out.write_text(env_text, encoding="utf-8")
+            rep = doctor.run_doctor(
+                schema=self.schema, env_example=self.env_example,
+                env_output=self.env_out, state_output=self.state_out,
+                runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+            )
+            self.assertEqual(rep["install_state"], "healthy", rep)
+            self.assertEqual(rep["exit_code"], doctor.EXIT_HEALTHY)
+            self.assertEqual(self.env_out.read_text(encoding="utf-8"), env_text)
+            mem_warns = [w for w in rep["warnings"] if "RECYCLARR_MEM_LIMIT" in w]
+            self.assertEqual(len(mem_warns), 1, rep["warnings"])
+            self.assertIn(val, mem_warns[0])
+            self.assertNotIn(dummy_rec_key, json.dumps(rep))
+
+            with mock.patch.object(doctor, "run_doctor", return_value=rep):
+                buf_en_j, buf_de_j, buf_de_h = io.StringIO(), io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", buf_en_j):
+                    install_cli.main(["--doctor", "--json", "--lang", "en", "--env-output", str(self.env_out), "--state-file", str(self.state_out)])
+                with mock.patch("sys.stdout", buf_de_j):
+                    install_cli.main(["--doctor", "--json", "--lang", "de", "--env-output", str(self.env_out), "--state-file", str(self.state_out)])
+                with mock.patch("sys.stdout", buf_de_h):
+                    install_cli.main(["--doctor", "--lang", "de", "--env-output", str(self.env_out), "--state-file", str(self.state_out)])
+            self.assertEqual(json.loads(buf_en_j.getvalue()), json.loads(buf_de_j.getvalue()))
+            self.assertIn(f"RECYCLARR_MEM_LIMIT ist auf {val} gesetzt (Empfehlung: >=384m).", buf_de_h.getvalue())
+
+        # 384m, 512m, 0 (unlimited), and unparseable values produce zero low-memory warnings
+        for val in ("384m", "512m", "0", "bogus"):
+            self.env_out.write_text(base_env + f"RECYCLARR_MEM_LIMIT={val}\n", encoding="utf-8")
+            rep = doctor.run_doctor(
+                schema=self.schema, env_example=self.env_example,
+                env_output=self.env_out, state_output=self.state_out,
+                runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+            )
+            self.assertEqual(rep["install_state"], "healthy", rep)
+            self.assertFalse(any("RECYCLARR_MEM_LIMIT" in w for w in rep["warnings"]), f"unexpected warning for {val}: {rep['warnings']}")
+
+        # Inactive quality-profiles emits zero RECYCLARR_MEM_LIMIT warning even at 128m
+        self.env_out.unlink()
+        self.state_out.unlink()
+        rec_p = ic.recovery_path_for(self.state_out)
+        if rec_p.exists():
+            rec_p.unlink()
+        self._install_clean(profiles=[])
+        self.env_out.write_text(self.env_out.read_text(encoding="utf-8") + "\nRECYCLARR_MEM_LIMIT=128m\n", encoding="utf-8")
+        rep_no_qp = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            runner=fake_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertFalse(any("RECYCLARR_MEM_LIMIT" in w for w in rep_no_qp["warnings"]))
+
     def test_legacy_state_without_recovery_journal_is_compatible(self) -> None:
         cfg = self._install_clean()
         ic.recovery_path_for(self.state_out).unlink()

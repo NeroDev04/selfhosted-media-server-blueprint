@@ -579,6 +579,193 @@ class TestWP2DecisionsAndRetention(unittest.TestCase):
         self.assertIn("active", exported)
         self.assertEqual(exported["active"]["last_seen"], 950.0)
 
+    def test_bp98_missing_tracker_runtime_prune_guards_and_restart(self) -> None:
+        now = 200_000.0
+        seeded_missing = {
+            "radarr:99999:stale": {"first_seen": 50.0, "last_seen": 100.0, "count": 1},
+            "radarr:99998:legacy_stale": {"first_seen": 100.0, "count": 1},
+            "radarr:99997:null_last_stale": {"first_seen": 100.0, "last_seen": None, "count": 1},
+            "radarr:10001:fresh": {"first_seen": now - 400.0, "last_seen": now - 300.0, "count": 2},
+            "radarr:10002:future_clock": {"first_seen": now - 10.0, "last_seen": now + 7200.0, "count": 1},
+            "radarr:10003:corrupt_str": {"first_seen": 100.0, "last_seen": "bad", "count": 1},
+            "radarr:10004:corrupt_bool": {"first_seen": 100.0, "last_seen": True, "count": 1},
+            "radarr:10005:corrupt_nan": {"first_seen": 100.0, "last_seen": float("nan"), "count": 1},
+        }
+        # Direct prune() safety on non-finite / bool inputs
+        tr = MissingItemTracker(min_cycles=2, min_sec=60.0)
+        tr.load(seeded_missing)
+        self.assertEqual(tr.prune(float("nan"), now=now), 0)
+        self.assertEqual(tr.prune(float("inf"), now=now), 0)
+        self.assertEqual(tr.prune(True, now=now), 0)  # type: ignore[arg-type]
+        self.assertEqual(tr.prune(300.0, now=float("nan")), 0)
+        self.assertEqual(tr.prune(300.0, now=True), 0)  # type: ignore[arg-type]
+        self.assertEqual(len(tr.export()), len(seeded_missing))
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            data = d / "data"
+            media = data / "media"
+            media.mkdir(parents=True)
+            (data / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            (media / ".mount_ok").write_text("ok\n", encoding="utf-8")
+            st_file = d / "ms.json"
+            hb_file = d / "hb"
+
+            def _seed_state() -> None:
+                st_file.write_text(json.dumps({"missing_items": seeded_missing}, allow_nan=True), encoding="utf-8")
+
+            def _missing_snapshot() -> str:
+                raw = json.loads(st_file.read_text(encoding="utf-8"))["missing_items"]
+                return json.dumps(raw, sort_keys=True, allow_nan=True)
+
+            expected_seeded = json.dumps(seeded_missing, sort_keys=True, allow_nan=True)
+
+            def _make_settings(**overrides) -> SyncSettings:
+                base = SyncSettings(
+                    data_dir=str(data),
+                    media_dir=str(media),
+                    require_separate_device=False,
+                    state_file=str(st_file),
+                    heartbeat_file=str(hb_file),
+                    dry_run=False,
+                    enable_deletion_sync=False,
+                )
+                import dataclasses
+                return dataclasses.replace(base, **overrides)
+
+            # 1) Dry-run is 100% read-only: no prune and ms.json stays byte-for-byte identical
+            _seed_state()
+            before_dry = st_file.read_bytes()
+            rt_dry = media_sync.MediaSyncRuntime(_make_settings(dry_run=True), apply=False, write_heartbeat=False)
+            res_dry = rt_dry.run_cycle(force_all=True, now_epoch=now)
+            self.assertNotIn("missing_tracker_pruned", res_dry)
+            self.assertEqual(st_file.read_bytes(), before_dry)
+            self.assertIn("radarr:99999:stale", rt_dry._missing_tracker.export())
+
+            # 2) Storage blocked (missing canary) -> 0 pruned, persisted missing_items unchanged
+            _seed_state()
+            (media / ".mount_ok").unlink()
+            rt_mnt = media_sync.MediaSyncRuntime(_make_settings(), apply=True, write_heartbeat=False)
+            res_mnt = rt_mnt.run_cycle(force_all=True, now_epoch=now)
+            self.assertFalse(res_mnt["mount_ok"])
+            self.assertNotIn("missing_tracker_pruned", res_mnt)
+            self.assertEqual(_missing_snapshot(), expected_seeded)
+            self.assertIn("radarr:99999:stale", rt_mnt._missing_tracker.export())
+            (media / ".mount_ok").write_text("ok\n", encoding="utf-8")
+
+            # 3) deletion_sync blocked (Radarr library unavailable) -> 0 pruned, persisted missing_items unchanged
+            _seed_state()
+            rt_blk = media_sync.MediaSyncRuntime(
+                _make_settings(
+                    radarr_url="http://127.0.0.1:17878",
+                    radarr_key="k",
+                    enable_deletion_sync=True,
+                    retention_delete_enabled=True,
+                ),
+                apply=True,
+                write_heartbeat=False,
+            )
+            rt_blk.radarr.library = mock.Mock(return_value=None)
+            rt_blk.radarr.tags = mock.Mock(return_value={})
+            rt_blk.radarr.queue = mock.Mock(return_value=[])
+            res_blk = rt_blk.run_cycle(force_all=True, now_epoch=now)
+            self.assertTrue(res_blk["tasks"]["deletion_sync"]["blocked"])
+            self.assertNotIn("missing_tracker_pruned", res_blk)
+            self.assertEqual(_missing_snapshot(), expected_seeded)
+            self.assertIn("radarr:99999:stale", rt_blk._missing_tracker.export())
+
+            # 4) deletion_sync exception -> 0 pruned, persisted missing_items unchanged
+            _seed_state()
+            rt_exc = media_sync.MediaSyncRuntime(
+                _make_settings(
+                    radarr_url="http://127.0.0.1:17878",
+                    radarr_key="k",
+                    enable_deletion_sync=True,
+                    retention_delete_enabled=True,
+                ),
+                apply=True,
+                write_heartbeat=False,
+            )
+            rt_exc.radarr.queue = mock.Mock(return_value=[])
+            rt_exc.radarr.library = mock.Mock(return_value=[])
+            rt_exc.radarr.tags = mock.Mock(return_value={})
+            with mock.patch.object(media_sync, "run_deletion_sync_task", side_effect=RuntimeError("boom")):
+                res_exc = rt_exc.run_cycle(force_all=True, now_epoch=now)
+            self.assertTrue(any("deletion_sync" in e for e in res_exc["errors"]))
+            self.assertNotIn("missing_tracker_pruned", res_exc)
+            self.assertEqual(_missing_snapshot(), expected_seeded)
+
+            # 5) Healthy apply cycle (enable_deletion_sync=True) preserves active debouncing item,
+            #    prunes stale + legacy entries, performs zero deletes/unmonitors, and persists across restart.
+            _seed_state()
+            rt_ok = media_sync.MediaSyncRuntime(
+                _make_settings(
+                    radarr_url="http://127.0.0.1:17878",
+                    radarr_key="k",
+                    enable_deletion_sync=True,
+                    retention_delete_enabled=True,
+                    deletion_missing_min_cycles=5,
+                    deletion_missing_min_sec=300.0,
+                ),
+                apply=True,
+                write_heartbeat=False,
+            )
+            missing_movie_path = media / "movies" / "MissingFilm"
+            rt_ok.radarr.library = mock.Mock(return_value=[
+                {"id": 42, "title": "Missing Film", "hasFile": True, "path": str(missing_movie_path), "tags": [],
+                 "movieFile": {"id": 420, "path": str(missing_movie_path / "film.mkv")}},
+            ])
+            rt_ok.radarr.tags = mock.Mock(return_value={})
+            rt_ok.radarr.queue = mock.Mock(return_value=[])
+            rt_ok.radarr.delete_movie = mock.Mock(return_value=True)
+            rt_ok.radarr.unmonitor_movie = mock.Mock(return_value=True)
+            res_ok = rt_ok.run_cycle(force_all=True, now_epoch=now)
+            self.assertTrue(res_ok["tasks"]["deletion_sync"]["ok"])
+            self.assertFalse(res_ok["tasks"]["deletion_sync"]["blocked"])
+            self.assertEqual(res_ok["missing_tracker_pruned"], 3)
+            rt_ok.radarr.delete_movie.assert_not_called()
+            rt_ok.radarr.unmonitor_movie.assert_not_called()
+            self.assertEqual(res_ok["tasks"]["deletion_sync"]["applied"], [])
+
+            persisted = json.loads(st_file.read_text(encoding="utf-8"))["missing_items"]
+            for gone in ("radarr:99999:stale", "radarr:99998:legacy_stale", "radarr:99997:null_last_stale"):
+                self.assertNotIn(gone, persisted)
+            for kept in (
+                "radarr:42",
+                "radarr:10001:fresh",
+                "radarr:10002:future_clock",
+                "radarr:10003:corrupt_str",
+                "radarr:10004:corrupt_bool",
+                "radarr:10005:corrupt_nan",
+            ):
+                self.assertIn(kept, persisted)
+            self.assertEqual(persisted["radarr:42"]["count"], 1)
+            self.assertEqual(persisted["radarr:42"]["last_seen"], now)
+
+            # Restart reloads pruned state from ms.json
+            rt_restart = media_sync.MediaSyncRuntime(_make_settings(), apply=True, write_heartbeat=False)
+            reloaded = rt_restart._missing_tracker.export()
+            self.assertNotIn("radarr:99999:stale", reloaded)
+            self.assertIn("radarr:42", reloaded)
+            self.assertIn("radarr:10001:fresh", reloaded)
+
+            # 6) Healthy apply cycle with default enable_deletion_sync=False also prunes BP97 repro
+            _seed_state()
+            rt_def = media_sync.MediaSyncRuntime(_make_settings(enable_deletion_sync=False), apply=True, write_heartbeat=False)
+            res_def = rt_def.run_cycle(force_all=True, now_epoch=now)
+            self.assertEqual(res_def["missing_tracker_pruned"], 3)
+            persisted_def = json.loads(st_file.read_text(encoding="utf-8"))["missing_items"]
+            self.assertNotIn("radarr:99999:stale", persisted_def)
+            self.assertIn("radarr:10001:fresh", persisted_def)
+
+            # 7) Non-due consistency cycle does NOT prune stale entries
+            _seed_state()
+            rt_cad = media_sync.MediaSyncRuntime(_make_settings(enable_deletion_sync=False), apply=True, write_heartbeat=False)
+            rt_cad._consistency_cadence._last = 1e18
+            res_cad = rt_cad.run_cycle(force_all=False, now_epoch=now)
+            self.assertNotIn("missing_tracker_pruned", res_cad)
+            self.assertIn("radarr:99999:stale", json.loads(st_file.read_text(encoding="utf-8"))["missing_items"])
+
 
 def _opt_in_settings_override(media: Path, **kw) -> SyncSettings:
     base = tp0._opt_in_settings(media)

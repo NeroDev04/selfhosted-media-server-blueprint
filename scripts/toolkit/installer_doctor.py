@@ -17,8 +17,10 @@ Guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any
@@ -32,6 +34,42 @@ from toolkit.http_client import HttpClient, sanitize_text
 
 # Services defined with ``restart: "no"`` in docker-compose.yml.
 ALLOWED_ONESHOT_SERVICES: frozenset[str] = frozenset({"recyclarr"})
+
+# Conservative minimum memory limit for Recyclarr v9 server + concurrent `exec recyclarr sync --preview`.
+# Measured cgroup peak during live preview -> sync -> repeat preview was ~272 MiB (incl. page cache);
+# the legacy 128m default triggers cgroup OOMKilled (Exit 137).
+RECYCLARR_RECOMMENDED_MIN_MEM_MIB = 384
+_MEM_LIMIT_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_mem_limit_mib(raw: str) -> float | None:
+    """Parse a Docker memory size string into MiB (binary units), returning None if invalid."""
+    if not isinstance(raw, str):
+        return None
+    m = _MEM_LIMIT_RE.match(raw)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    unit = (m.group(2) or "b").lower()
+    if unit == "b":
+        mib = value / (1024.0 * 1024.0)
+    elif unit in ("k", "kb", "kib"):
+        mib = value / 1024.0
+    elif unit in ("m", "mb", "mib"):
+        mib = value
+    elif unit in ("g", "gb", "gib"):
+        mib = value * 1024.0
+    else:
+        mib = value * 1024.0 * 1024.0
+    return mib if math.isfinite(mib) else None
 
 # Known local HTTP probe specifications: (env_port_key, default_port, path, expect_kind).
 # ``expect_kind`` validates response semantics strictly instead of treating any HTTP 200 as healthy:
@@ -269,6 +307,16 @@ def run_doctor(
     if "quality-profiles" in selected_profiles:
         has_rec_key = bool(env_map.get("RECYCLARR_API_KEY", "").strip() or env_map.get("RECYCLARR_API_KEY_FILE", "").strip())
         secret_presence["RECYCLARR_API_KEY"] = "present" if has_rec_key else "missing"
+        raw_rec_mem = env_map.get("RECYCLARR_MEM_LIMIT", "").strip()
+        if env_exists and raw_rec_mem:
+            rec_mib = _parse_mem_limit_mib(raw_rec_mem)
+            if rec_mib is not None and 0 < rec_mib < RECYCLARR_RECOMMENDED_MIN_MEM_MIB:
+                warnings.append(
+                    f"RECYCLARR_MEM_LIMIT is set to {raw_rec_mem} (recommended: >=384m). "
+                    "Legacy 128m limits can trigger cgroup OOMKilled (Exit 137) when running "
+                    "'docker exec recyclarr recyclarr sync --preview' alongside the Recyclarr v9 server; "
+                    "update .env manually (never auto-changed)."
+                )
     if "automation" in selected_profiles:
         for key in ic._AUTOMATION_KEY_NAMES:
             secret_presence[key] = "present" if env_map.get(key, "").strip() else "missing"

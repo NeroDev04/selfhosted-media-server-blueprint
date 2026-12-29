@@ -65,6 +65,8 @@ class ComposeAndEnvTests(unittest.TestCase):
         ):
             self.assertEqual(env[flag], "false", f"{flag} must default to false")
         self.assertEqual(env["PROXY_DOMAIN"], "media.example.invalid")
+        self.assertEqual(env["RECYCLARR_MEM_LIMIT"], "384m")
+        self.assertEqual(env["RECYCLARR_MEM_RESERVATION"], "32m")
         for secret_key in (
             "JELLYFIN_URL",
             "JELLYFIN_API_KEY",
@@ -288,10 +290,11 @@ class ComposeAndEnvTests(unittest.TestCase):
         for svc_name, svc in full["services"].items():
             self.assertNotIn("oom_score_adj", svc, f"{svc_name} should not force oom_score_adj in default Compose")
 
-        # recyclarr exposes empty RECYCLARR_API_KEY / _FILE placeholders and publishes NO host port
+        # recyclarr exposes empty RECYCLARR_API_KEY / _FILE placeholders, publishes NO host port,
+        # defaults to 384m memory limit, and preserves explicit overrides verbatim.
         cp_rec = subprocess.run(
             ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "quality-profiles", "config", "--format", "json"],
-            env={k: v for k, v in os.environ.items() if k not in ("RECYCLARR_API_KEY", "RECYCLARR_API_KEY_FILE")},
+            env={k: v for k, v in os.environ.items() if k not in ("RECYCLARR_API_KEY", "RECYCLARR_API_KEY_FILE", "RECYCLARR_MEM_LIMIT")},
             text=True,
             capture_output=True,
             timeout=30,
@@ -302,6 +305,29 @@ class ComposeAndEnvTests(unittest.TestCase):
         self.assertEqual(rec_svc["environment"]["RECYCLARR_API_KEY"], "")
         self.assertEqual(rec_svc["environment"]["RECYCLARR_API_KEY_FILE"], "")
         self.assertFalse(rec_svc.get("ports"), "recyclarr must NOT publish any host port")
+        self.assertEqual(rec_svc["deploy"]["resources"]["limits"]["memory"], str(384 * 1024 * 1024))
+        self.assertEqual(rec_svc["deploy"]["resources"]["reservations"]["memory"], str(32 * 1024 * 1024))
+        for override, expected_bytes in (("256m", 256 * 1024 * 1024), ("512m", 512 * 1024 * 1024)):
+            cp_rec_ov = subprocess.run(
+                ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "--profile", "quality-profiles", "config", "--format", "json"],
+                env={**os.environ, "RECYCLARR_MEM_LIMIT": override},
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(cp_rec_ov.returncode, 0, cp_rec_ov.stderr + cp_rec_ov.stdout)
+            rec_ov = json.loads(cp_rec_ov.stdout)["services"]["recyclarr"]
+            self.assertEqual(rec_ov["deploy"]["resources"]["limits"]["memory"], str(expected_bytes))
+
+        # Hardware tiers must not override or downgrade RECYCLARR_MEM_LIMIT
+        import sys as _sys
+        _scripts = str(REPO_ROOT / "scripts")
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        import setup_wizard
+        for tier in ("compact", "balanced", "performance"):
+            self.assertNotIn("RECYCLARR_MEM_LIMIT", setup_wizard.recommend_service_limits(tier, 4))
 
         # diun needs outbound internet access (default) alongside internal socket-proxy-net
         cp_upd = subprocess.run(

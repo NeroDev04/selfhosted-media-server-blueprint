@@ -60,6 +60,8 @@ All safety defaults stay unchanged unless explicitly opted in: `upgrade.allowed:
 > docker compose --profile quality-profiles exec recyclarr recyclarr sync --preview
 > ```
 >
+> **Memory limit (`RECYCLARR_MEM_LIMIT=384m` default):** Running `docker exec recyclarr recyclarr sync --preview` / `sync` alongside the v9 server peaked at ~272 MiB cgroup memory (including page cache) in isolated testing; the default is `384m` (`RECYCLARR_MEM_RESERVATION=32m`). Existing `.env` files are never auto-migrated — if your `.env` still specifies `RECYCLARR_MEM_LIMIT=128m`, bump it manually to `384m` (otherwise `exec recyclarr sync --preview` can trigger cgroup `OOMKilled` / Exit `137`; `install.py --doctor` emits a read-only DE/EN warning below `384m`).
+>
 > **German TRaSH profile note (observed behavior):** The referenced official `[German] HD/UHD Bluray + WEB` profiles use `German DL` (`+11000`), `German` (`+10000`), and `minFormatScore: 0` (German + original audio preferred, English not strictly required, DE/EN single-language fallback, and **no automatic upgrades** because `upgrade.allowed: false`). Review upstream TRaSH docs before changing scores or enabling upgrades.
 
 ## Quick Local Setup (Manual Starter Skeleton)

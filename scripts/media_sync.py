@@ -1621,6 +1621,23 @@ class MediaSyncRuntime:
             except Exception as exc:
                 summary["errors"].append(f"deletion_sync: {type(exc).__name__}")
 
+        if self.apply_mode and not storage_blocked and consistency_due and self._state_dir_safe_to_write():
+            ds_res = summary["tasks"].get("deletion_sync")
+            ds_healthy = (not self.s.enable_deletion_sync) or (
+                isinstance(ds_res, dict) and not ds_res.get("blocked") and ds_res.get("ok", True)
+            )
+            if ds_healthy:
+                tracker_ttl = max(
+                    24 * 3600.0,
+                    float(self.s.deletion_missing_min_sec) * 2.0,
+                    float(self.s.deletion_plan_max_age_sec) * 2.0,
+                    float(self.s.consistency_cadence_sec) * 2.0,
+                    float(self.s.cleanup_cadence_sec) * 2.0,
+                )
+                pruned_missing = self._missing_tracker.prune(tracker_ttl, now=now)
+                if pruned_missing > 0:
+                    summary["missing_tracker_pruned"] = pruned_missing
+
         if self.s.enable_request_healing and self.seerr.configured and queue_due:
             try:
                 failed_reqs = self.seerr.failed_requests(take=20) if hasattr(self.seerr, "failed_requests") else None

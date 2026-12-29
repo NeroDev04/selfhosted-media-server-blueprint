@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -529,16 +530,35 @@ class MissingItemTracker:
 
     def prune(self, max_age_sec: float, *, now: float | None = None) -> int:
         """Remove stale entries not observed within ``max_age_sec`` (backwards-compatible)."""
-        cutoff = (time.time() if now is None else now) - max(0.0, float(max_age_sec))
-        stale = [
-            k
-            for k, entry in self._state.items()
-            if float(
-                (entry.get("last_seen") if entry.get("last_seen") is not None else entry.get("first_seen", 0.0))
-                or 0.0
-            )
-            < cutoff
-        ]
+        raw_now = time.time() if now is None else now
+        if isinstance(raw_now, bool) or isinstance(max_age_sec, bool):
+            return 0
+        try:
+            ts = float(raw_now)
+            age = float(max_age_sec)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if not math.isfinite(ts) or not math.isfinite(age):
+            return 0
+        cutoff = ts - max(0.0, age)
+        if not math.isfinite(cutoff):
+            return 0
+        stale: list[str] = []
+        for k, entry in self._state.items():
+            if not isinstance(entry, dict):
+                continue
+            raw_ts = entry.get("last_seen") if entry.get("last_seen") is not None else entry.get("first_seen")
+            if raw_ts is None or isinstance(raw_ts, bool):
+                continue
+            try:
+                entry_ts = float(raw_ts)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(entry_ts):
+                continue
+            # Preserve future timestamps (e.g. backward NTP clock jump) rather than wrongly pruning them.
+            if entry_ts < cutoff:
+                stale.append(k)
         for k in stale:
             self._state.pop(k, None)
         return len(stale)

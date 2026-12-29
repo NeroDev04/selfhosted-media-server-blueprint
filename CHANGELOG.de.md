@@ -9,6 +9,15 @@ Alle wesentlichen öffentlichen Änderungen am **Self-Hosted Media Server Bluepr
 
 ---
 
+## Unveröffentlicht (seit `v0.4.0-beta.2`)
+
+- **Härtung & Resilienz (`#85`):** Neutrales portables `${<SVC>_OOM_SCORE_ADJ:-0}` auf allen 20 Diensten + Thermal-Overlay (Rootful-Empfehlungswerte kommentiert in `.env.example`, keine Zusatzrechte), begrenzte persistente `pending_alerts`-Retry-Queue in `media_integrity_guard.py watch` (`0600`+`fsync`), lockfreies `media_sync.py --once --dry-run` + Heartbeat-`fsync` sowie `BACKUP_DEV`/`CONFIG_DEV`/`DATA_DEV != MIRROR_DEV`-Guard und `MIN_SQLITE_DBS=0`-Warnung in `backup_configs.sh`.
+- **Architekturentscheidungen, Retention & Runtime-Hygiene (`#86`, `#87`):** Ungenutztes `SSD_EMERGENCY_FREE_GB` entfernt/deprecated (nicht-fatale `--config-check`-Warnung), `build_panorama_embed_payload()` als Read-only-Preview-Helper dokumentiert, `sab_queue_control` (`active_target_nzos`, `series_aliases`, `episode_by_nzo`) und `sync_auto_retention` (`exhausted_alert` / Stage-1/2-Resume-Persistenz) gehärtet sowie `MissingItemTracker.prune()` in `MediaSyncRuntime.run_cycle()` verdrahtet.
+- **Opt-in Erstsetup-Presets & Checklisten (`#88`):** `--delay-bypass-cf-score`, `--arr-remove-completed`, `--arr-remove-failed`, `--prowlarr-anime-categories`, `--sab-safety`, `--bazarr-defaults`, Jellyfin-Resume-/Metrik-Keys, Seerr-Least-Privilege-Checkliste, nicht ausführbares `templates/maintainerr/`-Referenzschema sowie Recyclarr-Naming-Koordination ergänzt.
+- **Schema `1.1.0`, Web-Panel-Parität & Doku:** `installer_schema.json` abwärtskompatibel auf `1.1.0` angehoben (`MEDIA_SYNC_LANG`, `NOTIFY_LANG`-Fallback, `MEDIA_SYNC_INSTALL_BANNERS`, `MEDIA_SYNC_LIVE_CARDS_MODE`, `MEDIA_SYNC_LIVE_CARDS_SHOW_REQUESTER`, `MEDIA_SYNC_LIVE_CARDS_SHOW_STORAGE`, `MEDIA_SYNC_LIVE_CARDS_POSTER_HOSTS`, `RECYCLARR_MEM_LIMIT`), `string`-Optionen im CLI- und Web-Wizard unterstützt, 21 `*_OOM_SCORE_ADJ`-Keys auf `EXPERT_COMPOSE_ONLY_ALLOWLIST` belassen, alle 14 Bootstrap-Opt-ins in `scripts/web_panel.py` gespiegelt, statischen Paritätstest `tests/test_wp4_parity.py` ergänzt, Playwright-Browser-E2E erweitert und EN/DE-Doku abgeglichen.
+
+---
+
 ## `v0.4.0-beta.2` (Pre-release — 2026-12-29)
 
 **Status:** Öffentliche Beta-Vorabversion (**nicht** `latest` / stable; kein Produktionsversprechen)

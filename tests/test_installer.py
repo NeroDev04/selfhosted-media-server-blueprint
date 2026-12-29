@@ -61,7 +61,7 @@ class InstallerSchemaTests(unittest.TestCase):
         self.env_example = _parse_env_example(REPO_ROOT / ".env.example")
 
     def test_schema_matches_compose_profiles_overlays_and_env_defaults(self) -> None:
-        self.assertEqual(self.schema["schema_version"], "1.0.0")
+        self.assertEqual(self.schema["schema_version"], "1.1.0")
         expected_profiles = {
             "media-management",
             "usenet",
@@ -464,7 +464,7 @@ class InstallerCleanHostTests(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(cp_schema.returncode, 0)
-        self.assertEqual(json.loads(cp_schema.stdout)["schema_version"], "1.0.0")
+        self.assertEqual(json.loads(cp_schema.stdout)["schema_version"], "1.1.0")
 
         cp_pre = subprocess.run(
             [sys.executable, str(SCRIPTS / "install.py"), "--check-prereqs", "--json"],
@@ -804,6 +804,74 @@ class InstallerOptionalStartTests(unittest.TestCase):
         m_start.assert_called_once()
         self.assertTrue(m_start.call_args.kwargs["start_requested"])
         self.assertFalse(m_start.call_args.kwargs["dry_run"])
+
+    def test_schema_1_1_0_backwards_compat_and_new_option_validation(self) -> None:
+        schema = ic.load_schema()
+        self.assertEqual(schema["schema_version"], "1.1.0")
+
+        # Legacy 1.0.0 configs load cleanly and normalize forward to 1.1.0
+        legacy = ic.default_config(schema)
+        legacy["schema_version"] = "1.0.0"
+        legacy["base"]["config_dir"] = str(self.root / "config")
+        legacy["base"]["data_root"] = str(self.root / "data")
+        legacy["base"]["media_dir"] = str(self.root / "media")
+        legacy["base"]["transcode_dir"] = str(self.root / "transcode")
+        legacy["base"]["backup_dir"] = str(self.root / "backups")
+        norm = ic.normalize_config(legacy, schema)
+        self.assertEqual(norm["schema_version"], "1.1.0")
+        opts = norm["options"]
+        self.assertEqual(opts["media_sync_lang"], "en")
+        self.assertEqual(opts["notify_lang"], "")
+        self.assertIs(opts["media_sync_install_banners"], False)
+        self.assertEqual(opts["media_sync_live_cards_mode"], "simple")
+        self.assertIs(opts["media_sync_live_cards_show_requester"], False)
+        self.assertIs(opts["media_sync_live_cards_show_storage"], False)
+        self.assertEqual(
+            opts["media_sync_live_cards_poster_hosts"],
+            "image.tmdb.org,images.tmdb.org,artworks.thetvdb.com",
+        )
+        self.assertEqual(opts["recyclarr_mem_limit"], "384m")
+
+        # Unsupported future or unhashable schema versions must fail closed with ValueError (not TypeError -> HTTP 500)
+        for bad_ver_val in ("2.0.0", ["1.0.0"], {"v": "1.0.0"}, 110, None):
+            bad_ver = dict(legacy, schema_version=bad_ver_val)
+            with self.assertRaises(ValueError):
+                ic.normalize_config(bad_ver, schema)
+
+        # Poster host allowlist rejects wildcards, schemes, paths, and whitespace inside hostnames
+        for bad_hosts in ("*", "https://image.tmdb.org", "image.tmdb.org/img", "bad host.org", "image.tmdb.org,"):
+            cfg = json.loads(json.dumps(norm))
+            cfg["options"]["media_sync_live_cards_poster_hosts"] = bad_hosts
+            res = ic.validate_config(cfg, schema)
+            self.assertTrue(any("media_sync_live_cards_poster_hosts" in e for e in res["errors"]), (bad_hosts, res))
+
+        for good_hosts in ("", "image.tmdb.org, artworks.thetvdb.com"):
+            cfg = json.loads(json.dumps(norm))
+            cfg["options"]["media_sync_live_cards_poster_hosts"] = good_hosts
+            res = ic.validate_config(cfg, schema)
+            self.assertFalse(any("media_sync_live_cards_poster_hosts" in e for e in res["errors"]), (good_hosts, res))
+
+        # Recyclarr mem limit validation & <384m advisory warning (translated in DE)
+        for bad_mem in ("foo", "0m", "384", "-384m"):
+            cfg = json.loads(json.dumps(norm))
+            cfg["options"]["recyclarr_mem_limit"] = bad_mem
+            res = ic.validate_config(cfg, schema)
+            self.assertTrue(any("recyclarr_mem_limit" in e for e in res["errors"]), (bad_mem, res))
+
+        cfg_low = json.loads(json.dumps(norm))
+        cfg_low["profiles"] = ["quality-profiles"]
+        cfg_low["options"]["recyclarr_mem_limit"] = "128m"
+        res_low = ic.validate_config(cfg_low, schema)
+        self.assertEqual(res_low["errors"], [])
+        self.assertTrue(any("RECYCLARR_MEM_LIMIT below 384m" in w for w in res_low["warnings"]), res_low)
+
+        for ok_mem in ("384m", "393216k", "1g"):
+            cfg_ok = json.loads(json.dumps(norm))
+            cfg_ok["profiles"] = ["quality-profiles"]
+            cfg_ok["options"]["recyclarr_mem_limit"] = ok_mem
+            res_ok = ic.validate_config(cfg_ok, schema)
+            self.assertEqual(res_ok["errors"], [], (ok_mem, res_ok))
+            self.assertFalse(any("RECYCLARR_MEM_LIMIT below 384m" in w for w in res_ok["warnings"]), (ok_mem, res_ok))
 
 
 if __name__ == "__main__":

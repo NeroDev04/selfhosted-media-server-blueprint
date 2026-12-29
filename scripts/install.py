@@ -424,6 +424,9 @@ def _run_interactive(args: argparse.Namespace, schema: dict[str, Any], *, lang: 
                         cfg["options"][opt["id"]] = float(raw)
                     except ValueError:
                         print(i18n.t("invalid_float_warn", lang, cur=cur))
+                elif opt["type"] in ("string", "path"):
+                    loc = i18n.localize_entry("options", opt, lang)
+                    cfg["options"][opt["id"]] = _ask(f"{loc['title']} ({opt['id']})", str(cur), lang=lang)
 
     print(i18n.t("step6_title", lang))
     prep_default = bool(cfg["host_actions"].get("prepare_directories"))

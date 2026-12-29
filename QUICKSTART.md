@@ -18,7 +18,7 @@ No AI assistant is required. Use either the guided setup wizard or the manual st
 
 ## 2. Option A: Guided Linux Installer (Recommended)
 
-`scripts/install.py` walks through host prerequisites, storage paths, mount separation, resource tier, all 13 optional Compose profiles, all 5 overlays (including GPU and optional EBML integrity hooks), and every opt-in environment feature with clear English explanations of purpose, prerequisites, impact, risk level, and safe defaults. It uses the versioned schema in `scripts/toolkit/installer_schema.json` and pure logic in `scripts/toolkit/installer_core.py` (reusing `setup_wizard.py`, `sync_config.py`, and `setup_host.sh`), so a future web control panel can reuse the exact same API.
+`scripts/install.py` walks through host prerequisites, storage paths, mount separation, resource tier, all 13 optional Compose profiles, all 5 overlays (including GPU and optional EBML integrity hooks), and every opt-in environment feature with clear English explanations of purpose, prerequisites, impact, risk level, and safe defaults. It uses the versioned schema in `scripts/toolkit/installer_schema.json` (`1.1.0`, backwards-compatible with `1.0.0` configs) and pure logic in `scripts/toolkit/installer_core.py` (reusing `setup_wizard.py`, `sync_config.py`, and `setup_host.sh`), shared directly with `scripts/web_panel.py`. The 21 expert `<SVC>_OOM_SCORE_ADJ` knobs stay at neutral default `0` in `.env.example` / Compose (`EXPERT_COMPOSE_ONLY_ALLOWLIST`).
 
 ```bash
 # Guided interactive walkthrough (defaults to dry-run; --lang de for German; type 'q' at any prompt to abort)

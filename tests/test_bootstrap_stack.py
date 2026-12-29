@@ -707,17 +707,17 @@ class BootstrapStackTests(unittest.TestCase):
             cfg_dir = root / "config"
             baz_cfg_dir = cfg_dir / "bazarr" / "config"
             baz_cfg_dir.mkdir(parents=True)
-            auth_key = "bazAuthKey_0123456789abcdef"
-            other_key = "wrongOtherSectionKey_999999"
+            sample_tok = "baz_sample_0123456789abcdef"
+            other_tok = "other_section_999999"
             (baz_cfg_dir / "config.yaml").write_text(
                 "\n".join([
                     "jellyfin:",
-                    f"  apikey: {other_key}",
+                    f"  apikey: {other_tok}",
                     "auth:",
-                    f"  apikey: '{auth_key}'",
+                    f"  apikey: '{sample_tok}'",
                     "  type: null",
                     "radarr:",
-                    f"  apikey: {other_key}",
+                    f"  apikey: {other_tok}",
                     "",
                 ]),
                 encoding="utf-8",
@@ -725,20 +725,20 @@ class BootstrapStackTests(unittest.TestCase):
             disc, names, warns = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"bazarr"}, authorized_root=root)
             self.assertEqual(warns, [])
             self.assertEqual(names, ["BAZARR_API_KEY"])
-            self.assertEqual(disc["BAZARR_API_KEY"], auth_key)
+            self.assertEqual(disc["BAZARR_API_KEY"], sample_tok)
 
             # Reject bad format without echoing marker
-            bad_marker = "bad!baz@secret"
-            (baz_cfg_dir / "config.yaml").write_text(f"auth:\n  apikey: {bad_marker}\n", encoding="utf-8")
+            bad_fmt = "bad!baz@sample"
+            (baz_cfg_dir / "config.yaml").write_text(f"auth:\n  apikey: {bad_fmt}\n", encoding="utf-8")
             disc_b, _, warns_b = bootstrap_stack.discover_local_api_keys(cfg_dir, services={"bazarr"}, authorized_root=root)
             self.assertEqual(disc_b, {})
             self.assertTrue(any("Bazarr API key format rejected" in w for w in warns_b))
-            self.assertNotIn(bad_marker, json.dumps(warns_b))
+            self.assertNotIn(bad_fmt, json.dumps(warns_b))
 
             # Reject symlinked intermediate directory (`bazarr/config`)
             outside = root / "outside"
             outside.mkdir()
-            (outside / "config.yaml").write_text(f"auth:\n  apikey: {auth_key}\n", encoding="utf-8")
+            (outside / "config.yaml").write_text(f"auth:\n  apikey: {sample_tok}\n", encoding="utf-8")
             (baz_cfg_dir / "config.yaml").unlink()
             baz_cfg_dir.rmdir()
             os.symlink(outside, baz_cfg_dir)

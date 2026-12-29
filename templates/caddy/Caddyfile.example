@@ -1,6 +1,10 @@
 # Optional Caddyfile template for `--profile proxy`
 # Copy locally to `${CONFIG_DIR}/caddy/Caddyfile` and adapt PROXY_DOMAIN in `.env`.
-# By default, docker-compose.yml binds Caddy strictly to 127.0.0.1:8088/8448.
+# By default, docker-compose.yml binds Caddy strictly to 127.0.0.1:8088/8448,
+# runs non-root (PUID:PGID) with read_only + cap_drop: [ALL] + no-new-privileges,
+# and checks http://127.0.0.1:2019/config/ for health. Pre-create writable
+# config/caddy/{data,config} dirs via `./scripts/setup_host.sh --apply --profiles proxy`.
+# Do not set `admin off` unless you also override the Compose healthcheck.
 # Only change port bindings / firewall rules after configuring TLS and verifying
 # that admin tools (Radarr, Sonarr, SABnzbd, Prowlarr, Dozzle, Beszel) stay private.
 

@@ -30,6 +30,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Optional
@@ -199,9 +200,10 @@ def _normalize_arr_items(
 class MediaSyncRuntime:
     """Orchestrates one or more isolated, fail-closed media management cycles."""
 
-    def __init__(self, settings: SyncSettings, *, apply: bool = False) -> None:
+    def __init__(self, settings: SyncSettings, *, apply: bool = False, write_heartbeat: bool = True) -> None:
         self.s = settings
         self.apply_mode = bool(apply and not settings.dry_run)
+        self._write_heartbeat_enabled = bool(write_heartbeat)
         eff_lang = settings.lang if settings.lang in ("en", "de") else "en"
         self.store = JsonStore(mode=0o600)
         self._pending_health_events: list[dict[str, Any]] = []
@@ -438,16 +440,35 @@ class MediaSyncRuntime:
         return self.store.save(self.s.state_file, data, force=force)
 
     def _write_heartbeat(self) -> None:
-        if not self.s.heartbeat_file:
+        if not self._write_heartbeat_enabled or not self.s.heartbeat_file:
             return
+        tmp_path = ""
         try:
             hb_path = Path(self.s.heartbeat_file)
             hb_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = hb_path.with_suffix(".tmp")
-            tmp.write_text(f"{time.time():.3f}\n", encoding="utf-8")
-            os.replace(tmp, hb_path)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(hb_path.parent),
+                prefix=f".{hb_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(f"{time.time():.3f}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, hb_path)
+            tmp_path = ""
         except OSError:
             pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _on_service_health_alert(self, service: str, recovered: bool, error_count: int) -> bool:
         """Send opt-in, redacted service-health alerts without recursion or false sent-flags."""
@@ -2187,6 +2208,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     apply_effective = bool(args.apply and not args.dry_run and not settings.dry_run)
+    read_only_once = bool(args.once and not apply_effective)
+    if read_only_once:
+        # Truly read-only diagnostic cycle: never touch lock, heartbeat, or state files.
+        runtime = MediaSyncRuntime(settings, apply=False, write_heartbeat=False)
+        res = runtime.run_cycle(force_all=True)
+        print(render_pipeline_summary(res) if args.pipeline_markdown else json.dumps(res, indent=2))
+        return 0
+
     args.lock_file.parent.mkdir(parents=True, exist_ok=True)
     with open(args.lock_file, "w", encoding="utf-8") as lfh:
         try:
@@ -2195,7 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: Another media_sync instance holds the lock.", file=sys.stderr)
             return 2
 
-        runtime = MediaSyncRuntime(settings, apply=apply_effective)
+        runtime = MediaSyncRuntime(settings, apply=apply_effective, write_heartbeat=True)
         if args.once:
             res = runtime.run_cycle(force_all=True)
             print(render_pipeline_summary(res) if args.pipeline_markdown else json.dumps(res, indent=2))

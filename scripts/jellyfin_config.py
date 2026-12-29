@@ -116,8 +116,40 @@ _ALLOWED_SYSTEM_KEYS = frozenset(
         "EnableCaseSensitiveItemIds",
         "LibraryScanFanoutConcurrency",
         "ParallelImageEncodingLimit",
+        "MinResumePct",
+        "MaxResumePct",
+        "MinResumeDurationSeconds",
+        "EnableMetrics",
     }
 )
+MAX_MIN_RESUME_DURATION_SECONDS = 86400
+
+
+def _validate_system_overrides(system_cfg: dict[str, Any], cur_system: dict[str, Any]) -> str:
+    """Validate optional Jellyfin system settings strictly before planning or mutating."""
+    for pct_key in ("MinResumePct", "MaxResumePct"):
+        if pct_key in system_cfg:
+            val = system_cfg[pct_key]
+            if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 100):
+                return f"invalid_system_value:{pct_key}"
+    if "MinResumePct" in system_cfg or "MaxResumePct" in system_cfg:
+        eff_min = system_cfg.get("MinResumePct", cur_system.get("MinResumePct"))
+        eff_max = system_cfg.get("MaxResumePct", cur_system.get("MaxResumePct"))
+        if (
+            not isinstance(eff_min, bool)
+            and isinstance(eff_min, int)
+            and not isinstance(eff_max, bool)
+            and isinstance(eff_max, int)
+            and not (0 <= eff_min < eff_max <= 100)
+        ):
+            return "invalid_resume_pct_range"
+    if "MinResumeDurationSeconds" in system_cfg:
+        dur = system_cfg["MinResumeDurationSeconds"]
+        if isinstance(dur, bool) or not isinstance(dur, int) or not (0 <= dur <= MAX_MIN_RESUME_DURATION_SECONDS):
+            return "invalid_system_value:MinResumeDurationSeconds"
+    if "EnableMetrics" in system_cfg and not isinstance(system_cfg["EnableMetrics"], bool):
+        return "invalid_system_value:EnableMetrics"
+    return ""
 
 
 def plan_jellyfin_config(
@@ -182,6 +214,11 @@ def plan_jellyfin_config(
             if k not in _ALLOWED_SYSTEM_KEYS:
                 res.update({"ok": False, "blocked": True, "reason": f"disallowed_system_key:{sanitize_text(k)}"})
                 return res
+        val_err = _validate_system_overrides(profile["system"], cur_system)
+        if val_err:
+            res.update({"ok": False, "blocked": True, "reason": val_err})
+            return res
+        for k, v in profile["system"].items():
             if desired_system.get(k) != v:
                 res["system_diff"][k] = {"from": sanitize_text(desired_system.get(k))[:80], "to": sanitize_text(v)[:80]}
                 desired_system[k] = v
@@ -222,14 +259,24 @@ def plan_jellyfin_config(
 
     if res["branding_diff"] and desired_branding is not None:
         if client.update_branding_configuration(desired_branding):
-            res["applied"].append("branding")
+            rb_b = client.branding_configuration()
+            if isinstance(rb_b, dict) and all(rb_b.get(k) == desired_branding.get(k) for k in res["branding_diff"]):
+                res["applied"].append("branding")
+            else:
+                res["errors"].append("branding_readback_mismatch")
+                res["ok"] = False
         else:
             res["errors"].append("branding_update_failed")
             res["ok"] = False
 
     if res["system_diff"] and desired_system is not None:
         if client.update_system_configuration(desired_system):
-            res["applied"].append("system")
+            rb_s = client.system_configuration()
+            if isinstance(rb_s, dict) and all(rb_s.get(k) == desired_system.get(k) for k in res["system_diff"]):
+                res["applied"].append("system")
+            else:
+                res["errors"].append("system_readback_mismatch")
+                res["ok"] = False
         else:
             res["errors"].append("system_update_failed")
             res["ok"] = False

@@ -647,17 +647,33 @@ class BootstrapPresetTests(unittest.TestCase):
             {
                 "jellyfin_id_naming": True,
                 "delay_minutes": 180,
+                "delay_bypass_cf_score": 0,
                 "arr_auto_unmonitor": False,
                 "arr_delete_empty_folders": False,
+                "arr_remove_completed": False,
+                "arr_remove_failed": False,
+                "prowlarr_anime_categories": False,
                 "sab_low_impact": True,
+                "sab_safety": False,
                 "sab_allow_internal_host": False,
                 "bazarr_link": False,
+                "bazarr_defaults": False,
             },
         )
         for bad_delay in (True, False, -1, 14, 1441, "180"):
             with self.assertRaises(ValueError):
                 bp.validate_preset_extras(delay_minutes=bad_delay)
-        for field in ("jellyfin_id_naming", "arr_auto_unmonitor", "arr_delete_empty_folders", "sab_low_impact"):
+        for field in (
+            "jellyfin_id_naming",
+            "arr_auto_unmonitor",
+            "arr_delete_empty_folders",
+            "arr_remove_completed",
+            "arr_remove_failed",
+            "prowlarr_anime_categories",
+            "sab_low_impact",
+            "sab_safety",
+            "bazarr_defaults",
+        ):
             with self.assertRaises(ValueError):
                 bp.validate_preset_extras(**{field: 1})
 

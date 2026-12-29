@@ -35,6 +35,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 from typing import Any
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -57,6 +58,8 @@ UNSAFE_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 DEFAULT_RADARR_CATEGORIES = [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060]
 DEFAULT_SONARR_CATEGORIES = [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5090]
+# Verified live on lscr.io/linuxserver/prowlarr:3.2.1.5871-ls174 (/api/v1/applications/schema).
+OPT_IN_SONARR_ANIME_CATEGORIES = [5070]
 
 DEFAULT_SERVICE_PORTS: dict[str, int] = {
     "jellyfin": 8096,
@@ -588,11 +591,17 @@ def compute_bootstrap_plan_sha256(
     preset_lang: str = "en",
     jellyfin_id_naming: bool = False,
     delay_minutes: int = 0,
+    delay_bypass_cf_score: int = 0,
     arr_auto_unmonitor: bool = False,
     arr_delete_empty_folders: bool = False,
+    arr_remove_completed: bool = False,
+    arr_remove_failed: bool = False,
+    prowlarr_anime_categories: bool = False,
     sab_low_impact: bool = False,
+    sab_safety: bool = False,
     sab_allow_internal_host: bool = False,
     bazarr_link: bool = False,
+    bazarr_defaults: bool = False,
 ) -> str:
     """Compute canonical SHA-256 binding previewed bootstrap actions, scope, and service state."""
     canonical = {
@@ -602,11 +611,17 @@ def compute_bootstrap_plan_sha256(
         "preset_lang": str(preset_lang or "en"),
         "jellyfin_id_naming": bool(jellyfin_id_naming),
         "delay_minutes": int(delay_minutes),
+        "delay_bypass_cf_score": int(delay_bypass_cf_score),
         "arr_auto_unmonitor": bool(arr_auto_unmonitor),
         "arr_delete_empty_folders": bool(arr_delete_empty_folders),
+        "arr_remove_completed": bool(arr_remove_completed),
+        "arr_remove_failed": bool(arr_remove_failed),
+        "prowlarr_anime_categories": bool(prowlarr_anime_categories),
         "sab_low_impact": bool(sab_low_impact),
+        "sab_safety": bool(sab_safety),
         "sab_allow_internal_host": bool(sab_allow_internal_host),
         "bazarr_link": bool(bazarr_link),
+        "bazarr_defaults": bool(bazarr_defaults),
         "configured_services": list(report.get("configured_services") or []),
         "discovered_key_names": list(report.get("discovered_key_names") or []),
         "actions": [
@@ -640,14 +655,16 @@ def _build_sab_payload(
     use_ssl: bool,
     api_key: str,
     category: str,
+    remove_completed: bool = False,
+    remove_failed: bool = False,
 ) -> dict[str, Any]:
     cat_field = "movieCategory" if app == "radarr" else "tvCategory"
     return {
         "enable": True,
         "protocol": "usenet",
         "priority": 1,
-        "removeCompletedDownloads": False,
-        "removeFailedDownloads": False,
+        "removeCompletedDownloads": bool(remove_completed),
+        "removeFailedDownloads": bool(remove_failed),
         "name": name,
         "implementation": "Sabnzbd",
         "configContract": "SabnzbdSettings",
@@ -711,10 +728,19 @@ def _build_prowlarr_app_payload(
     target_internal_url: str,
     target_api_key: str,
     app_profile_id: int,
+    include_anime_categories: bool = False,
 ) -> dict[str, Any]:
     is_radarr = target_app == "radarr"
     impl = "Radarr" if is_radarr else "Sonarr"
     cats = DEFAULT_RADARR_CATEGORIES if is_radarr else DEFAULT_SONARR_CATEGORIES
+    field_map: dict[str, Any] = {
+        "prowlarrUrl": prowlarr_internal_url,
+        "baseUrl": target_internal_url,
+        "apiKey": target_api_key,
+        "syncCategories": list(cats),
+    }
+    if not is_radarr and include_anime_categories:
+        field_map["animeSyncCategories"] = list(OPT_IN_SONARR_ANIME_CATEGORIES)
     return {
         "name": impl,
         "syncLevel": "fullSync",
@@ -722,14 +748,7 @@ def _build_prowlarr_app_payload(
         "appProfileId": app_profile_id,
         "implementation": impl,
         "configContract": f"{impl}Settings",
-        "fields": _arr_fields(
-            {
-                "prowlarrUrl": prowlarr_internal_url,
-                "baseUrl": target_internal_url,
-                "apiKey": target_api_key,
-                "syncCategories": cats,
-            }
-        ),
+        "fields": _arr_fields(field_map),
         "tags": [],
     }
 
@@ -751,9 +770,13 @@ def _plan_and_apply_arr(
     timeout: float = 8.0,
     sab_prereq_error: str = "",
     sab_host_whitelist_missing: str = "",
+    arr_remove_completed: bool = False,
+    arr_remove_failed: bool = False,
+    preset_backup_file: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     actions: list[dict[str, Any]] = []
     errors: list[str] = []
+    backup_written = False
     base = base_url.rstrip("/")
     headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
 
@@ -826,12 +849,112 @@ def _plan_and_apply_arr(
     # 3. SABnzbd download client (no Usenet servers or indexers!)
     clients = _get_list("/api/v3/downloadclient", "download clients")
     if clients is not None:
-        has_sab = any(
-            isinstance(c, dict) and str(c.get("implementation", "")).lower() == "sabnzbd"
-            for c in clients
-        )
-        if has_sab:
-            _record("download_client", "SABnzbd", "exists")
+        sab_clients = [
+            c for c in clients
+            if isinstance(c, dict) and str(c.get("implementation", "")).lower() == "sabnzbd"
+        ]
+        if sab_clients:
+            if not (arr_remove_completed or arr_remove_failed):
+                _record("download_client", "SABnzbd", "exists")
+            elif len(sab_clients) != 1 or isinstance(sab_clients[0].get("id"), bool) or not isinstance(sab_clients[0].get("id"), int):
+                _record("download_client", "SABnzbd", "skipped_customized", "ambiguous existing SABnzbd clients")
+            else:
+                existing_sab = sab_clients[0]
+                cid = existing_sab["id"]
+                updates: dict[str, bool] = {}
+                unexpected_flags: list[str] = []
+                if arr_remove_completed:
+                    val_c = existing_sab.get("removeCompletedDownloads")
+                    if val_c is False:
+                        updates["removeCompletedDownloads"] = True
+                    elif not isinstance(val_c, bool):
+                        unexpected_flags.append("removeCompletedDownloads")
+                if arr_remove_failed:
+                    val_f = existing_sab.get("removeFailedDownloads")
+                    if val_f is False:
+                        updates["removeFailedDownloads"] = True
+                    elif not isinstance(val_f, bool):
+                        unexpected_flags.append("removeFailedDownloads")
+                if not updates:
+                    if unexpected_flags:
+                        _record("download_client", "SABnzbd", "skipped_customized", f"preserved: {', '.join(unexpected_flags)}")
+                    else:
+                        _record("download_client", "SABnzbd", "exists")
+                elif not apply:
+                    _record(
+                        "download_client",
+                        "SABnzbd",
+                        "planned",
+                        f"cleanup flags: {','.join(sorted(updates))}",
+                    )
+                else:
+                    prev_non_secret = {
+                        "name": str(existing_sab.get("name") or "SABnzbd"),
+                        "implementation": str(existing_sab.get("implementation") or "Sabnzbd"),
+                        "removeCompletedDownloads": existing_sab.get("removeCompletedDownloads"),
+                        "removeFailedDownloads": existing_sab.get("removeFailedDownloads"),
+                    }
+                    bk_ok = True
+                    if preset_backup_file is not None:
+                        try:
+                            bp._save_backup_snapshot(
+                                preset_backup_file,
+                                {
+                                    "timestamp": int(time.time()),
+                                    "service": app,
+                                    "version": "downloadclient",
+                                    "previous": {"download_client_cleanup": prev_non_secret},
+                                },
+                            )
+                            backup_written = True
+                        except (OSError, ValueError) as exc:
+                            msg = f"preset backup failed ({sanitize_text(type(exc).__name__)}); refusing mutations"
+                            errors.append(f"{app}: {msg}")
+                            _record("download_client", "SABnzbd", "error", msg)
+                            bk_ok = False
+                    if bk_ok:
+                        put_payload = dict(existing_sab)
+                        put_payload.update(updates)
+                        ok_u, err_u = bp._arr_put_section(
+                            client=client,
+                            base=base,
+                            headers=headers,
+                            endpoint="/api/v3/downloadclient",
+                            payload=put_payload,
+                            timeout=timeout,
+                            service=app,
+                        )
+                        if not ok_u:
+                            errors.append(f"{app}: failed updating download_client 'SABnzbd' ({err_u})")
+                            _record("download_client", "SABnzbd", "error", err_u)
+                        else:
+                            st_rb, rb_obj, err_rb = client.request(
+                                "GET",
+                                f"{base}/api/v3/downloadclient/{cid}",
+                                headers=headers,
+                                timeout=timeout,
+                                service=app,
+                                max_retries=0,
+                                allow_redirects=False,
+                                disable_proxy=True,
+                            )
+                            if err_rb is not None or st_rb != 200 or not isinstance(rb_obj, dict):
+                                msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+                                errors.append(f"{app}: download_client 'SABnzbd' {msg}")
+                                _record("download_client", "SABnzbd", "error", msg)
+                            else:
+                                bad = sorted(k for k, v in updates.items() if rb_obj.get(k) is not v)
+                                if bad:
+                                    msg = f"readback mismatch on {', '.join(bad)}"
+                                    errors.append(f"{app}: download_client 'SABnzbd' {msg}")
+                                    _record("download_client", "SABnzbd", "error", msg)
+                                else:
+                                    _record(
+                                        "download_client",
+                                        "SABnzbd",
+                                        "updated",
+                                        f"cleanup flags: {','.join(sorted(updates))}",
+                                    )
         elif not sab_key:
             _record("download_client", "SABnzbd", "skipped", "SABNZBD_API_KEY not set")
         elif sab_prereq_error and apply:
@@ -853,6 +976,8 @@ def _plan_and_apply_arr(
                 use_ssl=use_ssl,
                 api_key=sab_key,
                 category=sab_category,
+                remove_completed=arr_remove_completed,
+                remove_failed=arr_remove_failed,
             )
             _post("/api/v3/downloadclient", payload, "download_client", "SABnzbd")
 
@@ -878,6 +1003,16 @@ def _plan_and_apply_arr(
             )
             _post("/api/v3/notification", payload, "notification", "Jellyfin")
 
+    if backup_written:
+        actions.append(
+            {
+                "service": app,
+                "kind": "preset_backup",
+                "target": "download_client",
+                "status": "saved",
+                "detail": "non-secret pre-write backup saved (0600)",
+            }
+        )
     return actions, errors
 
 
@@ -890,6 +1025,8 @@ def _plan_and_apply_prowlarr(
     apply: bool,
     client: HttpClient,
     timeout: float = 8.0,
+    prowlarr_anime_categories: bool = False,
+    preset_backup_file: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Register Radarr/Sonarr app links inside Prowlarr (strictly ZERO indexers)."""
     actions: list[dict[str, Any]] = []
@@ -939,22 +1076,126 @@ def _plan_and_apply_prowlarr(
 
     for target_app, target_internal_url, target_key in targets:
         display_name = "Radarr" if target_app == "radarr" else "Sonarr"
-        exists = any(
-            isinstance(a, dict)
+        matching_apps = [
+            a for a in apps
+            if isinstance(a, dict)
             and (
                 str(a.get("implementation", "")).lower() == target_app
                 or str(a.get("name", "")).lower() == target_app
             )
-            for a in apps
-        )
-        if exists:
-            _record(display_name, "exists")
+        ]
+        if matching_apps:
+            if target_app != "sonarr" or not prowlarr_anime_categories:
+                _record(display_name, "exists")
+                continue
+            if len(matching_apps) != 1 or isinstance(matching_apps[0].get("id"), bool) or not isinstance(matching_apps[0].get("id"), int):
+                _record(display_name, "skipped_customized", "ambiguous existing Sonarr application")
+                continue
+            existing_app = matching_apps[0]
+            app_id = existing_app["id"]
+            fields = existing_app.get("fields") if isinstance(existing_app.get("fields"), list) else []
+            anime_field = next((f for f in fields if isinstance(f, dict) and f.get("name") == "animeSyncCategories"), None)
+            cur_cats = anime_field.get("value") if isinstance(anime_field, dict) else []
+            has_malformed_cats = (
+                isinstance(cur_cats, list)
+                and any(not isinstance(x, int) or isinstance(x, bool) for x in cur_cats)
+            ) or (cur_cats is not None and not isinstance(cur_cats, list))
+            cur_list = (
+                [int(x) for x in cur_cats if isinstance(x, int) and not isinstance(x, bool)]
+                if isinstance(cur_cats, list)
+                else []
+            )
+            if has_malformed_cats:
+                _record(display_name, "skipped_customized", "preserved existing animeSyncCategories (unexpected format)")
+            elif set(OPT_IN_SONARR_ANIME_CATEGORIES).issubset(set(cur_list)):
+                _record(display_name, "exists", f"animeSyncCategories={cur_list}")
+            elif cur_list:
+                _record(display_name, "skipped_customized", f"preserved existing animeSyncCategories={cur_list}")
+            elif not apply:
+                _record(display_name, "planned", f"animeSyncCategories={OPT_IN_SONARR_ANIME_CATEGORIES}")
+            else:
+                bk_ok = True
+                if preset_backup_file is not None:
+                    try:
+                        bp._save_backup_snapshot(
+                            preset_backup_file,
+                            {
+                                "timestamp": int(time.time()),
+                                "service": "prowlarr",
+                                "version": "application",
+                                "previous": {"sonarr_anime_categories": list(cur_list)},
+                            },
+                        )
+                        actions.append(
+                            {
+                                "service": "prowlarr",
+                                "kind": "preset_backup",
+                                "target": display_name,
+                                "status": "saved",
+                                "detail": "non-secret pre-write backup saved (0600)",
+                            }
+                        )
+                    except (OSError, ValueError) as exc:
+                        msg = f"preset backup failed ({sanitize_text(type(exc).__name__)}); refusing mutations"
+                        errors.append(f"prowlarr: {msg}")
+                        _record(display_name, "error", msg)
+                        bk_ok = False
+                if bk_ok:
+                    new_fields = []
+                    replaced = False
+                    for f in fields:
+                        if isinstance(f, dict) and f.get("name") == "animeSyncCategories":
+                            new_fields.append({**f, "value": list(OPT_IN_SONARR_ANIME_CATEGORIES)})
+                            replaced = True
+                        else:
+                            new_fields.append(f)
+                    if not replaced:
+                        new_fields.append({"name": "animeSyncCategories", "value": list(OPT_IN_SONARR_ANIME_CATEGORIES)})
+                    put_payload = {**existing_app, "fields": new_fields}
+                    ok_u, err_u = bp._arr_put_section(
+                        client=client,
+                        base=base,
+                        headers=headers,
+                        endpoint="/api/v1/applications",
+                        payload=put_payload,
+                        timeout=timeout,
+                        service="prowlarr",
+                    )
+                    if not ok_u:
+                        errors.append(f"prowlarr: failed updating application '{display_name}' ({err_u})")
+                        _record(display_name, "error", err_u)
+                    else:
+                        st_rb, rb_obj, err_rb = client.request(
+                            "GET",
+                            f"{base}/api/v1/applications/{app_id}",
+                            headers=headers,
+                            timeout=timeout,
+                            service="prowlarr",
+                            max_retries=0,
+                            allow_redirects=False,
+                            disable_proxy=True,
+                        )
+                        rb_fields = rb_obj.get("fields") if (err_rb is None and st_rb == 200 and isinstance(rb_obj, dict) and isinstance(rb_obj.get("fields"), list)) else None
+                        if rb_fields is None:
+                            msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+                            errors.append(f"prowlarr: application '{display_name}' {msg}")
+                            _record(display_name, "error", msg)
+                        else:
+                            rb_af = next((f for f in rb_fields if isinstance(f, dict) and f.get("name") == "animeSyncCategories"), None)
+                            rb_vals = rb_af.get("value") if isinstance(rb_af, dict) and isinstance(rb_af.get("value"), list) else []
+                            if set(OPT_IN_SONARR_ANIME_CATEGORIES).issubset({x for x in rb_vals if isinstance(x, int) and not isinstance(x, bool)}):
+                                _record(display_name, "updated", f"animeSyncCategories={OPT_IN_SONARR_ANIME_CATEGORIES}")
+                            else:
+                                msg = "readback mismatch on animeSyncCategories"
+                                errors.append(f"prowlarr: application '{display_name}' {msg}")
+                                _record(display_name, "error", msg)
             continue
         if not target_key:
             _record(display_name, "skipped", f"{target_app.upper()}_API_KEY not set")
             continue
         if not apply:
-            _record(display_name, "planned")
+            detail = f"animeSyncCategories={OPT_IN_SONARR_ANIME_CATEGORIES}" if (target_app == "sonarr" and prowlarr_anime_categories) else ""
+            _record(display_name, "planned", detail)
             continue
         payload = _build_prowlarr_app_payload(
             target_app=target_app,
@@ -962,6 +1203,7 @@ def _plan_and_apply_prowlarr(
             target_internal_url=target_internal_url,
             target_api_key=target_key,
             app_profile_id=app_profile_id,
+            include_anime_categories=prowlarr_anime_categories,
         )
         st_p, _, err_p = client.request(
             "POST",
@@ -1209,25 +1451,37 @@ def run_bootstrap(
     enable_jellyfin_realtime_monitor: bool = False,
     jellyfin_id_naming: bool = False,
     delay_minutes: int = 0,
+    delay_bypass_cf_score: int = 0,
     arr_auto_unmonitor: bool = False,
     arr_delete_empty_folders: bool = False,
+    arr_remove_completed: bool = False,
+    arr_remove_failed: bool = False,
+    prowlarr_anime_categories: bool = False,
     sab_low_impact: bool = False,
+    sab_safety: bool = False,
     sab_allow_internal_host: bool = False,
     bazarr_link: bool = False,
+    bazarr_defaults: bool = False,
 ) -> dict[str, Any]:
     """Inspect or apply idempotent local API wiring across configured/selected services."""
     clean_preset, clean_preset_lang = bp.validate_preset_options(preset_profile, preset_lang)
     extras = bp.validate_preset_extras(
         jellyfin_id_naming=jellyfin_id_naming,
         delay_minutes=delay_minutes,
+        delay_bypass_cf_score=delay_bypass_cf_score,
         arr_auto_unmonitor=arr_auto_unmonitor,
         arr_delete_empty_folders=arr_delete_empty_folders,
+        arr_remove_completed=arr_remove_completed,
+        arr_remove_failed=arr_remove_failed,
+        prowlarr_anime_categories=prowlarr_anime_categories,
         sab_low_impact=sab_low_impact,
+        sab_safety=sab_safety,
         sab_allow_internal_host=sab_allow_internal_host,
         bazarr_link=bazarr_link,
+        bazarr_defaults=bazarr_defaults,
     )
     include_conservative = clean_preset == "conservative"
-    want_sab_presets = include_conservative or extras["sab_low_impact"] or extras["sab_allow_internal_host"]
+    want_sab_presets = include_conservative or extras["sab_low_impact"] or extras["sab_safety"] or extras["sab_allow_internal_host"]
     want_arr_presets = (
         include_conservative
         or extras["jellyfin_id_naming"]
@@ -1280,7 +1534,7 @@ def run_bootstrap(
             warnings.append("Key discovery requested, but no CONFIG_DIR was provided.")
         else:
             discover_targets = set(selected_services) if selected_services is not None else {"radarr", "sonarr", "prowlarr", "sabnzbd"}
-            if not extras["bazarr_link"]:
+            if not (extras["bazarr_link"] or extras["bazarr_defaults"]):
                 discover_targets.discard("bazarr")
             elif selected_services is None or "bazarr" in selected_services:
                 discover_targets.add("bazarr")
@@ -1408,6 +1662,7 @@ def run_bootstrap(
                             backup_file=preset_backup_file if apply else None,
                             include_conservative=include_conservative,
                             sab_low_impact=extras["sab_low_impact"],
+                            sab_safety=extras["sab_safety"],
                             sab_allow_internal_host=bool(extras["sab_allow_internal_host"] and sab_internal_host),
                             sab_internal_host=sab_internal_host or "sabnzbd",
                         )
@@ -1515,7 +1770,13 @@ def run_bootstrap(
                 timeout=timeout_val,
                 sab_prereq_error=sab_prereq_error,
                 sab_host_whitelist_missing=sab_host_whitelist_missing,
+                arr_remove_completed=extras["arr_remove_completed"],
+                arr_remove_failed=extras["arr_remove_failed"],
+                preset_backup_file=preset_backup_file if apply else None,
             )
+            if any(x.get("kind") == "preset_backup" and x.get("status") == "saved" for x in a):
+                preset_backup_saved = True
+                a = [x for x in a if x.get("kind") != "preset_backup"]
             actions.extend(a)
             errors.extend(e)
             if want_arr_presets:
@@ -1531,6 +1792,7 @@ def run_bootstrap(
                     include_conservative=include_conservative,
                     jellyfin_id_naming=extras["jellyfin_id_naming"],
                     delay_minutes=extras["delay_minutes"],
+                    delay_bypass_cf_score=extras["delay_bypass_cf_score"],
                     arr_auto_unmonitor=extras["arr_auto_unmonitor"],
                     arr_delete_empty_folders=extras["arr_delete_empty_folders"],
                 )
@@ -1578,7 +1840,12 @@ def run_bootstrap(
                             apply=apply,
                             client=client,
                             timeout=timeout_val,
+                            prowlarr_anime_categories=extras["prowlarr_anime_categories"],
+                            preset_backup_file=preset_backup_file if apply else None,
                         )
+                        if any(x.get("kind") == "preset_backup" and x.get("status") == "saved" for x in pa):
+                            preset_backup_saved = True
+                            pa = [x for x in pa if x.get("kind") != "preset_backup"]
                         actions.extend(pa)
                         errors.extend(pe)
                         next_steps.append(_msg("prowlarr_indexers_note", "en"))
@@ -1608,13 +1875,13 @@ def run_bootstrap(
             }
         )
         next_steps.append(_msg("maintainerr_manual", "en"))
-    if extras["bazarr_link"] and _svc_enabled("bazarr"):
+    if (extras["bazarr_link"] or extras["bazarr_defaults"]) and _svc_enabled("bazarr"):
         bazarr_key = _key("BAZARR_API_KEY")
         if not bazarr_key:
             actions.append(
                 {
                     "service": "bazarr",
-                    "kind": "integration",
+                    "kind": "integration" if extras["bazarr_link"] else "preset",
                     "target": "bazarr",
                     "status": "skipped",
                     "detail": "BAZARR_API_KEY not set",
@@ -1627,26 +1894,46 @@ def run_bootstrap(
             except ValueError as exc:
                 errors.append(str(exc))
             else:
-                b_targets: list[tuple[str, str, str]] = []
-                if _svc_enabled("radarr"):
-                    b_targets.append(("radarr", "http://radarr:7878", radarr_key))
-                if _svc_enabled("sonarr"):
-                    b_targets.append(("sonarr", "http://sonarr:8989", sonarr_key))
-                if b_targets:
-                    configured.append("bazarr")
+                if extras["bazarr_link"]:
+                    b_targets: list[tuple[str, str, str]] = []
+                    if _svc_enabled("radarr"):
+                        b_targets.append(("radarr", "http://radarr:7878", radarr_key))
+                    if _svc_enabled("sonarr"):
+                        b_targets.append(("sonarr", "http://sonarr:8989", sonarr_key))
+                    if b_targets:
+                        if "bazarr" not in configured:
+                            configured.append("bazarr")
+                        try:
+                            ba, be, b_bk = bp.plan_and_apply_bazarr_links(
+                                base_url=b_url,
+                                api_key=bazarr_key,
+                                targets=b_targets,
+                                apply=apply,
+                                client=client,
+                                timeout=timeout_val,
+                                backup_file=preset_backup_file if apply else None,
+                            )
+                            actions.extend(ba)
+                            errors.extend(be)
+                            if b_bk and preset_backup_file is not None:
+                                preset_backup_saved = True
+                        except Exception as exc:
+                            errors.append(f"bazarr: {type(exc).__name__}")
+                if extras["bazarr_defaults"]:
+                    if "bazarr" not in configured:
+                        configured.append("bazarr")
                     try:
-                        ba, be, b_bk = bp.plan_and_apply_bazarr_links(
+                        bda, bde, bd_bk = bp.plan_and_apply_bazarr_defaults(
                             base_url=b_url,
                             api_key=bazarr_key,
-                            targets=b_targets,
                             apply=apply,
                             client=client,
                             timeout=timeout_val,
                             backup_file=preset_backup_file if apply else None,
                         )
-                        actions.extend(ba)
-                        errors.extend(be)
-                        if b_bk and preset_backup_file is not None:
+                        actions.extend(bda)
+                        errors.extend(bde)
+                        if bd_bk and preset_backup_file is not None:
                             preset_backup_saved = True
                     except Exception as exc:
                         errors.append(f"bazarr: {type(exc).__name__}")
@@ -1676,11 +1963,17 @@ def run_bootstrap(
         "preset_lang": clean_preset_lang,
         "jellyfin_id_naming": extras["jellyfin_id_naming"],
         "delay_minutes": extras["delay_minutes"],
+        "delay_bypass_cf_score": extras["delay_bypass_cf_score"],
         "arr_auto_unmonitor": extras["arr_auto_unmonitor"],
         "arr_delete_empty_folders": extras["arr_delete_empty_folders"],
+        "arr_remove_completed": extras["arr_remove_completed"],
+        "arr_remove_failed": extras["arr_remove_failed"],
+        "prowlarr_anime_categories": extras["prowlarr_anime_categories"],
         "sab_low_impact": extras["sab_low_impact"],
+        "sab_safety": extras["sab_safety"],
         "sab_allow_internal_host": extras["sab_allow_internal_host"],
         "bazarr_link": extras["bazarr_link"],
+        "bazarr_defaults": extras["bazarr_defaults"],
         "preset_backup_saved": preset_backup_saved,
         "configured_services": configured,
         "discovered_key_names": sorted(discovered_names),
@@ -1737,6 +2030,10 @@ def _localize_note(text: str, lang: str) -> str:
         ("ambiguous or missing default delay profile", "mehrdeutiges oder fehlendes Standard-Delay-Profil"),
         ("existing delay profile preserved", "bestehendes Delay-Profil beibehalten"),
         ("(torrent setting preserved)", "(Torrent-Einstellung unverändert)"),
+        ("ambiguous existing SABnzbd clients", "mehrdeutige bestehende SABnzbd-Clients"),
+        ("ambiguous existing Sonarr application", "mehrdeutige bestehende Sonarr-Anwendung"),
+        ("cleanup flags: ", "Cleanup-Flags: "),
+        ("preserved existing animeSyncCategories=", "bestehende animeSyncCategories beibehalten: "),
         ("readback failed (", "Readback fehlgeschlagen ("),
         ("readback mismatch on ", "Readback-Abweichung bei "),
         ("readback mismatch for ", "Readback-Abweichung bei "),
@@ -1851,11 +2148,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset-lang", choices=("en", "de"), default="en", help="Locale preference for optional --preset (default: en).")
     parser.add_argument("--jellyfin-id-naming", action="store_true", help="Opt-in: use Jellyfin ID tags ([imdbid-]/[tvdbid-]) in Radarr/Sonarr naming when untouched.")
     parser.add_argument("--delay-minutes", type=int, default=0, help="Opt-in: set default Usenet delay profile in minutes (15..1440, e.g. 180; 0 disables; preserves torrent settings verbatim).")
+    parser.add_argument("--delay-bypass-cf-score", type=int, default=0, help="Opt-in (requires --delay-minutes > 0): enable bypassIfAboveCustomFormatScore with minimumCustomFormatScore (1..100000; preserves torrent settings verbatim).")
     parser.add_argument("--arr-auto-unmonitor", action="store_true", help="Opt-in (separate): enable autoUnmonitorPreviouslyDownloaded* on Radarr/Sonarr when still false.")
     parser.add_argument("--arr-delete-empty-folders", action="store_true", help="Opt-in (separate): enable deleteEmptyFolders on Radarr/Sonarr when still false (empty folders only; no immediate scan/delete).")
+    parser.add_argument("--arr-remove-completed", action="store_true", help="Opt-in (separate): set removeCompletedDownloads=true on Radarr/Sonarr SABnzbd client (default false; preserves debugging history when off).")
+    parser.add_argument("--arr-remove-failed", action="store_true", help="Opt-in (separate): set removeFailedDownloads=true on Radarr/Sonarr SABnzbd client (default false; preserves failed-job diagnostics when off).")
+    parser.add_argument("--prowlarr-anime-categories", action="store_true", help="Opt-in (separate): set Sonarr animeSyncCategories=[5070] in Prowlarr 3.x (0 indexers created; never overwrites customized anime categories).")
     parser.add_argument("--sab-low-impact", action="store_true", help="Opt-in (separate): apply verified SABnzbd 5.x low-impact/safety misc allowlist (ignore_samples, no_dupes=2 pause, no_smart_dupes=2 pause, pause_on_post_processing, nice, ionice).")
+    parser.add_argument("--sab-safety", action="store_true", help="Opt-in (separate): verify/enforce portable SABnzbd 5.x integrity/safety defaults (safe_postproc, sfv_check, fail_hopeless_jobs, deobfuscate_final_filenames, enable_recursive, enable_par_cleanup, flat_unpack=0, folder_rename, direct_unpack=0).")
     parser.add_argument("--sab-allow-internal-host", action="store_true", help="Opt-in (separate): add exact internal SABnzbd hostname (e.g. 'sabnzbd') additively to host_whitelist (never '*', keeps host checking ON, 0600 backup).")
     parser.add_argument("--bazarr-link", action="store_true", help="Opt-in (separate): link Bazarr 1.x to Radarr/Sonarr internal URLs only (0 subtitle providers, 0 profiles, 0600 backup, readback-verified).")
+    parser.add_argument("--bazarr-defaults", action="store_true", help="Opt-in (separate): apply safe provider-free Bazarr 1.x general defaults (auto_update=false, utf8_encode, use_embedded_subs, embedded_subs_show_desired, use_scenename, adaptive_searching, subfolder=current, skip_hashing=false; 0 providers, 0 auth changes).")
     parser.add_argument("--preset-backup-file", type=Path, default=None, help="Path for 0600 non-secret pre-write preset backup snapshot (default: <env-dir>/runtime/bootstrap-presets-backup.json).")
     parser.add_argument("--enable-jellyfin-realtime-monitor", action="store_true", help="Opt-in with --apply: enable EnableRealtimeMonitor=true on existing Jellyfin movies/tvshows libraries for LOCAL filesystems only (not NFS/SMB; preserves other LibraryOptions).")
     parser.add_argument("--lang", choices=("en", "de"), default="en", help="Human summary language (JSON stays canonical English).")
@@ -1923,11 +2226,17 @@ def main(argv: list[str] | None = None) -> int:
         args.preset != "none"
         or bool(args.jellyfin_id_naming)
         or args.delay_minutes > 0
+        or args.delay_bypass_cf_score > 0
         or bool(args.arr_auto_unmonitor)
         or bool(args.arr_delete_empty_folders)
+        or bool(args.arr_remove_completed)
+        or bool(args.arr_remove_failed)
+        or bool(args.prowlarr_anime_categories)
         or bool(args.sab_low_impact)
+        or bool(args.sab_safety)
         or bool(args.sab_allow_internal_host)
         or bool(args.bazarr_link)
+        or bool(args.bazarr_defaults)
     )
     backup_path = None
     if apply_mode and any_preset_enabled:
@@ -1954,11 +2263,17 @@ def main(argv: list[str] | None = None) -> int:
             enable_jellyfin_realtime_monitor=bool(args.enable_jellyfin_realtime_monitor),
             jellyfin_id_naming=bool(args.jellyfin_id_naming),
             delay_minutes=args.delay_minutes,
+            delay_bypass_cf_score=args.delay_bypass_cf_score,
             arr_auto_unmonitor=bool(args.arr_auto_unmonitor),
             arr_delete_empty_folders=bool(args.arr_delete_empty_folders),
+            arr_remove_completed=bool(args.arr_remove_completed),
+            arr_remove_failed=bool(args.arr_remove_failed),
+            prowlarr_anime_categories=bool(args.prowlarr_anime_categories),
             sab_low_impact=bool(args.sab_low_impact),
+            sab_safety=bool(args.sab_safety),
             sab_allow_internal_host=bool(args.sab_allow_internal_host),
             bazarr_link=bool(args.bazarr_link),
+            bazarr_defaults=bool(args.bazarr_defaults),
         )
     except ValueError as exc:
         err = sanitize_text(str(exc))

@@ -1,0 +1,51 @@
+{
+  "_comment": "Non-executable reference schema ONLY (never imported by bootstrap_stack.py). Copy ideas manually into Maintainerr 3.34.0 UI and preview/dry-run before enabling any collection action.",
+  "schema_purpose": "conservative_reference_example",
+  "auto_imported": false,
+  "media_mount_mode": "ro,rslave",
+  "recommended_global_defaults": {
+    "listExclusions": true,
+    "keepLogsForMonths": 6,
+    "visibleOnHome": 0,
+    "visibleOnRecommended": 0
+  },
+  "protection_tag_pattern_example": [
+    "keep",
+    "favorite",
+    "protected"
+  ],
+  "media_sync_guard_env": "MEDIA_SYNC_ENABLE_MAINTAINERR_GUARD=true",
+  "example_rule_profiles": {
+    "movie_conservative": {
+      "type": "movie",
+      "arrAction_initial_safe": "UNMONITOR_OR_DRY_RUN_FIRST",
+      "arrAction_note": "Start with non-destructive unmonitor/preview; switch to permanent delete only after reviewing matched items and verifying exclusions.",
+      "deleteAfterDays": 7,
+      "forceSeerr": false,
+      "forceSeerr_note": "Keep false unless you intentionally want matching Seerr requests cleared alongside deleted media.",
+      "visibleOnHome": 0,
+      "visibleOnRecommended": 0,
+      "exclude_favorites": true,
+      "exclude_tags_example": [
+        "keep",
+        "favorite",
+        "protected"
+      ]
+    },
+    "season_conservative": {
+      "type": "season",
+      "arrAction_initial_safe": "UNMONITOR_OR_DRY_RUN_FIRST",
+      "deleteAfterDays": 7,
+      "forceSeerr": false,
+      "visibleOnHome": 0,
+      "visibleOnRecommended": 0,
+      "exclude_favorites": true,
+      "exclude_tags_example": [
+        "keep",
+        "favorite",
+        "protected"
+      ],
+      "note": "Always verify complete-season watch state and exclusion lists before switching from preview/unmonitor to delete."
+    }
+  }
+}

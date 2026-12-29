@@ -42,6 +42,8 @@ SUPPORTED_BAZARR_MAJOR = 1
 #   - lscr.io/linuxserver/sabnzbd:5.2.0-ls288
 MIN_DELAY_MINUTES = 15
 MAX_DELAY_MINUTES = 1440
+MIN_DELAY_BYPASS_CF_SCORE = 1
+MAX_DELAY_BYPASS_CF_SCORE = 100000
 
 RADARR_NAMING_DEFAULTS = {
     "standardMovieFormat": "{Movie Title} ({Release Year}) {Quality Full}",
@@ -105,6 +107,9 @@ ARR_UI_DE_CHANGES: dict[str, tuple[Any, Any]] = {
     "firstDayOfWeek": (0, 1),
     "timeFormat": ("h(:mm)a", "HH:mm"),
     "shortDateFormat": ("MMM D YYYY", "YYYY-MM-DD"),
+    # Verified live on radarr:7.1.2.11103-ls332 & sonarr:4.0.20.3014-ls10:
+    # GET /api/v3/language maps 1=English, 4=German; PUT /api/v3/config/ui/1 -> HTTP 202, readback=4.
+    "uiLanguage": (1, 4),
 }
 
 SAB_MISC_ALLOWLIST: frozenset[str] = frozenset({
@@ -115,14 +120,24 @@ SAB_MISC_ALLOWLIST: frozenset[str] = frozenset({
     "language",
     "host_whitelist",
     # Opt-in low-impact / safety allowlist (verified live on sabnzbd:5.2.0-ls288).
-    # Excludes deprecated `no_series_dupes` (auto-migrated to `no_smart_dupes` on startup)
-    # and host-sized `par2_threads` / `cache_limit`.
+    # Excludes deprecated `no_series_dupes` (auto-migrated to `no_smart_dupes` on startup),
+    # nonexistent `empty_postproc` (returns null / rejected set_config on 5.2.0-ls288),
+    # and host-sized `direct_unpack_threads` / `par2_threads` / `cache_limit` (sync_queue.py / manual).
     "ignore_samples",
     "no_dupes",
     "no_smart_dupes",
     "pause_on_post_processing",
     "nice",
     "ionice",
+    "safe_postproc",
+    "sfv_check",
+    "fail_hopeless_jobs",
+    "deobfuscate_final_filenames",
+    "enable_recursive",
+    "enable_par_cleanup",
+    "flat_unpack",
+    "folder_rename",
+    "direct_unpack",
 })
 
 SAB_MISC_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
@@ -145,6 +160,37 @@ SAB_LOW_IMPACT_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
     "ionice": ("", "-c3"),
 }
 
+# Portable non-surprising safety/integrity defaults verified live on sabnzbd:5.2.0-ls288.
+# Shared keys (`pause_on_post_processing=1`, `direct_unpack=0`) match sync_queue.DEFAULT_SAB_MISC_BASE.
+# Policy/host-sized keys (`unwanted_extensions`, `action_on_unwanted_extensions`, `cleanup_list`,
+# `history_retention`, `queue_limit`, `enable_season_sorting`, `auto_disconnect`, `req_completion_rate`,
+# `direct_unpack_threads`, `cache_limit`, `par2_threads`) stay intentionally manual / documented.
+SAB_SAFETY_DEFAULTS_AND_TARGETS: dict[str, tuple[Any, Any]] = {
+    "safe_postproc": (1, 1),
+    "sfv_check": (1, 1),
+    "fail_hopeless_jobs": (1, 1),
+    "deobfuscate_final_filenames": (1, 1),
+    "enable_recursive": (1, 1),
+    "enable_par_cleanup": (1, 1),
+    "flat_unpack": (0, 0),
+    "folder_rename": (1, 1),
+    "direct_unpack": (0, 0),
+}
+
+# Verified live on lscr.io/linuxserver/bazarr:v1.6.3-ls378 (GET /api/system/settings -> general).
+# Strictly provider-free, profile-free, and auth-free. Policy keys (minimum_score*, upgrade_*,
+# wanted_search_frequency*, ignore_*_subs, serie/movie_default_enabled, single_language, etc.) stay manual.
+BAZARR_SAFE_GENERAL_DEFAULTS: dict[str, tuple[Any, Any]] = {
+    "auto_update": (True, False),  # Never self-update inside pinned Docker container image
+    "utf8_encode": (True, True),
+    "use_embedded_subs": (True, True),
+    "embedded_subs_show_desired": (True, True),
+    "use_scenename": (True, True),
+    "adaptive_searching": (True, True),
+    "subfolder": ("current", "current"),
+    "skip_hashing": (False, False),
+}
+
 
 def validate_preset_options(preset_profile: str, preset_lang: str) -> tuple[str, str]:
     """Validate preset selector values strictly against closed allowlists."""
@@ -161,20 +207,31 @@ def validate_preset_extras(
     *,
     jellyfin_id_naming: Any = False,
     delay_minutes: Any = 0,
+    delay_bypass_cf_score: Any = 0,
     arr_auto_unmonitor: Any = False,
     arr_delete_empty_folders: Any = False,
+    arr_remove_completed: Any = False,
+    arr_remove_failed: Any = False,
+    prowlarr_anime_categories: Any = False,
     sab_low_impact: Any = False,
+    sab_safety: Any = False,
     sab_allow_internal_host: Any = False,
     bazarr_link: Any = False,
+    bazarr_defaults: Any = False,
 ) -> dict[str, Any]:
-    """Validate separate opt-in Block B/C preset options strictly (reject bool-as-int)."""
+    """Validate separate opt-in Block B/C/WP-3 preset options strictly (reject bool-as-int)."""
     for name, val in (
         ("jellyfin_id_naming", jellyfin_id_naming),
         ("arr_auto_unmonitor", arr_auto_unmonitor),
         ("arr_delete_empty_folders", arr_delete_empty_folders),
+        ("arr_remove_completed", arr_remove_completed),
+        ("arr_remove_failed", arr_remove_failed),
+        ("prowlarr_anime_categories", prowlarr_anime_categories),
         ("sab_low_impact", sab_low_impact),
+        ("sab_safety", sab_safety),
         ("sab_allow_internal_host", sab_allow_internal_host),
         ("bazarr_link", bazarr_link),
+        ("bazarr_defaults", bazarr_defaults),
     ):
         if not isinstance(val, bool):
             raise ValueError(f"{name} must be a boolean.")
@@ -184,14 +241,29 @@ def validate_preset_extras(
         raise ValueError(
             f"delay_minutes must be 0 (disabled) or between {MIN_DELAY_MINUTES} and {MAX_DELAY_MINUTES}."
         )
+    if isinstance(delay_bypass_cf_score, bool) or not isinstance(delay_bypass_cf_score, int):
+        raise ValueError("delay_bypass_cf_score must be an integer (0 to disable, or 1..100000).")
+    if delay_bypass_cf_score != 0:
+        if delay_minutes <= 0:
+            raise ValueError("delay_bypass_cf_score requires delay_minutes > 0.")
+        if not (MIN_DELAY_BYPASS_CF_SCORE <= delay_bypass_cf_score <= MAX_DELAY_BYPASS_CF_SCORE):
+            raise ValueError(
+                f"delay_bypass_cf_score must be 0 (disabled) or between {MIN_DELAY_BYPASS_CF_SCORE} and {MAX_DELAY_BYPASS_CF_SCORE}."
+            )
     return {
         "jellyfin_id_naming": jellyfin_id_naming,
         "delay_minutes": delay_minutes,
+        "delay_bypass_cf_score": delay_bypass_cf_score,
         "arr_auto_unmonitor": arr_auto_unmonitor,
         "arr_delete_empty_folders": arr_delete_empty_folders,
+        "arr_remove_completed": arr_remove_completed,
+        "arr_remove_failed": arr_remove_failed,
+        "prowlarr_anime_categories": prowlarr_anime_categories,
         "sab_low_impact": sab_low_impact,
+        "sab_safety": sab_safety,
         "sab_allow_internal_host": sab_allow_internal_host,
         "bazarr_link": bazarr_link,
+        "bazarr_defaults": bazarr_defaults,
     }
 
 
@@ -279,6 +351,7 @@ def plan_and_apply_arr_presets(
     include_conservative: bool = True,
     jellyfin_id_naming: bool = False,
     delay_minutes: int = 0,
+    delay_bypass_cf_score: int = 0,
     arr_auto_unmonitor: bool = False,
     arr_delete_empty_folders: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
@@ -471,18 +544,54 @@ def plan_and_apply_arr_presets(
                 _rec("delay_profile", "skipped_customized", "ambiguous or missing default delay profile")
             else:
                 dp = default_dps[0]
-                if dp.get("usenetDelay") == delay_minutes and dp.get("bypassIfHighestQuality") is False:
-                    _rec("delay_profile", "exists", f"usenetDelay={delay_minutes}m")
-                elif dp.get("enableUsenet") is not True or dp.get("usenetDelay") != 0 or dp.get("bypassIfHighestQuality") is not True:
+                want_bypass = delay_bypass_cf_score > 0
+                base_matches = dp.get("usenetDelay") == delay_minutes and dp.get("bypassIfHighestQuality") is False
+                bypass_matches = (not want_bypass) or (
+                    dp.get("bypassIfAboveCustomFormatScore") is True
+                    and dp.get("minimumCustomFormatScore") == delay_bypass_cf_score
+                )
+                fresh_upstream = (
+                    dp.get("enableUsenet") is True
+                    and dp.get("usenetDelay") == 0
+                    and dp.get("bypassIfHighestQuality") is True
+                    and ((not want_bypass) or (
+                        dp.get("bypassIfAboveCustomFormatScore") is False
+                        and dp.get("minimumCustomFormatScore") == 0
+                    ))
+                )
+                preset_upgrade_for_bypass = (
+                    want_bypass
+                    and dp.get("enableUsenet") is True
+                    and base_matches
+                    and dp.get("bypassIfAboveCustomFormatScore") is False
+                    and dp.get("minimumCustomFormatScore") == 0
+                )
+                if base_matches and bypass_matches:
+                    d_note = f"usenetDelay={delay_minutes}m"
+                    if want_bypass:
+                        d_note += f", bypassCF>={delay_bypass_cf_score}"
+                    _rec("delay_profile", "exists", d_note)
+                elif not (fresh_upstream or preset_upgrade_for_bypass):
                     _rec("delay_profile", "skipped_customized", "existing delay profile preserved")
                 else:
-                    prev_dp = {
+                    prev_dp: dict[str, Any] = {
                         "usenetDelay": dp.get("usenetDelay"),
                         "bypassIfHighestQuality": dp.get("bypassIfHighestQuality"),
                     }
                     updated_dp = dict(dp)
                     updated_dp["usenetDelay"] = delay_minutes
                     updated_dp["bypassIfHighestQuality"] = False
+                    expected_dp: dict[str, Any] = {
+                        "usenetDelay": delay_minutes,
+                        "bypassIfHighestQuality": False,
+                    }
+                    if want_bypass:
+                        prev_dp["bypassIfAboveCustomFormatScore"] = dp.get("bypassIfAboveCustomFormatScore")
+                        prev_dp["minimumCustomFormatScore"] = dp.get("minimumCustomFormatScore")
+                        updated_dp["bypassIfAboveCustomFormatScore"] = True
+                        updated_dp["minimumCustomFormatScore"] = delay_bypass_cf_score
+                        expected_dp["bypassIfAboveCustomFormatScore"] = True
+                        expected_dp["minimumCustomFormatScore"] = delay_bypass_cf_score
                     # Intentionally preserves enableTorrent, torrentDelay, preferredProtocol, tags, order verbatim!
                     pending_puts.append(
                         (
@@ -490,7 +599,7 @@ def plan_and_apply_arr_presets(
                             "/api/v3/delayprofile",
                             prev_dp,
                             updated_dp,
-                            {"usenetDelay": delay_minutes, "bypassIfHighestQuality": False},
+                            expected_dp,
                         )
                     )
 
@@ -499,7 +608,15 @@ def plan_and_apply_arr_presets(
 
     if not apply:
         for target_name, _ep, _prev, _upd, expected in pending_puts:
-            detail = f"usenetDelay={expected['usenetDelay']}m (torrent setting preserved)" if target_name == "delay_profile" else ""
+            if target_name == "delay_profile":
+                cf_note = (
+                    f", bypassCF>={expected['minimumCustomFormatScore']}"
+                    if "minimumCustomFormatScore" in expected
+                    else ""
+                )
+                detail = f"usenetDelay={expected['usenetDelay']}m{cf_note} (torrent setting preserved)"
+            else:
+                detail = ""
             _rec(target_name, "planned", detail)
         return actions, errors, backup_sections
 
@@ -579,6 +696,7 @@ def plan_and_apply_sabnzbd_presets(
     backup_file: Path | None,
     include_conservative: bool = True,
     sab_low_impact: bool = False,
+    sab_safety: bool = False,
     sab_allow_internal_host: bool = False,
     sab_internal_host: str = "sabnzbd",
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
@@ -599,7 +717,7 @@ def plan_and_apply_sabnzbd_presets(
         actions.append(entry)
 
     want_whitelist = include_conservative or sab_allow_internal_host
-    if not (include_conservative or sab_low_impact or want_whitelist):
+    if not (include_conservative or sab_low_impact or sab_safety or want_whitelist):
         return actions, errors, backup_sections
 
     clean_wl_host = str(sab_internal_host or "").strip().lower()
@@ -651,6 +769,8 @@ def plan_and_apply_sabnzbd_presets(
         targets.update(SAB_MISC_DEFAULTS_AND_TARGETS)
     if sab_low_impact:
         targets.update(SAB_LOW_IMPACT_DEFAULTS_AND_TARGETS)
+    if sab_safety:
+        targets.update(SAB_SAFETY_DEFAULTS_AND_TARGETS)
 
     pending_misc: dict[str, tuple[Any, str]] = {}
     customized: list[str] = []
@@ -795,6 +915,169 @@ def plan_and_apply_sabnzbd_presets(
             _rec(f"category.{cat}", "error", msg)
         else:
             _rec(f"category.{cat}", "created")
+
+    return actions, errors, backup_sections
+
+
+def plan_and_apply_bazarr_defaults(
+    *,
+    base_url: str,
+    api_key: str,
+    apply: bool,
+    client: HttpClient,
+    timeout: float,
+    backup_file: Path | None,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Inspect and optionally apply safe provider-free general defaults for Bazarr (1.x).
+
+    Strictly zero subtitle providers, language profiles, or auth settings touched.
+    Never overwrites user-customized values; saves atomic 0600 backup before POST
+    and verifies persisted values via GET readback.
+    """
+    actions: list[dict[str, Any]] = []
+    errors: list[str] = []
+    backup_sections: dict[str, Any] = {}
+    base = base_url.rstrip("/")
+    headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+
+    def _rec(target: str, status: str, detail: str = "") -> None:
+        entry: dict[str, Any] = {"service": "bazarr", "kind": "preset", "target": target, "status": status}
+        entry["detail"] = sanitize_text(detail) if detail else ""
+        actions.append(entry)
+
+    st_v, status_obj, err_v = client.request(
+        "GET",
+        f"{base}/api/system/status",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    data_obj = status_obj.get("data") if isinstance(status_obj, dict) else None
+    if err_v is not None or st_v != 200 or not isinstance(data_obj, dict):
+        msg = sanitize_text(err_v or f"HTTP {st_v}")
+        errors.append(f"bazarr: failed reading system/status ({msg})")
+        _rec("version_check", "error", msg)
+        return actions, errors, backup_sections
+
+    raw_ver = str(data_obj.get("bazarr_version") or "").strip()
+    if _parse_major_version(raw_ver) != SUPPORTED_BAZARR_MAJOR:
+        _rec("version_check", "skipped_unsupported_version", f"expected major {SUPPORTED_BAZARR_MAJOR}.x, found {raw_ver or 'unknown'}")
+        return actions, errors, backup_sections
+
+    st_s, settings_obj, err_s = client.request(
+        "GET",
+        f"{base}/api/system/settings",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    general = settings_obj.get("general") if (err_s is None and st_s == 200 and isinstance(settings_obj, dict)) else None
+    if not isinstance(general, dict):
+        msg = sanitize_text((err_s or f"HTTP {st_s}") if (err_s or st_s != 200) else "unexpected system/settings response")
+        errors.append(f"bazarr: failed reading system/settings ({msg})")
+        _rec("general_defaults", "error", msg)
+        return actions, errors, backup_sections
+
+    pending_form: dict[str, str] = {}
+    pending_expected: dict[str, Any] = {}
+    prev_fields: dict[str, Any] = {}
+    customized: list[str] = []
+
+    for key, (def_val, target_val) in BAZARR_SAFE_GENERAL_DEFAULTS.items():
+        if key not in general:
+            customized.append(f"{key}(missing)")
+            continue
+        cur = general.get(key)
+        if cur == target_val and type(cur) is type(target_val):
+            continue
+        if cur == def_val and type(cur) is type(def_val):
+            prev_fields[key] = cur
+            pending_expected[key] = target_val
+            pending_form[f"settings-general-{key}"] = (
+                ("true" if target_val else "false") if isinstance(target_val, bool) else str(target_val)
+            )
+        else:
+            customized.append(key)
+
+    if not pending_expected:
+        if customized:
+            _rec("general_defaults", "skipped_customized", f"preserved: {', '.join(sorted(customized))}")
+        else:
+            _rec("general_defaults", "exists", "0 subtitle providers")
+        return actions, errors, backup_sections
+
+    if not apply:
+        detail = f"keys={','.join(sorted(pending_expected))} (0 subtitle providers)"
+        if customized:
+            detail += f"; preserved: {', '.join(sorted(customized))}"
+        _rec("general_defaults", "planned", detail)
+        return actions, errors, backup_sections
+
+    backup_sections["general"] = prev_fields
+    if backup_file is not None:
+        try:
+            _save_backup_snapshot(
+                backup_file,
+                {
+                    "timestamp": int(time.time()),
+                    "service": "bazarr",
+                    "version": raw_ver,
+                    "previous": backup_sections,
+                },
+            )
+        except (OSError, ValueError) as exc:
+            msg = f"preset backup failed ({sanitize_text(type(exc).__name__)}); refusing mutations"
+            errors.append(f"bazarr: {msg}")
+            _rec("general_defaults", "error", msg)
+            return actions, errors, {}
+
+    st_p, _body_p, err_p = client.request(
+        "POST",
+        f"{base}/api/system/settings",
+        headers=headers,
+        form_data=pending_form,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    if err_p is not None or st_p is None or not (200 <= st_p < 300):
+        msg = sanitize_text(err_p or f"HTTP {st_p}")
+        errors.append(f"bazarr: failed updating general defaults ({msg})")
+        _rec("general_defaults", "error", msg)
+        return actions, errors, backup_sections
+
+    st_rb, rb_obj, err_rb = client.request(
+        "GET",
+        f"{base}/api/system/settings",
+        headers=headers,
+        timeout=timeout,
+        service="bazarr",
+        max_retries=0,
+        allow_redirects=False,
+        disable_proxy=True,
+    )
+    rb_gen = rb_obj.get("general") if (err_rb is None and st_rb == 200 and isinstance(rb_obj, dict)) else None
+    if not isinstance(rb_gen, dict):
+        msg = f"readback failed ({sanitize_text(err_rb or f'HTTP {st_rb}')})"
+        errors.append(f"bazarr: {msg}")
+        _rec("general_defaults", "error", msg)
+        return actions, errors, backup_sections
+
+    bad_keys = sorted(k for k, v in pending_expected.items() if rb_gen.get(k) != v or type(rb_gen.get(k)) is not type(v))
+    if bad_keys:
+        msg = f"readback mismatch on {', '.join(bad_keys)}"
+        errors.append(f"bazarr: {msg}")
+        _rec("general_defaults", "error", msg)
+    else:
+        _rec("general_defaults", "updated", f"keys={','.join(sorted(pending_expected))} (0 subtitle providers)")
 
     return actions, errors, backup_sections
 

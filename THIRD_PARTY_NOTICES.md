@@ -24,7 +24,7 @@ The following external projects are referenced solely by name/image tag in `dock
 | Tailscale | `tailscale/tailscale` | https://tailscale.com/kb/ |
 | Caddy | `caddy` | https://caddyserver.com/docs/ |
 | code-server (LinuxServer) | `lscr.io/linuxserver/code-server` | https://coder.com/docs/code-server |
-| Python Alpine | `python:3.12-alpine` | https://hub.docker.com/_/python |
+| Python Alpine | `python:3.12.16-alpine` (OCI index digest pinned) | https://hub.docker.com/_/python |
 
 Optional locally installed CLI tools (not bundled): Docker / Docker Compose, `ffmpeg`/`ffprobe`, `rclone`.
 Exact upstream license texts are not embedded here and are explicitly **not assumed**.

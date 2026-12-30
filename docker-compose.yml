@@ -770,7 +770,8 @@ services:
       socket-proxy:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "diun", "--version"]
+      # Built-in gRPC + scheduler liveness check (zero registry requests; replaces binary-only `diun --version`).
+      test: ["CMD", "diun", "healthcheck"]
       interval: 60s
       timeout: 10s
       retries: 3

@@ -361,10 +361,10 @@ jobs:
           docker rm -f bp-ah-labeled bp-ah-unlabeled >/dev/null 2>&1 || true
           docker run -d --name bp-ah-labeled --network none --label autoheal=true \
             --health-cmd "exit 1" --health-interval 2s --health-retries 1 --health-start-period 0s \
-            python:3.12-alpine sleep 120
+            python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc sleep 120
           docker run -d --name bp-ah-unlabeled --network none \
             --health-cmd "exit 1" --health-interval 2s --health-retries 1 --health-start-period 0s \
-            python:3.12-alpine sleep 120
+            python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc sleep 120
           T0_LBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-labeled)"
           T0_UNLBL="$(docker inspect -f '{{.State.StartedAt}}' bp-ah-unlabeled)"
           OK=0
@@ -402,7 +402,7 @@ jobs:
           ' "$STATUS_OUT"
 
           # Verify socket-proxy allows GET /_ping and blocks mutating POST /containers/create inside socket-proxy-net
-          docker run --rm --network socket-proxy-net python:3.12-alpine python -c '
+          docker run --rm --network socket-proxy-net python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc python -c '
           import urllib.error, urllib.request
           body = urllib.request.urlopen("http://socket-proxy:2375/_ping", timeout=5).read().decode()
           assert body.strip() == "OK", body

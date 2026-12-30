@@ -76,7 +76,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()
 PY
 cat > "${ISO}/build/Dockerfile" <<'DOCKER'
-FROM python:3.12-alpine
+FROM python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 ARG APP_VER=1.0.0
 ARG HEALTH_CODE=200
 ENV APP_VER=${APP_VER} HEALTH_CODE=${HEALTH_CODE}

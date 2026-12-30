@@ -377,6 +377,33 @@ class ComposeAndEnvTests(unittest.TestCase):
             set(upd_cfg["services"]["diun"].get("networks", {}).keys()),
             {"default", "socket-proxy-net"},
         )
+        # diun must use built-in gRPC/scheduler liveness healthcheck (not binary-only `diun --version`)
+        self.assertEqual(
+            upd_cfg["services"]["diun"].get("healthcheck", {}).get("test"),
+            ["CMD", "diun", "healthcheck"],
+        )
+
+    def test_python_alpine_pinned_with_multiarch_digest(self) -> None:
+        import re
+
+        pin_re = re.compile(r"python:3\.12\.[0-9]+-alpine@sha256:[0-9a-f]{64}")
+        dockerfile = (REPO_ROOT / "compose" / "media-sync.Dockerfile").read_text(encoding="utf-8")
+        thermal = (REPO_ROOT / "compose" / "thermal-linux-example.yml").read_text(encoding="utf-8")
+        env_example = _parse_env_example(REPO_ROOT / ".env.example")
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        m_df = pin_re.search(dockerfile)
+        m_th = pin_re.search(thermal)
+        m_ci = pin_re.search(ci_yml)
+        self.assertIsNotNone(m_df, "compose/media-sync.Dockerfile must pin python:3.12.<PATCH>-alpine@sha256:<64hex>")
+        self.assertIsNotNone(m_th, "compose/thermal-linux-example.yml must pin PYTHON_ALPINE_IMAGE default")
+        self.assertIsNotNone(m_ci, "ci.yml --manifest-dual must check pinned python:3.12.<PATCH>-alpine@sha256:<64hex>")
+        expected_pin = m_df.group(0)
+        self.assertEqual(m_th.group(0), expected_pin)
+        self.assertEqual(m_ci.group(0), expected_pin)
+        self.assertEqual(env_example["PYTHON_ALPINE_IMAGE"], expected_pin)
+        for name, txt in (("media-sync.Dockerfile", dockerfile), ("thermal-linux-example.yml", thermal), ("ci.yml", ci_yml)):
+            self.assertNotIn("python:3.12-alpine", txt, f"Floating python:3.12-alpine found in {name}")
 
 
 if __name__ == "__main__":

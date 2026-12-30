@@ -35,7 +35,7 @@ jobs:
       - name: Install CI test dependencies (Pillow + ffmpeg/ffprobe + Noto fonts)
         # Isolated CI test environment only; runtime stays Python stdlib-only unless opt-in.
         # Note on open advisory GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 (medium, ImageMath, unused here):
-        # no patched release (13.1.0) is published on PyPI yet (latest is 13.0.0); synthetic test images only.
+        # re-verified 2026-12-30: no patched release is published on PyPI yet (latest is 13.0.0); synthetic test images only.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-noto-core
@@ -281,4 +281,4 @@ jobs:
       - name: Isolated real-container update_stack.py E2E (dry-run, healthy update, health-failure rollback)
         run: |
           ./tests/update_stack_e2e.sh
-          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images registry:2 --manifest-dual python:3.12-alpine
+          ./scripts/verify_ci_arch.sh --expected-arch "${{ matrix.arch }}" --images registry:2 --manifest-dual python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc

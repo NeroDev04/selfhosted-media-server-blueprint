@@ -6,7 +6,7 @@
 # .env) to install optional pinned Pillow + Noto fonts for modern composite
 # cinema-hero PNG banners (classic/text-only mode stays pure stdlib).
 
-FROM python:3.12-alpine
+FROM python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 
 ARG INSTALL_FFMPEG=false
 ARG INSTALL_BANNERS=false

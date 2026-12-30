@@ -32,20 +32,20 @@ if [ -n "$EXCLUDE_PATTERN" ]; then
 fi
 
 json_escape() {
+    # Character-by-character POSIX awk escaping works identically on GNU awk,
+    # mawk, and Alpine BusyBox awk (where gsub(/\\/, "\\\\") drops a backslash).
     printf '%s' "$1" | awk '
         BEGIN { ORS="" }
         {
-            line = $0
-            gsub(/\\/, "\\\\", line)
-            gsub(/"/, "\\\"", line)
-            gsub(/\t/, "\\t", line)
-            gsub(/\r/, "\\r", line)
-            # Strip remaining ASCII control chars (0x01-0x1f)
             out = ""
-            n = length(line)
+            n = length($0)
             for (i = 1; i <= n; i++) {
-                c = substr(line, i, 1)
-                if (c >= " " || c == "\\" || c == "\"") out = out c
+                c = substr($0, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\"") out = out "\\\""
+                else if (c == "\t") out = out "\\t"
+                else if (c == "\r") out = out "\\r"
+                else if (c >= " ") out = out c
             }
             if (NR > 1) printf "\\n"
             printf "%s", out

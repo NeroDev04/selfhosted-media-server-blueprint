@@ -758,6 +758,52 @@ class BootstrapStackTests(unittest.TestCase):
             de_mt = bootstrap_stack._localize_note(bootstrap_stack._msg("maintainerr_manual", "en"), "de")
             self.assertIn("SERVICE_SETUP.de.md", de_mt)
 
+    def test_localize_note_config_dir_outside_root_linear_and_edge_cases(self) -> None:
+        import time
+
+        # Legitimate EN passthrough stays untouched
+        en_msg = "CONFIG_DIR /srv/other/config is outside authorized root /srv/media; key discovery refused."
+        self.assertEqual(bootstrap_stack._localize_note(en_msg, "en"), en_msg)
+
+        # Legitimate DE translation (including spaces and unicode paths)
+        de_msg = bootstrap_stack._localize_note(
+            "CONFIG_DIR /mnt/daten ordner/bücher is outside authorized root /mnt/sicher/root; key discovery refused.",
+            "de",
+        )
+        self.assertEqual(
+            de_msg,
+            "CONFIG_DIR /mnt/daten ordner/bücher liegt außerhalb des autorisierten Root-Verzeichnisses "
+            "/mnt/sicher/root; Key-Discovery verweigert.",
+        )
+
+        # Repeated separator matches last occurrence (same greedy semantics as original regex)
+        dup_msg = "CONFIG_DIR /a is outside authorized root /b is outside authorized root /c; key discovery refused."
+        self.assertEqual(
+            bootstrap_stack._localize_note(dup_msg, "de"),
+            "CONFIG_DIR /a is outside authorized root /b liegt außerhalb des autorisierten Root-Verzeichnisses "
+            "/c; Key-Discovery verweigert.",
+        )
+
+        # Empty sides stay untouched (no false rewrite)
+        for edge in (
+            "CONFIG_DIR  is outside authorized root /srv/root; key discovery refused.",
+            "CONFIG_DIR /srv/cfg is outside authorized root ; key discovery refused.",
+            "CONFIG_DIR /srv/cfg is outside authorized root /srv/root",
+        ):
+            self.assertEqual(bootstrap_stack._localize_note(edge, "de"), edge)
+
+        # Adversarial polynomial-ReDoS input (CodeQL #17) finishes strictly in linear time
+        adv_no_suffix = "CONFIG_DIR " + "a is outside authorized root " * 5000 + "a"
+        t0 = time.monotonic()
+        self.assertEqual(bootstrap_stack._localize_note(adv_no_suffix, "de"), adv_no_suffix)
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        adv_with_suffix = adv_no_suffix + "; key discovery refused."
+        t1 = time.monotonic()
+        adv_de = bootstrap_stack._localize_note(adv_with_suffix, "de")
+        self.assertLess(time.monotonic() - t1, 0.2)
+        self.assertIn("liegt außerhalb des autorisierten Root-Verzeichnisses a; Key-Discovery verweigert.", adv_de)
+
 
 if __name__ == "__main__":
     unittest.main()

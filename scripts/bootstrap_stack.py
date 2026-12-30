@@ -2066,11 +2066,20 @@ def _localize_note(text: str, lang: str) -> str:
     )
     out = re.sub(r"^refused symlink: (.+)$", r"Symlink verweigert: \1", out)
     out = re.sub(r"^not a directory: (.+)$", r"kein Verzeichnis: \1", out)
-    out = re.sub(
-        r"^CONFIG_DIR (.+) is outside authorized root (.+); key discovery refused\.$",
-        r"CONFIG_DIR \1 liegt außerhalb des autorisierten Root-Verzeichnisses \2; Key-Discovery verweigert.",
-        out,
-    )
+    # Linear O(n) parse avoids polynomial backtracking (CodeQL py/polynomial-redos #17).
+    cfg_prefix = "CONFIG_DIR "
+    cfg_sep = " is outside authorized root "
+    cfg_suffix = "; key discovery refused."
+    if out.startswith(cfg_prefix) and out.endswith(cfg_suffix):
+        cfg_body = out[len(cfg_prefix) : -len(cfg_suffix)]
+        sep_idx = cfg_body.rfind(cfg_sep)
+        if sep_idx > 0 and (sep_idx + len(cfg_sep)) < len(cfg_body):
+            cfg_val = cfg_body[:sep_idx]
+            root_val = cfg_body[sep_idx + len(cfg_sep) :]
+            out = (
+                f"CONFIG_DIR {cfg_val} liegt außerhalb des autorisierten Root-Verzeichnisses "
+                f"{root_val}; Key-Discovery verweigert."
+            )
     out = re.sub(
         r"^Key discovery requested, but no CONFIG_DIR was provided\.$",
         r"Key-Discovery angefordert, aber kein CONFIG_DIR angegeben.",

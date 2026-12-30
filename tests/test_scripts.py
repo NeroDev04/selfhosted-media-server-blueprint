@@ -63,7 +63,7 @@ class ShellAndThermalTests(unittest.TestCase):
 
             env_add = {
                 **base,
-                "DIUN_ENTRY_IMAGE": 'example.invalid/app:1.2"quote\\slash',
+                "DIUN_ENTRY_IMAGE": 'example.invalid/app:1.2"quote\\slash\tamp&\x07line1\nline2',
                 "DIUN_ENTRY_DIGEST": "sha256:abc",
                 "DIUN_ENTRY_STATUS": "update",
             }
@@ -72,7 +72,8 @@ class ShellAndThermalTests(unittest.TestCase):
             lines = out.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             parsed = json.loads(lines[0])
-            self.assertEqual(parsed["image"], 'example.invalid/app:1.2"quote\\slash')
+            self.assertEqual(parsed["image"], 'example.invalid/app:1.2"quote\\slash\tamp&line1\nline2')
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
 
     def test_docker_maintenance_defaults_to_dry_run_skip(self) -> None:
         script = SCRIPTS / "docker_maintenance.sh"

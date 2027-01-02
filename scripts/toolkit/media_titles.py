@@ -128,15 +128,17 @@ def season_episode_from_text(text: Optional[str]) -> Optional[tuple[int, int]]:
 
 
 def is_multi_episode_text(text: Optional[str]) -> bool:
-    """Return True for filenames/titles mentioning multiple episode numbers (e.g. S01E01E02, S01E01-E02, S01E01-02)."""
+    """Return True for filenames/titles mentioning multiple distinct episodes (e.g. S01E01E02, S01E01-E02, S01E01-02, S01E01.S02E01)."""
     if not text:
         return False
-    m = RE_MULTI_EPISODE.search(str(text))
-    if not m:
-        return False
-    first = int(m.group(2))
-    second_raw = m.group(3) or m.group(4)
-    return second_raw is not None and int(second_raw) != first
+    raw = str(text)
+    for m in RE_MULTI_EPISODE.finditer(raw):
+        first = int(m.group(2))
+        second_raw = m.group(3) or m.group(4)
+        if second_raw is not None and int(second_raw) != first:
+            return True
+    distinct_se = {(int(s), int(e)) for s, e in RE_SEASON_EPISODE.findall(raw)}
+    return len(distinct_se) > 1
 
 
 def filename_mentions_season(filename: str, season: int) -> bool:

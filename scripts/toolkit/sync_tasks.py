@@ -3257,17 +3257,42 @@ def run_force_import_task(
         rec_movie_id = _safe_int_id(rec.get("movieId") or (rec.get("movie") or {}).get("id")) if app_name == "radarr" else None
         rec_series_id = _safe_int_id(rec.get("seriesId") or (rec.get("series") or {}).get("id")) if app_name == "sonarr" else None
         parsed_title_se = season_episode_from_text(title) if app_name == "sonarr" else None
+        title_is_multi = is_multi_episode_text(title) if app_name == "sonarr" else False
         rec_ep_obj = rec.get("episode") if isinstance(rec.get("episode"), dict) else {}
+        rec_ep_id: Optional[int] = None
+        rec_ep_se: Optional[tuple[int, int]] = None
         target_season: Optional[int] = None
         target_episode: Optional[int] = None
         if app_name == "sonarr":
-            if parsed_title_se is not None and not is_multi_episode_text(title):
+            raw_rec_ep_id = rec.get("episodeId")
+            raw_obj_ep_id = rec_ep_obj.get("id")
+            if raw_rec_ep_id is not None and (isinstance(raw_rec_ep_id, float) or _safe_int_id(raw_rec_ep_id) is None):
+                continue
+            if raw_obj_ep_id is not None and (isinstance(raw_obj_ep_id, float) or _safe_int_id(raw_obj_ep_id) is None):
+                continue
+            eid_top = _safe_int_id(raw_rec_ep_id)
+            eid_obj = _safe_int_id(raw_obj_ep_id)
+            if eid_top is not None and eid_obj is not None and eid_top != eid_obj:
+                continue
+            rec_ep_id = eid_top if eid_top is not None else eid_obj
+
+            rs = rec_ep_obj.get("seasonNumber")
+            re_num = rec_ep_obj.get("episodeNumber")
+            if (rs is not None and (isinstance(rs, bool) or not isinstance(rs, int) or rs < 0)) or (
+                re_num is not None and (isinstance(re_num, bool) or not isinstance(re_num, int) or re_num < 0)
+            ):
+                continue
+            if rs is not None and re_num is not None:
+                rec_ep_se = (rs, re_num)
+
+            if title_is_multi and (rec_ep_id is not None or rec_ep_se is not None):
+                continue
+            if parsed_title_se is not None and not title_is_multi and rec_ep_se is not None and parsed_title_se != rec_ep_se:
+                continue
+            if rec_ep_se is not None:
+                target_season, target_episode = rec_ep_se
+            elif parsed_title_se is not None and not title_is_multi:
                 target_season, target_episode = parsed_title_se
-            else:
-                rs = rec_ep_obj.get("seasonNumber")
-                re_num = rec_ep_obj.get("episodeNumber")
-                if isinstance(rs, int) and not isinstance(rs, bool) and isinstance(re_num, int) and not isinstance(re_num, bool):
-                    target_season, target_episode = rs, re_num
 
         cands = client.manual_import_candidates(out_raw)
         if cands is None:
@@ -3374,6 +3399,7 @@ def run_force_import_task(
                 continue
             real_eps: Optional[list[dict[str, Any]]] = None
             valid_ep_ids: Optional[set[int]] = None
+            ep_by_id: dict[int, dict[str, Any]] = {}
             if hasattr(client, "episodes"):
                 real_eps = client.episodes(eff_sid)
                 if real_eps is None:
@@ -3381,78 +3407,146 @@ def run_force_import_task(
                     result["ok"] = False
                     continue
                 if isinstance(real_eps, list):
-                    valid_ep_ids = {
-                        eid for e in real_eps
-                        if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
-                    }
+                    valid_ep_ids = set()
+                    for e in real_eps:
+                        if isinstance(e, dict) and not isinstance(e.get("id"), float) and (eid := _safe_int_id(e.get("id"))) is not None:
+                            valid_ep_ids.add(eid)
+                            ep_by_id[eid] = e
+
+            def _ep_obj_se(ep_obj: dict[str, Any]) -> Optional[tuple[int, int]]:
+                s_val = ep_obj.get("seasonNumber")
+                e_val = ep_obj.get("episodeNumber")
+                if (
+                    isinstance(s_val, int)
+                    and not isinstance(s_val, bool)
+                    and s_val >= 0
+                    and isinstance(e_val, int)
+                    and not isinstance(e_val, bool)
+                    and e_val >= 0
+                ):
+                    return (s_val, e_val)
+                return None
+
             target_ep_lookup: Optional[int] = None
+            if rec_ep_id is not None:
+                if valid_ep_ids is not None and rec_ep_id not in valid_ep_ids:
+                    continue
+                ep_rec = ep_by_id.get(rec_ep_id)
+                id_se = _ep_obj_se(ep_rec) if ep_rec is not None else None
+                if id_se is not None:
+                    if rec_ep_se is not None and id_se != rec_ep_se:
+                        continue
+                    if parsed_title_se is not None and not title_is_multi and id_se != parsed_title_se:
+                        continue
+                    if target_season is None or target_episode is None:
+                        target_season, target_episode = id_se
+                target_ep_lookup = rec_ep_id
             if target_season is not None and target_episode is not None and isinstance(real_eps, list):
-                target_ep_lookup = next(
-                    (
-                        eid for e in real_eps
-                        if isinstance(e, dict)
-                        and e.get("seasonNumber") == target_season
-                        and e.get("episodeNumber") == target_episode
-                        and (eid := _safe_int_id(e.get("id"))) is not None
-                    ),
-                    None,
-                )
+                matching_ids = [
+                    eid for e in real_eps
+                    if isinstance(e, dict)
+                    and _ep_obj_se(e) == (target_season, target_episode)
+                    and not isinstance(e.get("id"), float)
+                    and (eid := _safe_int_id(e.get("id"))) is not None
+                ]
+                if len(matching_ids) > 1:
+                    continue
+                if len(matching_ids) == 1:
+                    if rec_ep_id is not None and matching_ids[0] != rec_ep_id:
+                        continue
+                    target_ep_lookup = matching_ids[0]
 
             def _resolve_tv_ep_ids(c: dict[str, Any]) -> list[int]:
-                raw_c_eps = [
-                    eid for e in (c.get("episodes") or [])
-                    if isinstance(e, dict) and (eid := _safe_int_id(e.get("id"))) is not None
-                ]
-                if raw_c_eps:
-                    # Explicit candidate episode IDs must match real Sonarr IDs; never override bogus IDs by filename.
-                    if valid_ep_ids is not None:
-                        return [eid for eid in raw_c_eps if eid in valid_ep_ids]
-                    return raw_c_eps
+                raw_entries = c.get("episodes")
+                if raw_entries is not None and raw_entries != []:
+                    if not isinstance(raw_entries, list):
+                        return []
+                    raw_c_eps: list[int] = []
+                    for e in raw_entries:
+                        if not isinstance(e, dict):
+                            return []
+                        raw_eid = e.get("id")
+                        if isinstance(raw_eid, float):
+                            return []
+                        eid = _safe_int_id(raw_eid)
+                        if eid is None:
+                            return []
+                        raw_c_eps.append(eid)
+                    unique_c_eps = list(dict.fromkeys(raw_c_eps))
+                    # Explicit candidate episode IDs must all match real Sonarr IDs; never drop bad IDs or override by filename.
+                    if valid_ep_ids is not None and any(eid not in valid_ep_ids for eid in unique_c_eps):
+                        return []
+                    return unique_c_eps
                 cp_str = str(c["path"])
                 if is_multi_episode_text(cp_str):
                     return []
                 se = season_episode_from_text(cp_str)
                 if se is not None and isinstance(real_eps, list):
-                    found_id = next(
-                        (
-                            eid for e in real_eps
-                            if isinstance(e, dict)
-                            and e.get("seasonNumber") == se[0]
-                            and e.get("episodeNumber") == se[1]
-                            and (eid := _safe_int_id(e.get("id"))) is not None
-                        ),
-                        None,
-                    )
-                    if found_id is not None:
-                        return [found_id]
+                    found_ids = [
+                        eid for e in real_eps
+                        if isinstance(e, dict)
+                        and _ep_obj_se(e) == se
+                        and not isinstance(e.get("id"), float)
+                        and (eid := _safe_int_id(e.get("id"))) is not None
+                    ]
+                    if len(found_ids) == 1:
+                        return found_ids
                 return []
 
-            if target_season is not None and target_episode is not None:
+            if (target_season is not None and target_episode is not None) or target_ep_lookup is not None:
                 matched_cands: list[tuple[dict[str, Any], list[int]]] = []
                 for c in valid_files:
                     cp_str = str(c["path"])
+                    if is_multi_episode_text(cp_str):
+                        continue
                     c_ep_ids = _resolve_tv_ep_ids(c)
-                    se_match = (not is_multi_episode_text(cp_str)) and (season_episode_from_text(cp_str) == (target_season, target_episode))
-                    id_match = target_ep_lookup is not None and target_ep_lookup in c_ep_ids
-                    if (se_match or id_match) and c_ep_ids:
-                        if id_match and len(c_ep_ids) > 1 and target_ep_lookup is not None and not is_multi_episode_text(cp_str):
-                            c_ep_ids = [target_ep_lookup]
-                        matched_cands.append((c, c_ep_ids))
+                    # Fail closed on missing or multi-episode candidate IDs; never narrow conflicting IDs to a single guess.
+                    if len(c_ep_ids) != 1:
+                        continue
+                    cid = c_ep_ids[0]
+                    cand_se = season_episode_from_text(cp_str)
+                    if cand_se is not None and target_season is not None and target_episode is not None and cand_se != (target_season, target_episode):
+                        continue
+                    if target_ep_lookup is not None and cid != target_ep_lookup:
+                        continue
+                    if cand_se is not None and cid in ep_by_id:
+                        id_se = _ep_obj_se(ep_by_id[cid])
+                        if id_se is not None and id_se != cand_se:
+                            continue
+                    if target_ep_lookup is None and cand_se is None:
+                        continue
+                    if target_ep_lookup is None and isinstance(real_eps, list):
+                        if cid not in ep_by_id or _ep_obj_se(ep_by_id[cid]) != (target_season, target_episode):
+                            continue
+                    matched_cands.append((c, [cid]))
                 if len(matched_cands) != 1:
                     continue
                 chosen_pairs = matched_cands
             else:
-                # Multi-file TV / season pack: every file must map unambiguously with zero episode overlap.
+                if title_is_multi and len(valid_files) == 1:
+                    continue
+                # Multi-file TV / season pack: every file must map unambiguously to one distinct episode with no marker conflict.
                 chosen_pairs = []
                 seen_ep_ids: set[int] = set()
                 ambiguous = False
                 for c in valid_files:
-                    c_ep_ids = _resolve_tv_ep_ids(c)
-                    if not c_ep_ids or any(eid in seen_ep_ids for eid in c_ep_ids):
+                    cp_str = str(c["path"])
+                    if is_multi_episode_text(cp_str):
                         ambiguous = True
                         break
-                    seen_ep_ids.update(c_ep_ids)
-                    chosen_pairs.append((c, c_ep_ids))
+                    c_ep_ids = _resolve_tv_ep_ids(c)
+                    if len(c_ep_ids) != 1 or c_ep_ids[0] in seen_ep_ids:
+                        ambiguous = True
+                        break
+                    cid = c_ep_ids[0]
+                    cand_se = season_episode_from_text(cp_str)
+                    if cand_se is not None and cid in ep_by_id:
+                        id_se = _ep_obj_se(ep_by_id[cid])
+                        if id_se is not None and id_se != cand_se:
+                            ambiguous = True
+                            break
+                    seen_ep_ids.add(cid)
+                    chosen_pairs.append((c, [cid]))
                 if ambiguous or not chosen_pairs:
                     continue
 

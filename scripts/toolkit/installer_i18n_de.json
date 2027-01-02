@@ -388,7 +388,7 @@
       "title": "Optionale Kino-Banner-Abhängigkeiten installieren",
       "description": "Build-Opt-in für gepinntes Pillow und Noto-Schriften aus requirements-banners.txt für moderne Discord-Banner-PNGs.",
       "prerequisites": ["media-sync-Image nach Änderung neu bauen (`docker compose --profile automation build media-sync`)."],
-      "impact": "Vergrößert das media-sync-Image und installiert pillow==13.0.0 (ImageMath ungenutzt; GHSA-rr9w-vmjp-9cg9 beobachten, bis ein Upstream-Patch vorliegt)."
+      "impact": "Vergrößert das media-sync-Image und installiert pillow==13.1.0 (ImageMath ungenutzt; enthält Upstream-Fix PR #10641 für GHSA-rr9w-vmjp-9cg9, Advisory-Metadaten noch ausstehend)."
     },
     "media_sync_live_cards_minimize_data": {
       "title": "Datenminimierung in Discord-Fortschrittskarten",

@@ -604,7 +604,7 @@
       "title": "Install Optional Cinema Banner Dependencies",
       "description": "Build-time opt-in adding pinned Pillow and Noto fonts from requirements-banners.txt for modern Discord banner PNGs.",
       "prerequisites": ["Rebuild media-sync image after changing (`docker compose --profile automation build media-sync`)."],
-      "impact": "Increases media-sync image size and installs pillow==13.0.0 (ImageMath unused; track GHSA-rr9w-vmjp-9cg9 until upstream patch ships).",
+      "impact": "Increases media-sync image size and installs pillow==13.1.0 (ImageMath unused; includes upstream PR #10641 fix for GHSA-rr9w-vmjp-9cg9, advisory metadata pending).",
       "default": false,
       "risk_level": "low",
       "requires_profiles": ["automation"]

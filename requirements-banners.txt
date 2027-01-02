@@ -2,5 +2,10 @@
 # (DISCORD_CARD_STYLE=modern with MEDIA_SYNC_INSTALL_BANNERS=true).
 # Classic/text-only mode and the rest of the Blueprint runtime remain 100% Python stdlib-only.
 # Verified native cp312 wheels on PyPI for both amd64 (x86_64) and arm64 (aarch64)
-# across manylinux_2_27/2_28 and musllinux_1_2.
-pillow==13.0.0
+# across manylinux_2_27/2_28 and musllinux_1_2 (uploaded 2027-01-02):
+# - pillow-13.1.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl sha256:0bbe68f2344519f47dcadbe0e607936d6c0ff17296520e9538a0846bb61df7c2
+# - pillow-13.1.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl sha256:d8565a7716ee05334fd2d7178fab3e58ebdcad9f2fa230c46c7552f4e3e5fd34
+# - pillow-13.1.0-cp312-cp312-musllinux_1_2_x86_64.whl sha256:6e0f0fa673f4c1c443e6d04635a78b02ec50b9ce4a800b77c51705a8eb94adb5
+# - pillow-13.1.0-cp312-cp312-musllinux_1_2_aarch64.whl sha256:fdb23415dd12bccc88e6cf5dd7d14e9eecbd5d73191fe18a62130f48d200023f
+# Fixes ImageMath I-mode division/modulo overflow by -1 (Pillow PR #10641, GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940).
+pillow==13.1.0

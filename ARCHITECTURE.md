@@ -63,7 +63,7 @@ scripts/
     notify.py                     Optional generic JSON / Discord webhook sender
     sync_config.py                SyncSettings + invariant validation
     sync_clients.py               Optional Jellyfin/Sonarr/Radarr/SAB/Seerr/Maintainerr clients
-    sync_banners.py               Opt-in composite cinema/storage/status PNG banner renderer (requires pillow==13.0.0)
+    sync_banners.py               Opt-in composite cinema/storage/status PNG banner renderer (requires pillow==13.1.0)
     sync_cards.py                 Neutral event/progress cards, Markdown, dedup tracker
     sync_first_import_scan.py     One-time post-first-import Jellyfin refresh initializer (dry-run respected)
     sync_live_cards.py            Opt-in live-edited Discord progress cards (429/404 safe, https-only)

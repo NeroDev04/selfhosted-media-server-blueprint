@@ -1166,18 +1166,17 @@ def run_auto_retention_task(
     if not confirmed:
         return res
 
+    m_ok_pre, _ = guard.verify_integrity()
+    if not m_ok_pre:
+        res.update({"ok": False, "blocked": True, "dry_run": True, "reason": "jit_guard_failed_before_delete"})
+        return res
     jit_ok, _ = guard.jit_write_probe()
     if not jit_ok:
         res.update({"ok": False, "blocked": True, "dry_run": True, "reason": "jit_write_probe_failed"})
         return res
 
     for cand in selected:
-        # Re-verify mount, JIT probe, and ALL protections immediately before each permanent deletion
-        m_ok_jit, _ = guard.verify_integrity()
-        j_ok_jit, _ = guard.jit_write_probe()
-        if not m_ok_jit or not j_ok_jit:
-            res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
-            break
+        # Re-verify ALL protections via HTTP first, then verify mount integrity and JIT probe immediately before journaling/deleting.
         jit_now_dt = now_dt if now_dt is not None else datetime.datetime.now(UTC)
         jit_now_ts = now_ts if now_ts > 0 else time.time()
         jit_active_terms = active_terms
@@ -1206,6 +1205,10 @@ def run_auto_retention_task(
             break
         if isinstance(_re_stats, dict):
             latest_stats = _re_stats
+        m_ok_jit, _ = guard.verify_integrity()
+        if not m_ok_jit:
+            res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
+            break
         live_match = next(
             (
                 x for x in re_cands
@@ -1221,6 +1224,11 @@ def run_auto_retention_task(
         if live_match is None:
             res["errors"].append(f"policy_drifted_before_delete:{cand['cand_key']}")
             continue
+
+        j_ok_jit, _ = guard.jit_write_probe()
+        if not j_ok_jit:
+            res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
+            break
 
         j_entry = {
             "timestamp": ts, "scope": "permanent_arr_delete", "stage": stage, "tier": live_match["tier"],
@@ -1238,11 +1246,26 @@ def run_auto_retention_task(
             res.update({"ok": False, "blocked": True, "reason": "journal_persist_failed"})
             break
 
+        m_ok_post_journal, _ = guard.verify_integrity()
+        if not m_ok_post_journal:
+            j_entry["status"] = "aborted_mount_guard"
+            res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
+            if persist_state_fn is not None:
+                persist_state_fn()
+            break
+
         deleted_ok = False
         if live_match["kind"] == "movie":
             deleted_ok = bool(radarr.delete_movie(live_match["id"], delete_files=True))
         elif live_match["kind"] == "season":
             if not sonarr.unmonitor_season(live_match["id"], int(live_match["season_number"])):
+                unmon_m_ok, _ = guard.verify_integrity()
+                if not unmon_m_ok:
+                    j_entry["status"] = "aborted_mount_guard"
+                    res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
+                    if persist_state_fn is not None:
+                        persist_state_fn()
+                    break
                 res["errors"].append(f"unmonitor_season_failed:{live_match['cand_key']}")
                 j_entry["status"] = "failed"
                 cooldowns[live_match["cand_key"]] = ts + settings.auto_retention_failed_cooldown_sec
@@ -1250,7 +1273,26 @@ def run_auto_retention_task(
                 if persist_state_fn is not None:
                     persist_state_fn()
                 continue
-            del_cnt = sum(1 for fid in live_match["episode_file_ids"] if sonarr.delete_episode_file(fid))
+            del_cnt = 0
+            mount_aborted = False
+            for fid in live_match["episode_file_ids"]:
+                ep_m_ok, _ = guard.verify_integrity()
+                if not ep_m_ok:
+                    mount_aborted = True
+                    break
+                if sonarr.delete_episode_file(fid):
+                    del_cnt += 1
+            if mount_aborted:
+                if del_cnt > 0:
+                    j_entry["status"] = "partial_failure"
+                    res["partial_failure"] = True
+                    res["errors"].append(f"partial_episode_delete:{live_match['cand_key']}:{del_cnt}/{len(live_match['episode_file_ids'])}")
+                else:
+                    j_entry["status"] = "aborted_mount_guard"
+                res.update({"ok": False, "blocked": True, "reason": "jit_guard_failed_before_delete"})
+                if persist_state_fn is not None:
+                    persist_state_fn()
+                break
             deleted_ok = del_cnt == len(live_match["episode_file_ids"])
             if 0 < del_cnt < len(live_match["episode_file_ids"]):
                 j_entry["status"] = "partial_failure"
@@ -1312,6 +1354,9 @@ def run_auto_retention_task(
                 jellyfin.trigger_refresh()
             else:
                 res["refresh_suppressed_mount_guard"] = True
+                if persist_state_fn is not None:
+                    persist_state_fn()
+                break
         if persist_state_fn is not None:
             persist_state_fn()
     if not res["deleted"] and not res.get("blocked"):

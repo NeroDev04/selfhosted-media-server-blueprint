@@ -723,6 +723,276 @@ class TestP0JellyfinFieldsAndJitRevalidation(unittest.TestCase):
             self.assertEqual(rad3.deleted, [])
             self.assertEqual(r3["reason"], "jit_recheck_failed:seerr_requests_unavailable")
 
+    def test_mount_canary_lost_during_final_http_recheck_aborts_before_journal_and_delete(self) -> None:
+        now_dt = datetime.datetime(2026, 4, 1, tzinfo=UTC)
+
+        def _setup(td: str):
+            media = Path(td)
+            canary = media / ".mount_ok"
+            canary.write_text("ok\n", encoding="utf-8")
+            mf = media / "film.mkv"
+            mf.write_bytes(b"m")
+            movies = [{
+                "id": 1, "title": "Target Film", "tmdbId": 42, "hasFile": True,
+                "path": str(media), "tags": [],
+                "movieFile": {"path": str(mf), "size": 100, "dateAdded": "2025-01-01T00:00:00Z"},
+            }]
+            guard = StorageGuard(
+                data_dir=str(media), media_dir=str(media),
+                canary_name=".mount_ok", require_separate_device=False,
+            )
+            s = _opt_in_settings(media)
+            return media, canary, movies, guard, s
+
+        # 1) .mount_ok disappears during refresh_active_terms_fn -> 0 journal, 0 delete, 0 probe on missing mount
+        with tempfile.TemporaryDirectory() as td:
+            _media, canary, movies, guard, s = _setup(td)
+            probe_calls = 0
+            orig_probe = guard.jit_write_probe
+
+            def _counted_probe():
+                nonlocal probe_calls
+                probe_calls += 1
+                return orig_probe()
+
+            rad = _FakeRadarr(movies)
+            journal: list[dict] = []
+            with mock.patch.object(guard, "jit_write_probe", side_effect=_counted_probe):
+                res = run_auto_retention_task(
+                    radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                    maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                    settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                    guardian_state={}, journal=journal, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                    refresh_active_terms_fn=lambda: (canary.unlink(), set())[1],
+                )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(res["deleted"], [])
+            self.assertEqual(rad.deleted, [])
+            self.assertEqual(journal, [])
+            self.assertEqual(probe_calls, 1)
+
+        # 2) .mount_ok disappears during refresh_seerr_requests_fn -> 0 journal, 0 delete
+        with tempfile.TemporaryDirectory() as td:
+            _media, canary, movies, guard, s = _setup(td)
+            rad = _FakeRadarr(movies)
+            journal = []
+            res = run_auto_retention_task(
+                radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(configured=True), sab=_FakeSab(), guard=guard,
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, journal=journal, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                refresh_seerr_requests_fn=lambda: (canary.unlink(), [])[1],
+            )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(res["deleted"], [])
+            self.assertEqual(rad.deleted, [])
+            self.assertEqual(journal, [])
+
+        # 3) .mount_ok disappears during final _collect_candidates radarr.library() HTTP recheck
+        with tempfile.TemporaryDirectory() as td:
+            _media, canary, movies, guard, s = _setup(td)
+
+            class _DropCanaryOnSecondLib(_FakeRadarr):
+                def __init__(self, m):
+                    super().__init__(m)
+                    self.lib_calls = 0
+
+                def library(self, endpoint: str):
+                    self.lib_calls += 1
+                    if self.lib_calls == 2 and canary.exists():
+                        canary.unlink()
+                    return super().library(endpoint)
+
+            rad = _DropCanaryOnSecondLib(movies)
+            journal = []
+            res = run_auto_retention_task(
+                radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, journal=journal, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(res["deleted"], [])
+            self.assertEqual(rad.deleted, [])
+            self.assertEqual(journal, [])
+
+        # 4) .mount_ok disappears during persist_state_fn() after journal append -> 0 delete, accurate journal status
+        with tempfile.TemporaryDirectory() as td:
+            _media, canary, movies, guard, s = _setup(td)
+            rad = _FakeRadarr(movies)
+            journal = []
+            p_calls = 0
+
+            def _persist():
+                nonlocal p_calls
+                p_calls += 1
+                if p_calls == 1 and canary.exists():
+                    canary.unlink()
+                return True
+
+            res = run_auto_retention_task(
+                radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, journal=journal, persist_state_fn=_persist,
+                apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(res["deleted"], [])
+            self.assertEqual(rad.deleted, [])
+            self.assertEqual(len(journal), 1)
+            self.assertEqual(journal[0]["status"], "aborted_mount_guard")
+
+        # 5) Season multi-file delete: .mount_ok vanishes between epfile 1 and 2 -> stops before epfile 2
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td)
+            canary = media / ".mount_ok"
+            canary.write_text("ok\n", encoding="utf-8")
+            sdir = media / "Show"
+            sdir.mkdir()
+            f1 = sdir / "ep1.mkv"
+            f2 = sdir / "ep2.mkv"
+            f1.write_bytes(b"a")
+            f2.write_bytes(b"b")
+            series = [{"id": 50, "title": "Multi Ep Show", "tmdbId": 500, "tvdbId": 5000, "path": str(sdir), "tags": []}]
+            eps = {
+                50: [
+                    {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": 101, "monitored": True},
+                    {"id": 2, "seasonNumber": 1, "episodeNumber": 2, "hasFile": True, "episodeFileId": 102, "monitored": True},
+                    {"id": 3, "seasonNumber": 2, "episodeNumber": 1, "hasFile": True, "episodeFileId": 201, "monitored": True},
+                ]
+            }
+            efiles = {
+                50: [
+                    {"id": 101, "seasonNumber": 1, "path": str(f1), "size": 50, "dateAdded": "2025-01-01T00:00:00Z"},
+                    {"id": 102, "seasonNumber": 1, "path": str(f2), "size": 50, "dateAdded": "2025-01-01T00:00:00Z"},
+                    {"id": 201, "seasonNumber": 2, "path": str(sdir / "s2.mkv"), "size": 50, "dateAdded": "2026-03-20T00:00:00Z"},
+                ]
+            }
+
+            class _DropCanaryAfterFirstEp(_FakeSonarr):
+                def delete_episode_file(self, fid: int) -> bool:
+                    ok = super().delete_episode_file(fid)
+                    if fid == 101 and canary.exists():
+                        canary.unlink()
+                    return ok
+
+            guard = StorageGuard(
+                data_dir=str(media), media_dir=str(media),
+                canary_name=".mount_ok", require_separate_device=False,
+            )
+            son = _DropCanaryAfterFirstEp(series, eps, efiles)
+            journal = []
+            res = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                settings=_opt_in_settings(media), seerr_requests=[], total_bytes=100, used_bytes=85,
+                active_terms=set(), guardian_state={}, journal=journal,
+                apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(res["blocked"])
+            self.assertTrue(res["partial_failure"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(son.deleted_files, [101])
+            self.assertEqual(res["deleted"], [])
+            self.assertEqual(journal[0]["status"], "partial_failure")
+
+        # 6) Season delete: .mount_ok vanishes during unmonitor_season() -> 0 epfile deletes, aborted_mount_guard
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td)
+            canary = media / ".mount_ok"
+            canary.write_text("ok\n", encoding="utf-8")
+            sdir = media / "Show"
+            sdir.mkdir()
+            f1 = sdir / "ep1.mkv"
+            f1.write_bytes(b"a")
+            series = [{"id": 50, "title": "Unmon Drop Show", "tmdbId": 501, "tvdbId": 5001, "path": str(sdir), "tags": []}]
+            eps = {
+                50: [
+                    {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": 101, "monitored": True},
+                    {"id": 2, "seasonNumber": 2, "episodeNumber": 1, "hasFile": True, "episodeFileId": 201, "monitored": True},
+                ]
+            }
+            efiles = {
+                50: [
+                    {"id": 101, "seasonNumber": 1, "path": str(f1), "size": 50, "dateAdded": "2025-01-01T00:00:00Z"},
+                    {"id": 201, "seasonNumber": 2, "path": str(sdir / "s2.mkv"), "size": 50, "dateAdded": "2026-03-20T00:00:00Z"},
+                ]
+            }
+
+            class _DropCanaryOnUnmonitor(_FakeSonarr):
+                def unmonitor_season(self, sid: int, snum: int) -> bool:
+                    ok = super().unmonitor_season(sid, snum)
+                    if canary.exists():
+                        canary.unlink()
+                    return ok
+
+            guard = StorageGuard(
+                data_dir=str(media), media_dir=str(media),
+                canary_name=".mount_ok", require_separate_device=False,
+            )
+            son = _DropCanaryOnUnmonitor(series, eps, efiles)
+            journal = []
+            res = run_auto_retention_task(
+                radarr=_FakeRadarr([]), sonarr=son, jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                settings=_opt_in_settings(media), seerr_requests=[], total_bytes=100, used_bytes=85,
+                active_terms=set(), guardian_state={}, journal=journal,
+                apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+            )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(son.deleted_files, [])
+            self.assertEqual(journal[0]["status"], "aborted_mount_guard")
+
+        # 7) .mount_ok disappears during refresh_active_terms_fn AND candidate drifts -> still blocks before SAB pause
+        with tempfile.TemporaryDirectory() as td:
+            _media, canary, movies, guard, s = _setup(td)
+            rad = _FakeRadarr(movies)
+            sab = _FakeSab()
+            journal = []
+            res = run_auto_retention_task(
+                radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=sab, guard=guard,
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=97, active_terms=set(),
+                guardian_state={}, journal=journal, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                refresh_active_terms_fn=lambda: (canary.unlink(), {"Target.Film"})[1],
+            )
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "jit_guard_failed_before_delete")
+            self.assertEqual(sab.paused, 0)
+            self.assertEqual(rad.deleted, [])
+            self.assertEqual(journal, [])
+
+        # 8) Positive control: .mount_ok intact throughout -> legitimate deletion succeeds and journals
+        with tempfile.TemporaryDirectory() as td:
+            _media, _canary, movies, guard, s = _setup(td)
+            rad = _FakeRadarr(movies)
+            journal = []
+            res = run_auto_retention_task(
+                radarr=rad, sonarr=_FakeSonarr([], {}, {}), jellyfin=_FakeJellyfin(),
+                maintainerr=_FakeMaint(), seerr=_FakeSeerr(), sab=_FakeSab(), guard=guard,
+                settings=s, seerr_requests=[], total_bytes=100, used_bytes=85, active_terms=set(),
+                guardian_state={}, journal=journal, apply_actions=True, now_dt=now_dt, now_ts=1000.0,
+                refresh_active_terms_fn=set,
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["blocked"])
+            self.assertEqual(rad.deleted, [1])
+            self.assertEqual(len(res["deleted"]), 1)
+            self.assertEqual(len(journal), 1)
+            self.assertEqual(journal[0]["status"], "deleted")
+
 
 class TestP0SabDynamicThrottling(unittest.TestCase):
     def test_lan_direct_play_stays_unlimited_while_remote_throttles_and_respects_cooldown(self) -> None:

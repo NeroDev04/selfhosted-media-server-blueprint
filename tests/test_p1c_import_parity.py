@@ -639,6 +639,204 @@ class TestP1CImportParity(unittest.TestCase):
             self.assertEqual(len(res["applied"]), 1)
             self.assertEqual(cli.commands[0]["files"][0]["quality"]["quality"]["name"], "WEBDL-2160p")
 
+    def test_force_import_blocks_cross_season_collision_and_conflicting_ids(self) -> None:
+        # Cross-season and repeated SxxEyy markers are multi-episode/ambiguous; identical dir+file marker is allowed
+        self.assertTrue(is_multi_episode_text("Sherlock.S01E01.S02E01.COLLISION"))
+        self.assertTrue(is_multi_episode_text("Show.S01E01.S01E02.mkv"))
+        self.assertTrue(is_multi_episode_text("Show.S01E01-S02E01.mkv"))
+        self.assertTrue(is_multi_episode_text("Show.S01E01-E01.S01E01E02.mkv"))
+        self.assertTrue(is_multi_episode_text("/dl/Show.S01E01.S02E01/Show.S02E01.mkv"))
+        self.assertFalse(is_multi_episode_text("/dl/Show.S01E01/Show.S01E01.mkv"))
+        self.assertFalse(is_multi_episode_text("/dl/Show.S01E01/Show.s1e1.mkv"))
+        self.assertFalse(is_multi_episode_text("Show.S00E00.mkv"))
+        self.assertFalse(is_multi_episode_text("/dl/Show.S01.1080p/Show.S01E01.mkv"))
+
+        eps = [
+            {"id": 10, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False},
+            {"id": 13, "seasonNumber": 2, "episodeNumber": 1, "hasFile": False},
+            {"id": 14, "seasonNumber": 2, "episodeNumber": 2, "hasFile": False},
+            {"id": 500, "seasonNumber": 0, "episodeNumber": 0, "hasFile": False},
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            f_col_dir = base / "collision_303"
+            f_col_dir.mkdir()
+            f_col = f_col_dir / "Sherlock.S01E01.S02E01.COLLISION.mkv"
+            f_col.write_bytes(b"v" * 1024)
+
+            f_s02_dir = base / "Sherlock.S02E01"
+            f_s02_dir.mkdir()
+            f_s02 = f_s02_dir / "Sherlock.s2e1.1080p.mkv"
+            f_s02.write_bytes(b"v" * 1024)
+
+            f_s01_dir = base / "s01_only"
+            f_s01_dir.mkdir()
+            f_s01 = f_s01_dir / "Sherlock.S01E01.1080p.mkv"
+            f_s01.write_bytes(b"v" * 1024)
+
+            f_obf_dir = base / "obf"
+            f_obf_dir.mkdir()
+            f_obf = f_obf_dir / "abc999.mkv"
+            f_obf.write_bytes(b"v" * 1024)
+
+            f_sp_dir = base / "sp"
+            f_sp_dir.mkdir()
+            f_sp = f_sp_dir / "Sherlock.S00E00.mkv"
+            f_sp.write_bytes(b"v" * 1024)
+
+            f_pack_dir = base / "Sherlock.S02.1080p"
+            f_pack_dir.mkdir()
+            f_p1 = f_pack_dir / "Sherlock.S02E01.mkv"
+            f_p2 = f_pack_dir / "Sherlock.S02E02.mkv"
+            f_p1.write_bytes(b"v" * 1024)
+            f_p2.write_bytes(b"v" * 1024)
+
+            def _run(rec: dict, cands: list[dict], *, ep_list=eps):
+                cli = _ImportStub(cands=cands, episodes=ep_list)
+                res = run_force_import_task(
+                    app_name="sonarr", client=cli, queue_records=[rec],
+                    downloads_dir=str(base), mount_ok=True, apply_actions=True, min_size_mb=1.0,
+                )
+                return res, cli
+
+            blocked_cases = [
+                (
+                    "bp109_exact_episodeId_only",
+                    {"id": 303, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S01E01.S02E01.COLLISION", "trackedDownloadState": "importBlocked", "outputPath": str(f_col_dir)},
+                    [{"path": str(f_col), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "bp109_with_episode_obj",
+                    {"id": 304, "seriesId": 1, "episodeId": 13, "episode": {"seasonNumber": 2, "episodeNumber": 1}, "title": "Sherlock.S01E01.S02E01.COLLISION", "trackedDownloadState": "importBlocked", "outputPath": str(f_col_dir)},
+                    [{"path": str(f_col), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "clean_title_collision_candidate_path",
+                    {"id": 305, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_col_dir)},
+                    [{"path": str(f_col), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "clean_path_ambiguous_candidate_ids",
+                    {"id": 306, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "id_match_fallback_contradicts_filename",
+                    {"id": 307, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s01_dir)},
+                    [{"path": str(f_s01), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "queue_title_contradicts_episodeId",
+                    {"id": 308, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S01E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "season_pack_branch_blocks_collision_with_explicit_ids",
+                    {"id": 309, "seriesId": 1, "title": "Sherlock.S01.1080p", "trackedDownloadState": "importBlocked", "outputPath": str(f_col_dir)},
+                    [{"path": str(f_col), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "partial_unknown_candidate_id",
+                    {"id": 310, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}, {"id": 999}], "rejections": []}],
+                ),
+                (
+                    "bool_queue_episodeId",
+                    {"id": 311, "seriesId": 1, "episodeId": True, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "unknown_queue_episodeId",
+                    {"id": 312, "seriesId": 1, "episodeId": 999, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "title_contradicts_episode_obj",
+                    {"id": 313, "seriesId": 1, "episode": {"seasonNumber": 2, "episodeNumber": 1}, "title": "Sherlock.S01E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "candidate_id_contradicts_filename_without_queue_ep_id",
+                    {"id": 314, "seriesId": 1, "title": "Sherlock.S01E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s01_dir)},
+                    [{"path": str(f_s01), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "no_real_eps_ambiguous_ids",
+                    {"id": 315, "seriesId": 1, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "obfuscated_filename_ambiguous_ids",
+                    {"id": 316, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_obf_dir)},
+                    [{"path": str(f_obf), "size": 200 * 1024**2, "episodes": [{"id": 10}, {"id": 13}], "rejections": []}],
+                ),
+                (
+                    "collision_title_without_episode_id_single_file",
+                    {"id": 317, "seriesId": 1, "title": "Sherlock.S01E01.S02E01.COLLISION", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+                ),
+                (
+                    "falsy_non_list_episodes_dict",
+                    {"id": 318, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": {}, "rejections": []}],
+                ),
+                (
+                    "falsy_non_list_episodes_str",
+                    {"id": 319, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": "", "rejections": []}],
+                ),
+                (
+                    "missing_target_lookup_ep_row_lacks_se",
+                    {"id": 320, "seriesId": 1, "title": "Sherlock.S02E01", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                    [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 10}], "rejections": []}],
+                ),
+            ]
+            for label, rec, cands in blocked_cases:
+                with self.subTest(case=label):
+                    if label == "no_real_eps_ambiguous_ids":
+                        ep_list = []
+                    elif label == "missing_target_lookup_ep_row_lacks_se":
+                        ep_list = [{"id": 10}]
+                    else:
+                        ep_list = eps
+                    res, cli = _run(rec, cands, ep_list=ep_list)
+                    self.assertEqual(res["proposals"], [], label)
+                    self.assertEqual(res["applied"], [], label)
+                    self.assertEqual(cli.commands, [], label)
+
+            # Positive controls: unambiguous single (with repeated dir/file marker), obfuscated single, special, legit pack
+            r_single, cli_single = _run(
+                {"id": 401, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01.1080p", "trackedDownloadState": "importBlocked", "outputPath": str(f_s02_dir)},
+                [{"path": str(f_s02), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+            )
+            self.assertEqual(len(r_single["applied"]), 1)
+            self.assertEqual(cli_single.commands[0]["files"][0]["episodeIds"], [13])
+
+            r_obf, cli_obf = _run(
+                {"id": 402, "seriesId": 1, "episodeId": 13, "title": "Sherlock.S02E01.1080p", "trackedDownloadState": "importBlocked", "outputPath": str(f_obf_dir)},
+                [{"path": str(f_obf), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []}],
+            )
+            self.assertEqual(len(r_obf["applied"]), 1)
+            self.assertEqual(cli_obf.commands[0]["files"][0]["episodeIds"], [13])
+
+            r_sp, cli_sp = _run(
+                {"id": 403, "seriesId": 1, "episodeId": 500, "episode": {"seasonNumber": 0, "episodeNumber": 0}, "title": "Sherlock.S00E00", "trackedDownloadState": "importBlocked", "outputPath": str(f_sp_dir)},
+                [{"path": str(f_sp), "size": 200 * 1024**2, "rejections": [{"reason": "Unknown Series"}]}],
+            )
+            self.assertEqual(len(r_sp["applied"]), 1)
+            self.assertEqual(cli_sp.commands[0]["files"][0]["episodeIds"], [500])
+
+            r_pack, cli_pack = _run(
+                {"id": 404, "seriesId": 1, "title": "Sherlock.S02.1080p", "trackedDownloadState": "importBlocked", "outputPath": str(f_pack_dir)},
+                [
+                    {"path": str(f_p1), "size": 200 * 1024**2, "episodes": [{"id": 13}], "rejections": []},
+                    {"path": str(f_p2), "size": 200 * 1024**2, "episodes": [{"id": 14}], "rejections": []},
+                ],
+            )
+            self.assertEqual(len(r_pack["applied"]), 1)
+            self.assertEqual([f["episodeIds"] for f in cli_pack.commands[0]["files"]], [[13], [14]])
+
 
 if __name__ == "__main__":
     unittest.main()

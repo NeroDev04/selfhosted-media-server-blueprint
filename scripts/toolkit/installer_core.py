@@ -1214,7 +1214,10 @@ def apply_plan(
                         }
                         cp = subprocess.run(cmd, env=sub_env, text=True, capture_output=True, timeout=60, check=False)
                         if cp.returncode != 0:
-                            err_msg = f"setup_host.sh failed (exit {cp.returncode}): {(cp.stderr or cp.stdout).strip()[:300]}"
+                            rc_clean = _clean_exit_code(cp.returncode)
+                            rc_txt = str(rc_clean) if rc_clean is not None else "unknown"
+                            diag = classify_subprocess_failure(cp.stderr, cp.stdout)
+                            err_msg = f"setup_host.sh failed (exit {rc_txt}): {diag}"
                             _save_journal("host_setup_failed", err=err_msg, in_progress=True)
                             result["error"] = err_msg
                             return result
@@ -1255,7 +1258,10 @@ def apply_plan(
                     except Exception:
                         pass
                     raise
-                err_msg = f"Apply interrupted ({type(exc).__name__}): {sanitize_text(str(exc))[:200]}"
+                if isinstance(exc, subprocess.SubprocessError):
+                    err_msg = f"Apply interrupted ({type(exc).__name__}): subprocess failure"
+                else:
+                    err_msg = f"Apply interrupted ({type(exc).__name__}): {sanitize_text(str(exc))[:200]}"
                 try:
                     _save_journal(journal["phase"], err=err_msg, in_progress=True)
                 except Exception:
@@ -1385,6 +1391,42 @@ def find_host_port_conflicts(
                 "Assign a unique host port to each selected service (internal container ports stay unchanged)."
             )
     return conflicts
+
+
+_SUBPROCESS_ERROR_CATEGORIES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("invalid interpolation", "variable is not set", "failed to parse"), "variable interpolation error"),
+    (("no such network", "failed to declare network", "network "), "network error"),
+    (("yaml", "unmarshal", "mapping values", "could not find expected", "did not find expected"), "YAML syntax error"),
+    (("permission denied", "eacces", "operation not permitted"), "permission denied"),
+    (("no such file or directory", "not found", "enoent"), "file or path not found"),
+    (("address already in use", "port is already allocated", "bind:"), "port already in use"),
+    (("already in use by container", "name conflict", "is already in use"), "container or resource name conflict"),
+    (("pull access denied", "manifest unknown", "toomanyrequests", "rate limit", "unauthorized"), "image registry error"),
+    (("no space left on device", "enospc"), "disk space exhausted"),
+    (("read-only file system", "erofs"), "read-only filesystem"),
+    (("cannot connect to the docker daemon", "cannot connect to docker daemon", "is the docker daemon running"), "Docker daemon unreachable"),
+)
+
+
+def _clean_exit_code(returncode: Any) -> int | None:
+    return returncode if type(returncode) is int else None
+
+
+def classify_subprocess_failure(
+    stderr: str | None,
+    stdout: str | None = None,
+    *,
+    returncode: int | None = None,
+) -> str:
+    """Return a fixed, secret-free failure category; never echoes raw subprocess output."""
+    raw = f"{stderr or ''}\n{stdout or ''}".lower()
+    valid_rc = _clean_exit_code(returncode)
+    for needles, label in _SUBPROCESS_ERROR_CATEGORIES:
+        if any(needle in raw for needle in needles):
+            return f"{label} (exit {valid_rc})" if valid_rc is not None else label
+    if valid_rc is not None:
+        return f"exit {valid_rc}; run the command locally to inspect details"
+    return "run the command locally to inspect details"
 
 
 def _is_network_not_found_stderr(stderr: str) -> bool:
@@ -1697,8 +1739,8 @@ def check_start_readiness(
                     check=False,
                 )
                 if cp_cfg.returncode != 0:
-                    detail = sanitize_text((cp_cfg.stderr or cp_cfg.stdout or "").strip())[:240]
-                    blockers.append(f"Generated Compose configuration failed validation: {detail or f'exit {cp_cfg.returncode}'}")
+                    diag = classify_subprocess_failure(cp_cfg.stderr, cp_cfg.stdout, returncode=cp_cfg.returncode)
+                    blockers.append(f"Generated Compose configuration failed validation: {diag}")
                 else:
                     blockers.extend(
                         _detect_compose_name_collisions(
@@ -1799,20 +1841,21 @@ def start_stack(
             "reason": "start_exception",
             "readiness": readiness,
             "exit_code": None,
-            "error": f"Failed to start stack: {sanitize_text(str(exc))[:240]}",
+            "error": f"Failed to start stack: {sanitize_text(type(exc).__name__)}",
             "manual_next_steps": readiness["manual_next_steps"],
         }
 
     if cp.returncode != 0:
-        combined = (cp.stderr or cp.stdout or "").strip()
-        detail = sanitize_text(combined)[-500:]
+        rc_clean = _clean_exit_code(cp.returncode)
+        rc_txt = str(rc_clean) if rc_clean is not None else "unknown"
+        diag = classify_subprocess_failure(cp.stderr, cp.stdout)
         return {
             "started": False,
             "skipped": False,
             "reason": "compose_up_failed",
             "readiness": readiness,
-            "exit_code": cp.returncode,
-            "error": f"docker compose up failed (exit {cp.returncode}): {detail}",
+            "exit_code": rc_clean,
+            "error": f"docker compose up failed (exit {rc_txt}): {diag}",
             "manual_next_steps": readiness["manual_next_steps"],
         }
 

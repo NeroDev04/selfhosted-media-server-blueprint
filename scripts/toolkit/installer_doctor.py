@@ -214,12 +214,14 @@ def run_doctor(
     env_output: Path,
     state_output: Path,
     repo_root: Path = ic.REPO_ROOT,
-    runner: Any = subprocess.run,
-    which: Any = shutil.which,
+    runner: Any = None,
+    which: Any = None,
     http_client: HttpClient | None = None,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
     """Run strictly read-only stack diagnostics and return canonical English JSON."""
+    runner = runner if runner is not None else subprocess.run
+    which = which if which is not None else shutil.which
     prereqs = ic.check_prerequisites()
     rec_info = ic.read_recovery_state(state_output)
     rec_data = rec_info["data"] if rec_info["exists"] and not rec_info["corrupt"] and not rec_info["symlink"] else None
@@ -390,7 +392,10 @@ def run_doctor(
                     rows = parse_compose_ps_json(cp_ps.stdout)
                 else:
                     rows = []
-                    compose_ps_error = f"docker compose ps failed (exit {cp_ps.returncode}): {sanitize_text((cp_ps.stderr or '').strip())[:180]}"
+                    rc_clean = ic._clean_exit_code(cp_ps.returncode)
+                    rc_txt = str(rc_clean) if rc_clean is not None else "unknown"
+                    diag = ic.classify_subprocess_failure(cp_ps.stderr, cp_ps.stdout)
+                    compose_ps_error = f"docker compose ps failed (exit {rc_txt}): {diag}"
             except (OSError, subprocess.SubprocessError) as exc:
                 rows = []
                 compose_ps_error = f"docker compose ps error: {sanitize_text(type(exc).__name__)}"
@@ -684,6 +689,8 @@ def run_doctor(
                     issues.append(b)
             if non_docker_blockers:
                 install_state = "unhealthy"
+                if compose_ps_error and compose_ps_error not in warnings:
+                    warnings.append(compose_ps_error)
             elif compose_ps_error:
                 install_state = "unknown"
                 warnings.append(compose_ps_error)

@@ -739,7 +739,9 @@ class InstallerOptionalStartTests(unittest.TestCase):
         )
         self.assertFalse(st_fail["started"])
         self.assertEqual(st_fail["reason"], "compose_up_failed")
-        self.assertIn("boom", st_fail["error"])
+        self.assertIn("docker compose up failed (exit 1):", st_fail["error"])
+        self.assertIn("run the command locally to inspect details", st_fail["error"])
+        self.assertNotIn("boom", st_fail["error"])
         self.assertNotIn("SECRET_XYZ99", st_fail["error"])
         self.assertTrue(st_fail["manual_next_steps"])
 

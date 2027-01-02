@@ -570,7 +570,7 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"Nicht-Loopback BIND_ADDRESS (\1) gibt Container-Ports über localhost hinaus frei.",
     ),
     (
-        re.compile(r"^docker compose up failed \(exit (\d+)\): (.+)$"),
+        re.compile(r"^docker compose up failed \(exit (-?\d+|unknown)\): (.+)$"),
         r"docker compose up fehlgeschlagen (Exit \1): \2",
     ),
     (
@@ -578,7 +578,11 @@ _DE_MSG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"Stack konnte nicht gestartet werden: \1",
     ),
     (
-        re.compile(r"^setup_host\.sh failed \(exit (\d+)\): (.+)$"),
+        re.compile(r"^docker compose ps failed \(exit (-?\d+|unknown)\): (.+)$"),
+        r"docker compose ps fehlgeschlagen (Exit \1): \2",
+    ),
+    (
+        re.compile(r"^setup_host\.sh failed \(exit (-?\d+|unknown)\): (.+)$"),
         r"setup_host.sh fehlgeschlagen (Exit \1): \2",
     ),
     (
@@ -732,6 +736,31 @@ def localize_prereq_check(check: dict[str, Any], host: dict[str, Any], lang: str
     return title, str(detail_tpl).format(os=host.get("os", ""), machine=host.get("machine", ""), python=host.get("python", ""))
 
 
+_DE_SUBPROCESS_DIAGS: tuple[tuple[str, str], ...] = (
+    ("variable interpolation error", "Variablen-Interpolationsfehler"),
+    ("YAML syntax error", "YAML-Syntaxfehler"),
+    ("permission denied", "Zugriff verweigert"),
+    ("file or path not found", "Datei oder Pfad nicht gefunden"),
+    ("port already in use", "Port bereits belegt"),
+    ("container or resource name conflict", "Container- oder Ressourcen-Namenskonflikt"),
+    ("network error", "Netzwerkfehler"),
+    ("image registry error", "Image-Registry-Fehler"),
+    ("disk space exhausted", "Speicherplatz erschöpft"),
+    ("read-only filesystem", "schreibgeschütztes Dateisystem"),
+    ("Docker daemon unreachable", "Docker-Daemon nicht erreichbar"),
+    ("run the command locally to inspect details", "Befehl lokal ausführen, um Details zu prüfen"),
+)
+
+
+def _localize_subprocess_diag_de(text: str) -> str:
+    out = text
+    for src, dst in _DE_SUBPROCESS_DIAGS:
+        out = out.replace(src, dst)
+    out = re.sub(r"\(exit (-?\d+)\)", r"(Exit \1)", out)
+    out = re.sub(r"\bexit (-?\d+);", r"Exit \1;", out)
+    return out
+
+
 def localize_message(msg: str, lang: str = DEFAULT_LANG, *, schema: dict[str, Any] | None = None) -> str:
     """Translate human-facing error/warning/reason/manual-step messages without touching JSON contracts."""
     if lang != "de" or not msg:
@@ -758,5 +787,13 @@ def localize_message(msg: str, lang: str = DEFAULT_LANG, *, schema: dict[str, An
                         return str(d)
     for rx, repl in _DE_MSG_PATTERNS:
         if rx.match(msg):
-            return rx.sub(repl, msg)
+            translated = rx.sub(repl, msg)
+            if translated.startswith((
+                "Generierte Compose-Konfiguration konnte nicht validiert werden:",
+                "docker compose up fehlgeschlagen (",
+                "docker compose ps fehlgeschlagen (",
+                "setup_host.sh fehlgeschlagen (",
+            )):
+                return _localize_subprocess_diag_de(translated)
+            return translated
     return msg

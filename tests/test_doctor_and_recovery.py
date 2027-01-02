@@ -867,6 +867,300 @@ class DoctorTests(unittest.TestCase):
         r_file = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=ic.REPO_ROOT, runner=ok_runner, which=lambda _n: "/usr/bin/docker")
         self.assertFalse(any("RECYCLARR_API_KEY" in b for b in r_file["blockers"]), r_file["blockers"])
 
+    def test_subprocess_stderr_never_leaks_secrets_across_all_output_paths(self) -> None:
+        from toolkit import installer_i18n as i18n
+        import web_panel
+
+        cfg = self._install_clean()
+        plan = ic.build_plan(
+            cfg, self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out, dry_run=True,
+        )
+        # Purely synthetic markers covering prefixed env vars, unknown secret names, tskey, and broken interpolation
+        markers = (
+            "SYNTH_JF_KEY_AAA111",
+            "SYNTH_CUSTOM_UNKNOWN_BBB222",
+            "tskey-auth-SYNTH_CCC333",
+            "SYNTH_BAD_INTERP$DDD444",
+            "SYNTH_UP_STDERR_EEE555",
+            "SYNTH_PS_STDERR_FFF666",
+            "SYNTH_SETUP_STDERR_GGG777",
+        )
+        cfg_stderr = (
+            'invalid interpolation format for services.x.environment.JELLYFIN_API_KEY: '
+            '"JELLYFIN_API_KEY=SYNTH_JF_KEY_AAA111 CUSTOM_PRIVATE=SYNTH_CUSTOM_UNKNOWN_BBB222 '
+            'TS_AUTHKEY=tskey-auth-SYNTH_CCC333 bad=SYNTH_BAD_INTERP$DDD444"'
+        )
+        up_stderr = "Error response from daemon: port is already allocated; env CUSTOM_PRIVATE=SYNTH_UP_STDERR_EEE555"
+        ps_stderr = "permission denied while trying to connect; CUSTOM_PRIVATE=SYNTH_PS_STDERR_FFF666"
+        setup_stderr = "permission denied creating dir; CUSTOM_PRIVATE=SYNTH_SETUP_STDERR_GGG777"
+
+        def _assert_clean(blob: str, label: str) -> None:
+            for m in markers:
+                self.assertNotIn(m, blob, f"{label} leaked synthetic marker {m!r}: {blob}")
+
+        # 1) check_start_readiness (docker compose config --quiet)
+        def cfg_fail_runner(argv, **_kw):
+            if "config" in argv and "--quiet" in argv:
+                return _fake_cp(1, stderr=cfg_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        rdy = ic.check_start_readiness(plan, env_output=self.env_out, repo_root=REPO_ROOT, runner=cfg_fail_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(rdy["ready"])
+        _assert_clean(json.dumps(rdy), "check_start_readiness")
+        self.assertTrue(any("variable interpolation error (exit 1)" in b for b in rdy["blockers"]), rdy["blockers"])
+        de_blk = i18n.localize_message(rdy["blockers"][0], "de", schema=self.schema)
+        self.assertIn("Variablen-Interpolationsfehler", de_blk)
+        _assert_clean(de_blk, "check_start_readiness_de")
+
+        # 2) run_doctor + install.py --doctor --json / --lang de (covers alerts #9, #10, #11)
+        def doctor_fail_runner(argv, **_kw):
+            if "config" in argv and "--quiet" in argv:
+                return _fake_cp(1, stderr=cfg_stderr)
+            if argv[:2] == ["docker", "compose"] and "ps" in argv and "--format" in argv:
+                return _fake_cp(1, stderr=ps_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        doc_rep = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            repo_root=REPO_ROOT, runner=doctor_fail_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        _assert_clean(json.dumps(doc_rep), "doctor_json")
+        self.assertTrue(any("variable interpolation error" in b for b in doc_rep["readiness_blockers"]), doc_rep["readiness_blockers"])
+        self.assertTrue(any("variable interpolation error" in i for i in doc_rep["issues"]), doc_rep["issues"])
+        self.assertTrue(any("permission denied" in w for w in doc_rep["warnings"]), doc_rep["warnings"])
+
+        # Non-int/bool returncode injection cannot echo secrets or bool strings
+        bad_rc_ps = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            repo_root=REPO_ROOT,
+            runner=lambda argv, **_kw: _fake_cp("SECRET_RC_999", stderr=ps_stderr) if (argv[:2] == ["docker", "compose"] and "ps" in argv and "--format" in argv) else _fake_cp(0, "27.0.0\n"),
+            which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertNotIn("SECRET_RC_999", json.dumps(bad_rc_ps))
+        self.assertTrue(any("exit unknown" in w for w in bad_rc_ps["warnings"]), bad_rc_ps["warnings"])
+
+        # Separate doctor run where compose config succeeds and only docker compose ps fails -> warning carries fixed diag only
+        def doctor_ps_only_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, stderr="Error response from daemon: no such network")
+            if "ps" in argv and "--format" in argv:
+                return _fake_cp(1, stderr=ps_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        doc_ps = doctor.run_doctor(
+            schema=self.schema, env_example=self.env_example,
+            env_output=self.env_out, state_output=self.state_out,
+            repo_root=REPO_ROOT, runner=doctor_ps_only_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        _assert_clean(json.dumps(doc_ps), "doctor_ps_only_json")
+        self.assertTrue(any("permission denied" in w for w in doc_ps["warnings"]), doc_ps["warnings"])
+        self.assertEqual(doc_ps["install_state"], "unknown")
+
+        # CLI print paths (EN/DE + JSON) for doctor genuinely intercept run_doctor's runner
+        for cli_args, expected_phrase in (
+            (["--doctor", "--json", "--env-output", str(self.env_out), "--state-file", str(self.state_out)], "variable interpolation error"),
+            (["--doctor", "--lang", "de", "--env-output", str(self.env_out), "--state-file", str(self.state_out)], "Variablen-Interpolationsfehler"),
+        ):
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch("toolkit.installer_doctor.subprocess.run", side_effect=doctor_fail_runner), \
+                 mock.patch("toolkit.installer_doctor.shutil.which", return_value="/usr/bin/docker"), \
+                 mock.patch("toolkit.installer_core.shutil.which", return_value="/usr/bin/docker"), \
+                 mock.patch("sys.stdout", out_buf), \
+                 mock.patch("sys.stderr", err_buf):
+                rc = install_cli.main(cli_args)
+            self.assertNotEqual(rc, 0)
+            combined_cli = out_buf.getvalue() + "\n" + err_buf.getvalue()
+            _assert_clean(combined_cli, f"cli {cli_args}")
+            self.assertIn(expected_phrase, combined_cli)
+
+        # Bool returncode on start_stack is sanitized to None / 'exit unknown'
+        s_bool = ic.start_stack(
+            plan, env_output=self.env_out, repo_root=REPO_ROOT, dry_run=False, start_requested=True,
+            runner=lambda argv, **_kw: _fake_cp(True, stderr=up_stderr) if ("up" in argv and "-d" in argv) else (_fake_cp(1, stderr="no such network") if argv[:3] == ["docker", "network", "inspect"] else (_fake_cp(0, "") if argv[:3] == ["docker", "ps", "-a"] else _fake_cp(0, "27.0.0\n"))),
+            which=lambda _n: "/usr/bin/docker",
+        )
+        self.assertIsNone(s_bool["exit_code"])
+        self.assertIn("exit unknown", s_bool["error"])
+        _assert_clean(json.dumps(s_bool), "start_stack_bool_rc")
+
+        # 3) start_stack: docker compose up non-zero stderr AND TimeoutExpired carrying secret stderr
+        def up_fail_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, stderr="Error response from daemon: no such network")
+            if "up" in argv and "-d" in argv:
+                return _fake_cp(1, stderr=up_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        s_fail = ic.start_stack(plan, env_output=self.env_out, repo_root=REPO_ROOT, dry_run=False, start_requested=True, runner=up_fail_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(s_fail["started"])
+        _assert_clean(json.dumps(s_fail), "start_stack_up_fail")
+        self.assertIn("port already in use", s_fail["error"])
+        self.assertIn("Port bereits belegt", i18n.localize_message(s_fail["error"], "de", schema=self.schema))
+
+        def up_timeout_runner(argv, **_kw):
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, stderr="Error response from daemon: no such network")
+            if "up" in argv and "-d" in argv:
+                raise subprocess.TimeoutExpired(cmd=["docker", "SYNTH_UP_STDERR_EEE555"], timeout=180, stderr=up_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        s_to = ic.start_stack(plan, env_output=self.env_out, repo_root=REPO_ROOT, dry_run=False, start_requested=True, runner=up_timeout_runner, which=lambda _n: "/usr/bin/docker")
+        self.assertFalse(s_to["started"])
+        _assert_clean(json.dumps(s_to), "start_stack_timeout")
+        self.assertEqual(s_to["error"], "Failed to start stack: TimeoutExpired")
+
+        # 4) apply_plan: setup_host.sh non-zero stderr AND TimeoutExpired (no raw stdout/stderr leaked)
+        cfg_setup = json.loads(json.dumps(cfg))
+        cfg_setup["host_actions"]["prepare_directories"] = True
+        fake_repo = self.base / "fake_repo"
+        (fake_repo / "scripts").mkdir(parents=True)
+        (fake_repo / "scripts" / "setup_host.sh").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        (fake_repo / "docker-compose.yml").write_bytes((REPO_ROOT / "docker-compose.yml").read_bytes())
+        (fake_repo / ".env.example").write_bytes((REPO_ROOT / ".env.example").read_bytes())
+        state_setup = self.base / "runtime" / "setup-state.json"
+        env_setup = self.base / "setup.env"
+        with mock.patch("toolkit.installer_core.subprocess.run", return_value=_fake_cp(1, stderr=setup_stderr)):
+            r_setup = ic.apply_plan(
+                cfg_setup, self.schema, env_example=fake_repo / ".env.example",
+                env_output=env_setup, state_output=state_setup, repo_root=fake_repo,
+                dry_run=False, run_host_setup=True,
+            )
+        self.assertFalse(r_setup["applied"])
+        _assert_clean(json.dumps(r_setup), "apply_plan_setup_fail")
+        self.assertIn("permission denied", r_setup["error"])
+        self.assertIn("Zugriff verweigert", i18n.localize_message(r_setup["error"], "de", schema=self.schema))
+
+        state_to = self.base / "runtime" / "setup-to-state.json"
+        env_to = self.base / "setup-to.env"
+        with mock.patch("toolkit.installer_core.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["bash", "SYNTH_SETUP_STDERR_GGG777"], timeout=60, stderr=setup_stderr)):
+            r_setup_to = ic.apply_plan(
+                cfg_setup, self.schema, env_example=fake_repo / ".env.example",
+                env_output=env_to, state_output=state_to, repo_root=fake_repo,
+                dry_run=False, run_host_setup=True,
+            )
+        self.assertFalse(r_setup_to["applied"])
+        _assert_clean(json.dumps(r_setup_to), "apply_plan_setup_timeout")
+        self.assertIn("TimeoutExpired", r_setup_to["error"])
+
+        # 5) Web Panel /api/start/prepare and /api/start responses carry fixed diagnostics only
+        import http.client
+        auth_root = self.base / "wp_auth"
+        (auth_root / "config").mkdir(parents=True)
+        (auth_root / "data" / "media").mkdir(parents=True)
+        (auth_root / "media").mkdir(parents=True)
+        (auth_root / "transcode").mkdir(parents=True)
+        (auth_root / "backups").mkdir(parents=True)
+        (auth_root / "data" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        (auth_root / "media" / ".mount_ok").write_text("ok\n", encoding="utf-8")
+        wp_repo = self.base / "wp_repo"
+        (wp_repo / "compose").mkdir(parents=True)
+        (wp_repo / "docker-compose.yml").write_bytes((REPO_ROOT / "docker-compose.yml").read_bytes())
+        (wp_repo / ".env.example").write_bytes((REPO_ROOT / ".env.example").read_bytes())
+        wp_env = wp_repo / ".env"
+        wp_state = auth_root / "installer-state.json"
+        wp_tok = "synth-wp-token-bp120-012345"
+        wp_mode = {"fail": "cfg"}
+
+        def wp_runner(argv, **_kw):
+            if "config" in argv and "--quiet" in argv and wp_mode["fail"] == "cfg":
+                return _fake_cp(1, stderr=cfg_stderr)
+            if argv[:3] == ["docker", "ps", "-a"]:
+                return _fake_cp(0, "")
+            if argv[:3] == ["docker", "network", "inspect"]:
+                return _fake_cp(1, stderr="Error response from daemon: no such network")
+            if "up" in argv and "-d" in argv:
+                return _fake_cp(1, stderr=up_stderr)
+            return _fake_cp(0, "27.0.0\n")
+
+        pstate = web_panel.PanelState(
+            auth_token=wp_tok, repo_root=wp_repo, env_status_path=wp_env,
+            state_output_path=wp_state, authorized_data_root=auth_root,
+            enable_apply=True, runner=wp_runner, which=lambda _n: "/usr/bin/docker",
+        )
+        srv = web_panel.create_server("127.0.0.1", 0, pstate)
+        wp_port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _wp(method: str, path: str, body: dict, hdrs: dict[str, str]):
+                conn = http.client.HTTPConnection("127.0.0.1", wp_port, timeout=5)
+                h = {"Host": f"127.0.0.1:{wp_port}", "Content-Type": "application/json", **hdrs}
+                conn.request(method, path, body=json.dumps(body).encode("utf-8"), headers=h)
+                r = conn.getresponse()
+                data = r.read().decode("utf-8")
+                rh = {k.lower(): v for k, v in r.getheaders()}
+                conn.close()
+                return r.status, rh, data
+
+            origin_h = {"Origin": f"http://127.0.0.1:{wp_port}", "Sec-Fetch-Site": "same-origin"}
+            st_l, h_l, d_l = _wp("POST", "/api/auth/login", {"token": wp_tok}, origin_h)
+            self.assertEqual(st_l, 200)
+            sess_h = {**origin_h, "Cookie": h_l["set-cookie"].split(";", 1)[0], "X-CSRF-Token": json.loads(d_l)["csrf_token"]}
+            wp_cfg = ic.default_config(self.schema)
+            wp_cfg["base"]["config_dir"] = str(auth_root / "config")
+            wp_cfg["base"]["data_root"] = str(auth_root / "data")
+            wp_cfg["base"]["media_dir"] = str(auth_root / "media")
+            wp_cfg["base"]["transcode_dir"] = str(auth_root / "transcode")
+            wp_cfg["base"]["backup_dir"] = str(auth_root / "backups")
+            wp_cfg["base"]["mount_guard_require_separate_device"] = False
+            _, _, p_app = _wp("POST", "/api/apply/prepare", {"config": wp_cfg}, sess_h)
+            pa = json.loads(p_app)
+            st_a, _, _ = _wp("POST", "/api/apply", {"config": wp_cfg, "nonce": pa["nonce"], "plan_sha256": pa["plan_sha256"], "confirm_apply": True}, sess_h)
+            self.assertEqual(st_a, 200)
+
+            st_sp, _, d_sp = _wp("POST", "/api/start/prepare", {"config": wp_cfg}, sess_h)
+            self.assertEqual(st_sp, 200)
+            _assert_clean(d_sp, "web_panel_start_prepare")
+            self.assertIn("Variablen-Interpolationsfehler", d_sp)
+
+            wp_mode["fail"] = "up"
+            st_sp2, _, d_sp2 = _wp("POST", "/api/start/prepare", {"config": wp_cfg}, sess_h)
+            self.assertEqual(st_sp2, 200)
+            sp2 = json.loads(d_sp2)
+            self.assertTrue(sp2["ready"])
+            st_st, _, d_st = _wp("POST", "/api/start", {"config": wp_cfg, "nonce": sp2["nonce"], "plan_sha256": sp2["plan_sha256"], "confirm_start": True}, sess_h)
+            self.assertEqual(st_st, 409)
+            _assert_clean(d_st, "web_panel_start_up_fail")
+            self.assertIn("port already in use", d_st)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 6) Positive unit check for classifier fallback & categories (never echoes input)
+        self.assertEqual(
+            ic.classify_subprocess_failure("opaque CUSTOM_PRIVATE=SYNTH_UNKNOWN_ZZZ999", returncode=42),
+            "exit 42; run the command locally to inspect details",
+        )
+        self.assertEqual(
+            ic.classify_subprocess_failure("yaml: unmarshal errors: SYNTH_JF_KEY_AAA111"),
+            "YAML syntax error",
+        )
+        self.assertEqual(
+            ic.classify_subprocess_failure("pull access denied for SYNTH_CUSTOM_UNKNOWN_BBB222"),
+            "image registry error",
+        )
+        self.assertEqual(
+            ic.classify_subprocess_failure("cannot connect to the docker daemon"),
+            "Docker daemon unreachable",
+        )
+        self.assertEqual(
+            ic.classify_subprocess_failure("Cannot connect to Docker daemon"),
+            "Docker daemon unreachable",
+        )
+        self.assertEqual(
+            ic.classify_subprocess_failure("network foo not found"),
+            "network error",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
